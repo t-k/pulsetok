@@ -260,8 +260,9 @@ ptok_status_t ptok_decode_bytes(
   size_t *out_len
 );
 
-/* Decode tokens including Metaspace (`▁` -> `' '` and leading space strip when configured);
-   identical to `ptok_decode_bytes` for non-Metaspace vocabularies. */
+/* Decode tokens applying configured `ByteFallback` (RFC 3629 UTF-8 run validation with per-byte
+   `U+FFFD` replacement on invalid runs) and `Metaspace` (`▁` -> `' '` and logical token-0 `'▁'`
+   removal when configured); identical to `ptok_decode_bytes` when neither decoder is configured. */
 ptok_status_t ptok_decode_text(
   const ptok_vocab_t *vocab,
   const uint32_t *tokens,

@@ -915,8 +915,8 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Fuse")) {
-      /* `Fuse` is only a no-op at the tail of the decoder pipeline (reject `[Fuse, Metaspace]` etc.) */
-      if (!st->saw_byte_level_decoder) {
+      /* At most one `Fuse`, and only at the tail of the decoder pipeline (reject `[Fuse, Fuse]`, `[Fuse, Metaspace]`, etc.) */
+      if (!st->saw_byte_level_decoder && !st->saw_fuse_decoder) {
         st->saw_fuse_decoder = true;
         node_ok = true;
       }
@@ -1767,8 +1767,23 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     }
 
     uint8_t fb_byte = 0U;
+    const uint8_t *sptr = blob_arena.data + surf_off;
     bool is_hex_tok = (!is_byte_level && surf_len == 6U &&
-                       PtokWire_parse_hex_byte_token(blob_arena.data + surf_off, 6U, &fb_byte));
+                       PtokWire_parse_hex_byte_token((uint8_t *)sptr, 6U, &fb_byte));
+    if (!is_byte_level && decode_byte_fallback && !is_hex_tok && surf_len == 6U &&
+        sptr[0] == '<' && sptr[1] == '0' && sptr[2] == 'x' && sptr[5] == '>' &&
+        ptok_json_hex_nibble(sptr[3]) < 16U && ptok_json_hex_nibble(sptr[4]) < 16U) {
+      /* Non-canonical lowercase/mixed-case `<0xff>` token with `ByteFallback` decoder: fail-close */
+      free(temp_idx);
+      free(blob_arena.data);
+      free(raw_str_arena.data);
+      free(added);
+      free(raw_vocab);
+      free(raw_merges);
+      free(spec_items);
+      free(tok_items);
+      return PTOK_ERR_CORRUPT_VOCAB;
+    }
     bool map_bf_enc = (has_byte_fallback || decode_byte_fallback) && is_hex_tok;
     bool map_bf_dec = decode_byte_fallback && is_hex_tok;
 

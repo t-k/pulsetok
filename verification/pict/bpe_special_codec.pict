@@ -1,0 +1,8 @@
+# BPE merge paths, special token handling modes, and decoder boundary model
+piece_shape: empty, single_byte, whole_vocab_hit, small_merge_le64, heap_merge_gt64, unmergeable_bytes, invalid_utf8_raw
+special_mode: disallow_all, allow_all, allow_subset, ordinary_ignore
+special_placement: none, exact_only, prefix_mid_suffix, adjacent_specials, partial_lookalike
+decode_case: valid_roundtrip, unassigned_gap_id, out_of_range_id, buffer_too_small
+
+IF [piece_shape] = "empty" THEN [special_placement] = "none";
+IF [piece_shape] = "invalid_utf8_raw" THEN [special_mode] = "ordinary_ignore";

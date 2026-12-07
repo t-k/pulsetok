@@ -1,0 +1,9 @@
+# Pre-tokenizer scanner combinatorial model across r50k, cl100k, and o200k profiles
+profile: r50k, cl100k, o200k
+prefix_kind: none, single_space, punct_bang, apostrophe, combining_mark
+core_kind: ascii_lower, camel_case, acronym_camel, cjk_and_mark, digits_1_3, digits_5, punct_run, ws_spaces, ws_mixed_crlf
+suffix_kind: eof, contraction_lower, contraction_upper, crlf_tail, slash_crlf_tail, ws_before_word, ws_at_eof
+simd_alignment: short_lt16, exact_16, cross_16_33
+
+# Constraints: uppercase contractions only differ meaningfully on cl100k/o200k vs r50k, keep all valid combinations
+IF [core_kind] IN {"ws_spaces", "ws_mixed_crlf"} THEN [prefix_kind] = "none";

@@ -1,0 +1,10 @@
+build/
+docs.local/
+.worktree/
+*.o
+*.a
+*.dylib
+*.so
+.DS_Store
+tools/__pycache__/
+*.pyc

@@ -1,0 +1,15 @@
+profile	prefix_kind	core_kind	suffix_kind	simd_alignment
+cl100k	apostrophe	ascii_lower	eof	short_lt16
+o200k	apostrophe	ascii_lower	eof	short_lt16
+r50k	apostrophe	ascii_lower	contraction_upper	short_lt16
+cl100k	none	camel_case	eof	short_lt16
+o200k	none	camel_case	eof	short_lt16
+o200k	none	acronym_camel	eof	short_lt16
+cl100k	none	ws_mixed_crlf	ws_at_eof	short_lt16
+o200k	none	ws_mixed_crlf	ws_at_eof	short_lt16
+cl100k	none	ws_mixed_crlf	ws_before_word	short_lt16
+o200k	none	punct_run	slash_crlf_tail	short_lt16
+o200k	combining_mark	cjk_and_mark	eof	short_lt16
+o200k	single_space	ascii_lower	contraction_lower	cross_16_33
+cl100k	none	ascii_lower	ws_before_word	exact_16
+cl100k	none	digits_5	eof	short_lt16

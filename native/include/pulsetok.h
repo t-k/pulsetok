@@ -163,7 +163,29 @@ size_t ptok_vocab_special_count(const ptok_vocab_t *vocab);
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
 ptok_model_kind_t ptok_vocab_model_kind(const ptok_vocab_t *vocab);
 
-/* Reusable zero-allocation scratch & direct-mapped piece-cache encoder context */
+/* Reusable zero-allocation scratch & direct-mapped piece-cache encoder context.
+ *
+ * Thread-safety, ownership & post-`fork()` contract:
+ * 1. `ptok_vocab_t` is immutable after load/mmap and safe for concurrent read-only calls across
+ *    arbitrary threads (`ptok_encode*`, `ptok_decode_*`, `ptok_vocab_*`) until `ptok_vocab_free`
+ *    (which requires all `ptok_encoder_t` handles referencing `vocab` and all concurrent calls
+ *    using `vocab` to have completed first).
+ * 2. `ptok_encoder_t` owns mutable per-encoder piece caches, scratch buffers, and an optional
+ *    persistent `pthread` worker pool (`ptok_encode_ordinary_parallel_reuse`). A single
+ *    `ptok_encoder_t` handle must NOT be used concurrently by multiple caller threads without
+ *    external synchronization (create one `ptok_encoder_t` per caller thread, or call the
+ *    stateless `ptok_encode_ordinary` / `ptok_encode_ordinary_parallel` APIs on `const ptok_vocab_t *`).
+ * 3. Post-`fork()` behavior: Per POSIX.1-2008, calling `fork()` from a multi-threaded process only
+ *    portably permits async-signal-safe functions before `exec*()`. On platforms whose libc heap
+ *    allocator supports post-fork allocation (macOS `libSystem`, Linux `glibc`), an IDLE
+ *    (quiescent) `ptok_encoder_t` inherited across `fork()` automatically abandons dead parent
+ *    `pthread_t` handles and reclaims its quiescent worker-pool allocations on the first child
+ *    `ptok_encoder_*` / `ptok_encode_*_reuse` / `ptok_encoder_free` call without calling
+ *    `pthread_join`. Calling `fork()` concurrently while another thread is actively executing on
+ *    the same `ptok_encoder_t` is UNSUPPORTED; as a best-effort defensive safeguard against
+ *    freeing half-`realloc`'d pointers, the child detaches (intentionally does not `free()`)
+ *    any in-flight resizable buffers owned by vanished parent threads.
+ */
 ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **out_enc);
 void ptok_encoder_clear_cache(ptok_encoder_t *enc);
 void ptok_encoder_free(ptok_encoder_t *enc);

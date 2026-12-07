@@ -2,6 +2,7 @@
 #include <Python.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -12,7 +13,7 @@
 #define PTOK_PY_INLINE_TIDS 4U
 
 typedef struct {
-  pthread_t tid;
+  uint64_t uid;
   size_t depth;
 } ptok_py_tid_slot_t;
 
@@ -36,22 +37,35 @@ typedef struct {
   size_t extra_tids_len;
   size_t extra_tids_cap;
   int enc_busy;
-  pthread_t enc_owner_tid;
+  uint64_t enc_owner_uid;
   int enc_clear_pending;
   int tok_buf_busy;
-  pthread_t tok_buf_owner_tid;
+  uint64_t tok_buf_owner_uid;
   int par_enc_busy;
-  pthread_t par_owner_tid;
+  uint64_t par_owner_uid;
   int par_clear_pending;
 } PyPulsetokObject;
 
+/* Monotonic 64-bit per-thread UID (never recycled across thread exit or glibc `__reclaim_stacks` after `fork()`) */
+static _Atomic(uint64_t) g_next_py_tid_uid = 1ULL;
+static _Thread_local uint64_t g_tls_py_tid_uid = 0ULL;
+
+static inline uint64_t py_current_thread_uid(void) {
+  uint64_t u = g_tls_py_tid_uid;
+  if (__builtin_expect(u == 0ULL, 0)) {
+    u = atomic_fetch_add_explicit(&g_next_py_tid_uid, 1ULL, memory_order_relaxed);
+    g_tls_py_tid_uid = u;
+  }
+  return u;
+}
+
 static pid_t g_last_fork_child_pid = 0;
-static pthread_t g_last_fork_survivor_tid;
+static uint64_t g_last_fork_survivor_uid = 0ULL;
 static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 
 static void ptok_py_atfork_child(void) {
   g_last_fork_child_pid = getpid();
-  g_last_fork_survivor_tid = pthread_self();
+  g_last_fork_survivor_uid = py_current_thread_uid();
 }
 
 static void ptok_py_register_atfork(void) {
@@ -60,7 +74,10 @@ static void ptok_py_register_atfork(void) {
 
 /* Reconcile `PyPulsetokObject` state in a child process after `os.fork()`.
    Always invoked while holding the CPython GIL. Only the thread calling `os.fork()`
-   (`g_last_fork_survivor_tid` / `pthread_self()`) survives in the child; all other parent threads vanished. */
+   (`g_last_fork_survivor_uid`) survives in the child; all other parent threads vanished.
+   Note: forking while another thread is mid-parallel encode is unsupported; as a defensive
+   safeguard against freeing half-mutated pointers, in-flight `par_enc`/`par_tok_buf` owned
+   by a vanished thread are intentionally detached rather than freed in the child. */
 static void sync_py_encoder_after_fork(PyPulsetokObject *self) {
   pid_t cur_pid = getpid();
   if (self->owner_pid == 0) {
@@ -70,13 +87,13 @@ static void sync_py_encoder_after_fork(PyPulsetokObject *self) {
   if (__builtin_expect(self->owner_pid == cur_pid, 1)) {
     return;
   }
-  pthread_t survivor = (g_last_fork_child_pid == cur_pid)
-    ? g_last_fork_survivor_tid
-    : pthread_self();
+  uint64_t survivor = (g_last_fork_child_pid == cur_pid)
+    ? g_last_fork_survivor_uid
+    : py_current_thread_uid();
 
   size_t keep_inline = 0U;
   for (size_t i = 0U; i < self->inline_tids_used; i++) {
-    if (pthread_equal(self->inline_tids[i].tid, survivor)) {
+    if (self->inline_tids[i].uid == survivor) {
       self->inline_tids[keep_inline++] = self->inline_tids[i];
     }
   }
@@ -84,22 +101,22 @@ static void sync_py_encoder_after_fork(PyPulsetokObject *self) {
 
   size_t keep_extra = 0U;
   for (size_t i = 0U; i < self->extra_tids_len; i++) {
-    if (pthread_equal(self->extra_tids[i].tid, survivor)) {
+    if (self->extra_tids[i].uid == survivor) {
       self->extra_tids[keep_extra++] = self->extra_tids[i];
     }
   }
   self->extra_tids_len = keep_extra;
 
-  if (self->enc_busy && !pthread_equal(self->enc_owner_tid, survivor)) {
+  if (self->enc_busy && self->enc_owner_uid != survivor) {
     self->enc_busy = 0;
     self->enc_clear_pending = 0;
   }
-  if (self->tok_buf_busy && !pthread_equal(self->tok_buf_owner_tid, survivor)) {
+  if (self->tok_buf_busy && self->tok_buf_owner_uid != survivor) {
     self->tok_buf = NULL;
     self->tok_cap = 0U;
     self->tok_buf_busy = 0;
   }
-  if (self->par_enc_busy && !pthread_equal(self->par_owner_tid, survivor)) {
+  if (self->par_enc_busy && self->par_owner_uid != survivor) {
     self->par_enc = NULL;
     self->par_tok_buf = NULL;
     self->par_tok_cap = 0U;
@@ -121,21 +138,21 @@ static size_t total_py_active_calls(const PyPulsetokObject *self) {
 }
 
 static int enter_py_call(PyPulsetokObject *self) {
-  pthread_t me = pthread_self();
+  uint64_t me = py_current_thread_uid();
   for (size_t i = 0U; i < self->inline_tids_used; i++) {
-    if (pthread_equal(self->inline_tids[i].tid, me)) {
+    if (self->inline_tids[i].uid == me) {
       self->inline_tids[i].depth++;
       return 0;
     }
   }
   for (size_t i = 0U; i < self->extra_tids_len; i++) {
-    if (pthread_equal(self->extra_tids[i].tid, me)) {
+    if (self->extra_tids[i].uid == me) {
       self->extra_tids[i].depth++;
       return 0;
     }
   }
   if (self->inline_tids_used < PTOK_PY_INLINE_TIDS) {
-    self->inline_tids[self->inline_tids_used].tid = me;
+    self->inline_tids[self->inline_tids_used].uid = me;
     self->inline_tids[self->inline_tids_used].depth = 1U;
     self->inline_tids_used++;
     return 0;
@@ -155,16 +172,16 @@ static int enter_py_call(PyPulsetokObject *self) {
     self->extra_tids = nb;
     self->extra_tids_cap = new_cap;
   }
-  self->extra_tids[self->extra_tids_len].tid = me;
+  self->extra_tids[self->extra_tids_len].uid = me;
   self->extra_tids[self->extra_tids_len].depth = 1U;
   self->extra_tids_len++;
   return 0;
 }
 
 static void leave_py_call(PyPulsetokObject *self) {
-  pthread_t me = pthread_self();
+  uint64_t me = py_current_thread_uid();
   for (size_t i = 0U; i < self->inline_tids_used; i++) {
-    if (pthread_equal(self->inline_tids[i].tid, me)) {
+    if (self->inline_tids[i].uid == me) {
       if (self->inline_tids[i].depth > 1U) {
         self->inline_tids[i].depth--;
       } else {
@@ -175,7 +192,7 @@ static void leave_py_call(PyPulsetokObject *self) {
     }
   }
   for (size_t i = 0U; i < self->extra_tids_len; i++) {
-    if (pthread_equal(self->extra_tids[i].tid, me)) {
+    if (self->extra_tids[i].uid == me) {
       if (self->extra_tids[i].depth > 1U) {
         self->extra_tids[i].depth--;
       } else {
@@ -411,11 +428,11 @@ static PyObject *encode_ordinary_impl(PyPulsetokObject *self, PyObject *arg, int
       leave_py_call(self);
       return NULL;
     }
-    pthread_t me = pthread_self();
+    uint64_t me = py_current_thread_uid();
     self->enc_busy = 1;
-    self->enc_owner_tid = me;
+    self->enc_owner_uid = me;
     self->tok_buf_busy = 1;
-    self->tok_buf_owner_tid = me;
+    self->tok_buf_owner_uid = me;
     if (clear_first || self->enc_clear_pending) {
       ptok_encoder_clear_cache(self->enc);
       self->enc_clear_pending = 0;
@@ -552,7 +569,7 @@ static PyObject *encode_parallel_impl(PyPulsetokObject *self, PyObject *args, in
     size_t pcap = self->par_tok_cap;
     Py_INCREF(text_obj);
     self->par_enc_busy = 1;
-    self->par_owner_tid = pthread_self();
+    self->par_owner_uid = py_current_thread_uid();
 
     size_t out_len = 0U;
     ptok_status_t st = PTOK_OK;
@@ -765,7 +782,7 @@ static PyObject *decode_seq_impl(PyPulsetokObject *self, PyObject *arg, int deco
       return NULL;
     }
     self->tok_buf_busy = 1;
-    self->tok_buf_owner_tid = pthread_self();
+    self->tok_buf_owner_uid = py_current_thread_uid();
     int all_exact_long = 1;
     uint32_t *dst_toks = self->tok_buf;
     for (size_t i = 0U; i < n_toks; i++) {

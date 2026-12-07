@@ -1037,6 +1037,42 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
             raise par_errs[0]
         fork_enc.__init__(str(cl_ptok), True)
 
+        # (c) Surviving-thread re-entrant `os.fork()` inside `__index__()`:
+        #     the calling thread's own `decode_bytes` C frame DOES survive in the child, so `__init__`
+        #     inside `__index__` MUST still raise `RuntimeError` in the child, and once `decode_bytes`
+        #     returns in the child, `__init__` in the child MUST succeed!
+        surv_child_pid = 0
+
+        class SurvivingForkToken:
+            def __index__(self) -> int:
+                nonlocal surv_child_pid
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    surv_child_pid = os.fork()
+                if surv_child_pid == 0:
+                    try:
+                        fork_enc.__init__(str(cl_ptok), True)
+                        os._exit(41)  # must NOT allow re-init while surviving frame is live!
+                    except RuntimeError:
+                        pass
+                return hello_ids[0]
+
+        dec_res = fork_enc.decode_bytes([SurvivingForkToken()])
+        if surv_child_pid == 0:
+            try:
+                if dec_res != b"hello":
+                    os._exit(42)
+                fork_enc.__init__(str(cl_ptok), True)
+                if fork_enc.encode_ordinary("hello") != hello_ids:
+                    os._exit(43)
+                os._exit(0)
+            except BaseException:  # noqa: BLE001
+                os._exit(44)
+        assert dec_res == b"hello"
+        _, swstat = os.waitpid(surv_child_pid, 0)
+        assert os.waitstatus_to_exitcode(swstat) == 0
+        fork_enc.__init__(str(cl_ptok), True)
+
     print("[diff-oracle] r50k parallel boundary, GC/fork re-entrancy & 8-thread shared Python Encoder stress checks passed.")
 
 

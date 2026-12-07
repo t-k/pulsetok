@@ -1626,10 +1626,50 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
   }
 
+  /* 5a-det. Deterministic mid-flight `in_flight_ops > 0` post-`fork()` detach test:
+         pins `in_flight_ops = 1` across `fork()` (guaranteeing 100% deterministic coverage of the
+         defensive detach branch even on 1-core CI runners), verifies child resets all resizable
+         fields (`pool == NULL`, `large_cache_alloc_bytes == 0`, `scratch_cap_bytes == 0`) and
+         re-encodes bit-exactly, while parent restores `in_flight_ops = 0` and frees everything cleanly! */
+  {
+    ptok_encoder_t *det_enc = NULL;
+    assert(ptok_encoder_create(v, &det_enc) == PTOK_OK);
+    assert(ptok_encode_ordinary_parallel_reuse(det_enc, het, het_len, 4U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+    ptok_encoder_clear_cache(det_enc);
+    assert(ptok_encode_ordinary_reuse(det_enc, het, het_len, t_par, het_len + 16U, &n_par) == PTOK_OK);
+    assert(det_enc->pool != NULL && det_enc->large_cache_alloc_bytes > 0U && det_enc->scratch_cap_bytes > 0U);
+    atomic_store_explicit(&det_enc->in_flight_ops, 1U, memory_order_release);
+    fflush(NULL);
+    pid_t dpid = fork();
+    assert(dpid >= 0);
+    if (dpid == 0) {
+      alarm(5U);
+      ptok_encoder_clear_cache(det_enc);
+      if (det_enc->pool != NULL ||
+          det_enc->large_cache_alloc_bytes != 0U ||
+          det_enc->scratch_cap_bytes != 0U ||
+          atomic_load_explicit(&det_enc->in_flight_ops, memory_order_acquire) != 0U) {
+        _exit(4);
+      }
+      size_t dn = 0U;
+      if (ptok_encode_ordinary_reuse(det_enc, het, het_len, t_par, het_len + 16U, &dn) != PTOK_OK ||
+          dn != n_ref ||
+          memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) != 0) {
+        _exit(5);
+      }
+      ptok_encoder_free(det_enc);
+      _exit(0);
+    }
+    atomic_store_explicit(&det_enc->in_flight_ops, 0U, memory_order_release);
+    int dstatus = 0;
+    assert(waitpid(dpid, &dstatus, 0) == dpid);
+    assert(WIFEXITED(dstatus) && WEXITSTATUS(dstatus) == 0);
+    ptok_encoder_free(det_enc);
+  }
+
 #ifndef PTOK_UNDER_TSAN
-  /* 5b. Concurrent mid-flight `fork()` while another parent thread is actively executing
-         `ptok_encode_ordinary_parallel_reuse` (resizing worker `slot->toks` across 72 KiB <-> 144 KiB):
-         child must detach in-flight buffers without double-free, re-encode bit-exactly, and free cleanly! */
+  /* 5b. Concurrent mid-flight `fork()` stress while another parent thread is actively executing
+         `ptok_encode_ordinary_parallel_reuse` (resizing worker `slot->toks` across 72 KiB <-> 144 KiB): */
   {
     ptok_encoder_t *fork_enc = NULL;
     assert(ptok_encoder_create(v, &fork_enc) == PTOK_OK);

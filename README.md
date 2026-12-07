@@ -27,8 +27,8 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust a
 
 | Engine | Language | Native Binary Size | Relative Size | `tiktoken` Exact? | HF `tokenizer.json` BPE & Unigram? |
 | --- | --- | ---: | ---: | --- | --- |
-| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **170.5 KiB** (`174,640` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
-| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **190.3 KiB** (`194,824` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
+| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **170.6 KiB** (`174,688` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
+| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **191.4 KiB** (`196,024` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
 | `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 1.9x | Yes | `.tiktoken` only |
 | `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 2.0x+ | Yes | `.tiktoken` only |
 | OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 16.7x | Reference | `.tiktoken` only |

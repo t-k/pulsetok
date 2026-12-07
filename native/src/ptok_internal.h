@@ -405,6 +405,10 @@ struct ptok_encoder {
   uint32_t large_cache_hand;
   ptok_large_piece_slot_t large_cache[PTOK_LARGE_CACHE_SLOTS];
   ptok_thread_pool_t *pool;
+#ifndef PTOK_CBMC
+  int64_t owner_pid;
+  _Atomic(uint32_t) in_flight_ops;
+#endif
   /* Phase 3: Reusable Viterbi DP & Metaspace scratch buffers */
   size_t meta_cap;
   uint8_t *meta_buf;

@@ -941,7 +941,103 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     if cb_errors:
         raise cb_errors[0]
     assert reentrant_hits >= 6, f"expected >= 6 re-entrancy hits, got {reentrant_hits}"
-    print("[diff-oracle] r50k parallel boundary, GC re-entrancy & 8-thread shared Python Encoder stress checks passed.")
+
+    # Multi-threaded mid-flight `os.fork()` safety tests:
+    # (a) Thread A parked inside `decode_bytes([BlockingToken()])` (GIL released while active call is open):
+    #     forked child must prune vanished Thread A so `__init__` and `encode_ordinary_parallel` succeed,
+    #     while parent must still reject `__init__` until Thread A finishes!
+    if hasattr(os, "fork"):
+        import warnings
+
+        fork_enc = _pulsetok_pyext.Encoder(str(cl_ptok), True)
+        hello_ids = fork_enc.encode_ordinary("hello")
+        entered_ev = threading.Event()
+        release_ev = threading.Event()
+        dec_err: list[BaseException] = []
+
+        class BlockingToken:
+            def __index__(self) -> int:
+                entered_ev.set()
+                release_ev.wait(5.0)
+                return hello_ids[0]
+
+        def blocked_decoder() -> None:
+            try:
+                assert fork_enc.decode_bytes([BlockingToken()]) == b"hello"
+            except BaseException as exc:  # noqa: BLE001
+                dec_err.append(exc)
+
+        bth = threading.Thread(target=blocked_decoder)
+        bth.start()
+        assert entered_ev.wait(5.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            try:
+                fork_enc.__init__(str(cl_ptok), True)
+                if fork_enc.encode_ordinary_parallel(big_reentrant_str, 4) != exp_big_reentrant:
+                    os._exit(21)
+                os._exit(0)
+            except BaseException:  # noqa: BLE001
+                os._exit(22)
+        _, wstat = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(wstat) == 0
+        # Parent still has `bth` live inside `decode_bytes`, so `__init__` MUST raise RuntimeError!
+        try:
+            fork_enc.__init__(str(cl_ptok), True)
+            raise AssertionError("parent __init__ must still fail while decode thread is active")
+        except RuntimeError:
+            pass
+        release_ev.set()
+        bth.join()
+        if dec_err:
+            raise dec_err[0]
+        fork_enc.__init__(str(cl_ptok), True)
+
+        # (b) Thread A continuously executing `encode_ordinary_parallel(..., 4)` (GIL released in C worker pool)
+        #     while main thread forks mid-flight: child must recover `par_enc`, re-encode, and `__init__` cleanly!
+        par_started = threading.Event()
+        par_stop = threading.Event()
+        par_errs: list[BaseException] = []
+
+        def parallel_spinner() -> None:
+            try:
+                while not par_stop.is_set():
+                    par_started.set()
+                    if fork_enc.encode_ordinary_parallel(big_reentrant_str, 4) != exp_big_reentrant:
+                        raise AssertionError("parallel spinner mismatch")
+            except BaseException as exc:  # noqa: BLE001
+                par_errs.append(exc)
+
+        pth = threading.Thread(target=parallel_spinner)
+        pth.start()
+        assert par_started.wait(5.0)
+        try:
+            for _ in range(3):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    cpid = os.fork()
+                if cpid == 0:
+                    try:
+                        if fork_enc.encode_ordinary_parallel(big_reentrant_str, 4) != exp_big_reentrant:
+                            os._exit(31)
+                        fork_enc.__init__(str(cl_ptok), True)
+                        if fork_enc.encode_ordinary_parallel(big_reentrant_str, 4) != exp_big_reentrant:
+                            os._exit(32)
+                        os._exit(0)
+                    except BaseException:  # noqa: BLE001
+                        os._exit(33)
+                _, cwstat = os.waitpid(cpid, 0)
+                assert os.waitstatus_to_exitcode(cwstat) == 0
+        finally:
+            par_stop.set()
+            pth.join()
+        if par_errs:
+            raise par_errs[0]
+        fork_enc.__init__(str(cl_ptok), True)
+
+    print("[diff-oracle] r50k parallel boundary, GC/fork re-entrancy & 8-thread shared Python Encoder stress checks passed.")
 
 
 def main() -> int:

@@ -1400,6 +1400,46 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
   ptok_vocab_free(v_uni);
 }
 
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PTOK_UNDER_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__) && !defined(PTOK_UNDER_TSAN)
+#define PTOK_UNDER_TSAN 1
+#endif
+
+#ifndef PTOK_UNDER_TSAN
+typedef struct {
+  ptok_encoder_t *enc;
+  const uint8_t *buf_a;
+  size_t len_a;
+  const uint8_t *buf_b;
+  size_t len_b;
+  _Atomic(bool) started;
+  _Atomic(bool) stop;
+} concurrent_fork_bg_t;
+
+static void *concurrent_fork_bg_main(void *arg) {
+  concurrent_fork_bg_t *ctx = (concurrent_fork_bg_t *)arg;
+  size_t cap = (ctx->len_b + 64U);
+  uint32_t *out = (uint32_t *)malloc(cap * sizeof(uint32_t));
+  assert(out != NULL);
+  uint64_t iter = 0ULL;
+  while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+    const uint8_t *src = ((iter & 1ULL) == 0ULL) ? ctx->buf_a : ctx->buf_b;
+    size_t slen = ((iter & 1ULL) == 0ULL) ? ctx->len_a : ctx->len_b;
+    size_t n = 0U;
+    ptok_encoder_clear_cache(ctx->enc);
+    assert(ptok_encode_ordinary_parallel_reuse(ctx->enc, src, slen, 4U, out, cap, &n) == PTOK_OK);
+    atomic_store_explicit(&ctx->started, true, memory_order_release);
+    iter++;
+  }
+  free(out);
+  return NULL;
+}
+#endif
+
 static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
   /* Build a `CL100K` Byte-Level BPE vocab containing:
      - Rank inversion: `"bc"` (rank 260) < `"ab"` (rank 261), `"bca"` (rank 262) < `"abc"` (rank 263)
@@ -1559,14 +1599,6 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     assert(pid >= 0);
     if (pid == 0) {
       alarm(5U);
-#if defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define PTOK_UNDER_TSAN 1
-#endif
-#endif
-#if defined(__SANITIZE_THREAD__) && !defined(PTOK_UNDER_TSAN)
-#define PTOK_UNDER_TSAN 1
-#endif
       size_t child_n = 0U;
       ptok_encoder_clear_cache(enc);
 #ifdef PTOK_UNDER_TSAN
@@ -1593,6 +1625,64 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     assert(waitpid(pid, &wstatus, 0) == pid);
     assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
   }
+
+#ifndef PTOK_UNDER_TSAN
+  /* 5b. Concurrent mid-flight `fork()` while another parent thread is actively executing
+         `ptok_encode_ordinary_parallel_reuse` (resizing worker `slot->toks` across 72 KiB <-> 144 KiB):
+         child must detach in-flight buffers without double-free, re-encode bit-exactly, and free cleanly! */
+  {
+    ptok_encoder_t *fork_enc = NULL;
+    assert(ptok_encoder_create(v, &fork_enc) == PTOK_OK);
+    size_t big_het_len = het_len * 2U;
+    uint8_t *big_het = (uint8_t *)malloc(big_het_len);
+    assert(big_het != NULL);
+    memcpy(big_het, het, het_len);
+    memcpy(big_het + het_len, het, het_len);
+
+    concurrent_fork_bg_t bg;
+    memset(&bg, 0, sizeof(bg));
+    bg.enc = fork_enc;
+    bg.buf_a = het;
+    bg.len_a = het_len;
+    bg.buf_b = big_het;
+    bg.len_b = big_het_len;
+    atomic_init(&bg.started, false);
+    atomic_init(&bg.stop, false);
+
+    pthread_t bg_tid;
+    assert(pthread_create(&bg_tid, NULL, concurrent_fork_bg_main, &bg) == 0);
+    while (!atomic_load_explicit(&bg.started, memory_order_acquire)) {
+      sched_yield();
+    }
+    for (int fk = 0; fk < 4; fk++) {
+      while (atomic_load_explicit(&fork_enc->in_flight_ops, memory_order_acquire) == 0U) {
+        sched_yield();
+      }
+      pid_t cpid = fork();
+      assert(cpid >= 0);
+      if (cpid == 0) {
+        alarm(5U);
+        size_t cn = 0U;
+        ptok_encoder_clear_cache(fork_enc);
+        if (ptok_encode_ordinary_parallel_reuse(
+              fork_enc, het, het_len, 4U, t_par, het_len + 16U, &cn) != PTOK_OK ||
+            cn != n_ref ||
+            memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) != 0) {
+          _exit(3);
+        }
+        ptok_encoder_free(fork_enc);
+        _exit(0);
+      }
+      int cstatus = 0;
+      assert(waitpid(cpid, &cstatus, 0) == cpid);
+      assert(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0);
+    }
+    atomic_store_explicit(&bg.stop, true, memory_order_release);
+    assert(pthread_join(bg_tid, NULL) == 0);
+    ptok_encoder_free(fork_enc);
+    free(big_het);
+  }
+#endif
 
   /* 6. `PTOK` v2 `BPE_BYTES` with `byte_level_prefix_space = true` on a 72,000-byte single piece:
         parallel APIs MUST NOT bypass leading `' '` prefix preprocessing! */

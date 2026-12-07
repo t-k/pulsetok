@@ -107,6 +107,7 @@ bool ptok_bpe_heap_entry_is_valid(
 #endif
 
 #ifndef PTOK_CBMC
+static void encoder_sync_after_fork(ptok_encoder_t *enc);
 static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc);
 static void pool_destroy(ptok_thread_pool_t *pool);
 #endif
@@ -242,6 +243,10 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
   enc->vocab = vocab;
   enc->cache_gen = 1U;
   enc->pair_cache_gen = 1U;
+#ifndef PTOK_CBMC
+  enc->owner_pid = (int64_t)getpid();
+  atomic_init(&enc->in_flight_ops, 0U);
+#endif
   *out_enc = enc;
   return PTOK_OK;
 }
@@ -250,6 +255,10 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
   if (enc == NULL) {
     return;
   }
+#ifndef PTOK_CBMC
+  encoder_sync_after_fork(enc);
+  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+#endif
   if (enc->piece_cache != NULL) {
     if (enc->cache_gen == 0xFFFFFFFFU) {
       for (size_t s = 0U; s < PTOK_PIECE_CACHE_CAP; s++) {
@@ -272,6 +281,7 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
   if (enc->pool != NULL) {
     pool_clear_or_abandon_on_fork(enc);
   }
+  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
 #endif
 }
 
@@ -280,6 +290,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
     return;
   }
 #ifndef PTOK_CBMC
+  encoder_sync_after_fork(enc);
   if (enc->pool != NULL) {
     pool_destroy(enc->pool);
     enc->pool = NULL;
@@ -2204,8 +2215,15 @@ ptok_status_t ptok_encode_ordinary_reuse(
       text_len > PTOK_MAX_INPUT_BYTES) {
     return PTOK_ERR_INVALID_ARG;
   }
+#ifndef PTOK_CBMC
+  encoder_sync_after_fork(enc);
+  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+#endif
   size_t wp = 0U;
   ptok_status_t st = encode_span_ordinary(enc->vocab, enc, text, text_len, out_tokens, out_cap, &wp);
+#ifndef PTOK_CBMC
+  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+#endif
   *out_len = wp;
   if (st != PTOK_OK) {
     return st;
@@ -2406,12 +2424,14 @@ struct ptok_thread_pool {
   _Atomic(uint64_t) atomic_epoch;
   _Atomic(size_t) atomic_pending;
   _Atomic(bool) atomic_shutdown;
+  _Atomic(bool) in_dispatch;
 };
 
-/* Abandon a pool inherited across `fork()` in the child process without touching
-   non-existent parent `pthread_t` handles or potentially fork-invalidated mutex/condvar state. */
+/* Abandon a QUIESCENT pool inherited across `fork()` in the child process without touching
+   non-existent parent `pthread_t` handles or potentially fork-invalidated mutex/condvar state.
+   Only called when `in_flight_ops == 0 && !pool->in_dispatch` (all workers were idle at fork). */
 static void pool_abandon_forked_child(ptok_thread_pool_t *pool) {
-  if (pool == NULL) {
+  if (pool == NULL || atomic_load_explicit(&pool->in_dispatch, memory_order_acquire)) {
     return;
   }
   for (size_t s = 0U; s <= pool->n_spawned; s++) {
@@ -2419,6 +2439,62 @@ static void pool_abandon_forked_child(ptok_thread_pool_t *pool) {
     free(pool->slots[s].toks);
   }
   free(pool);
+}
+
+/* Reconcile `enc` in a child process after `fork()`.
+   - Quiescent fork (`in_flight_ops == 0 && !pool->in_dispatch`): all `enc` buffers and worker slots
+     were idle and consistent at `fork()`, so only the dead `pthread_t` pool wrapper is reclaimed.
+   - Mid-flight concurrent fork (`in_flight_ops > 0 || pool->in_dispatch`): another parent thread
+     was actively mutating `enc` or worker slots (potentially mid-`realloc`), so resizable/lazy
+     pointers are detached without `free()` and fixed-size generation caches are reset in place. */
+static void encoder_sync_after_fork(ptok_encoder_t *enc) {
+  int64_t cur_pid = (int64_t)getpid();
+  if (__builtin_expect(enc->owner_pid == cur_pid, 1)) {
+    return;
+  }
+  uint32_t inflight = atomic_load_explicit(&enc->in_flight_ops, memory_order_acquire);
+  bool pool_busy = (enc->pool != NULL &&
+                    atomic_load_explicit(&enc->pool->in_dispatch, memory_order_acquire));
+  if (inflight == 0U && !pool_busy) {
+    if (enc->pool != NULL) {
+      pool_abandon_forked_child(enc->pool);
+      enc->pool = NULL;
+    }
+    enc->owner_pid = cur_pid;
+    return;
+  }
+
+  enc->pool = NULL;
+  memset(enc->large_cache, 0, sizeof(enc->large_cache));
+  enc->large_cache_alloc_bytes = 0U;
+  enc->large_cache_hand = 0U;
+  enc->lin_memo = NULL;
+  enc->scratch_cap_bytes = 0U;
+  enc->alive = NULL;
+  enc->prev_idx = NULL;
+  enc->next_idx = NULL;
+  enc->cur_tok = NULL;
+  enc->heap = NULL;
+  enc->meta_cap = 0U;
+  enc->meta_buf = NULL;
+  enc->viterbi_cap = 0U;
+  enc->viterbi_score = NULL;
+  enc->viterbi_prev = NULL;
+  enc->viterbi_tok = NULL;
+  if (enc->piece_cache != NULL) {
+    for (size_t s = 0U; s < PTOK_PIECE_CACHE_CAP; s++) {
+      enc->piece_cache[s].gen = 0U;
+    }
+  }
+  if (enc->pair_cache != NULL) {
+    for (size_t s = 0U; s < PTOK_DYN_PAIR_CACHE_CAP; s++) {
+      enc->pair_cache[s].gen = 0U;
+    }
+  }
+  enc->cache_gen = 1U;
+  enc->pair_cache_gen = 1U;
+  atomic_store_explicit(&enc->in_flight_ops, 0U, memory_order_release);
+  enc->owner_pid = cur_pid;
 }
 
 static inline void ptok_cpu_relax(void) {
@@ -2594,6 +2670,7 @@ static size_t pool_ensure_slots(ptok_encoder_t *enc, size_t want_slots) {
 }
 
 static void pool_dispatch_and_wait(ptok_thread_pool_t *pool, size_t n_active) {
+  atomic_store_explicit(&pool->in_dispatch, true, memory_order_release);
   pool->active_slots = n_active;
   atomic_store_explicit(&pool->atomic_pending, pool->n_spawned, memory_order_relaxed);
 
@@ -2611,6 +2688,7 @@ static void pool_dispatch_and_wait(ptok_thread_pool_t *pool, size_t n_active) {
   while (atomic_load_explicit(&pool->atomic_pending, memory_order_acquire) > 0U) {
     ptok_cpu_relax();
   }
+  atomic_store_explicit(&pool->in_dispatch, false, memory_order_release);
 }
 
 static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
@@ -3176,8 +3254,12 @@ ptok_status_t ptok_encode_ordinary_parallel_reuse(
   (void)n_threads;
   return ptok_encode_ordinary_reuse(enc, text, text_len, out_tokens, out_cap, out_len);
 #else
-  return encode_ordinary_parallel_core(
+  encoder_sync_after_fork(enc);
+  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_status_t st = encode_ordinary_parallel_core(
     enc->vocab, enc, text, text_len, n_threads, out_tokens, out_cap, out_len);
+  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  return st;
 #endif
 }
 
@@ -3387,8 +3469,16 @@ ptok_status_t ptok_encode_reuse(
       text_len > PTOK_MAX_INPUT_BYTES) {
     return PTOK_ERR_INVALID_ARG;
   }
-  return encode_with_specials_impl(
+#ifndef PTOK_CBMC
+  encoder_sync_after_fork(enc);
+  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+#endif
+  ptok_status_t st = encode_with_specials_impl(
     enc->vocab, enc, text, text_len, opts, out_tokens, out_cap, out_len, out_err_offset);
+#ifndef PTOK_CBMC
+  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+#endif
+  return st;
 }
 
 ptok_status_t ptok_encode(

@@ -2,41 +2,77 @@
 
 `pulsetok` is a dependency-free C11 Byte-Level BPE tokenizer compatible with OpenAI `tiktoken` (`r50k_base` / `gpt2` / `p50k_base` / `p50k_edit`, `cl100k_base`, and `o200k_base`), engineered with a **layered formal verification architecture**.
 
-It combines **Pure F\*** BPE round-trip and unassigned-gap proofs, **Pulse + unpatched KaRaMeL C11 extraction**, **19 C-with-PAL (`c2pulse --portable`) separation-logic kernels**, **Z3 `QF_BV` SIMD/CRC32C/heap-key equivalence proofs**, **8 CBMC bounded model-checking harnesses (`--memory-leak-check --malloc-may-fail`)**, **TLA+ / TLC** lazy-heap protocol verification, **PICT** pairwise models, **Targeted Mutation Testing** (`targeted-mutation-fstar` + `tmtc`), and **9,870 differential checks** against `tiktoken` 0.14.0.
+It combines **Pure F\*** BPE round-trip and unassigned-gap proofs, **Pulse + unpatched KaRaMeL C11 extraction**, **19 C-with-PAL (`c2pulse --portable`) separation-logic kernels**, **Z3 `QF_BV` SIMD/CRC32C/heap-key equivalence proofs**, **10 CBMC bounded model-checking harnesses (`--memory-leak-check --malloc-may-fail`)**, **TLA+ / TLC** lazy-heap protocol verification, **PICT** pairwise models, **Targeted Mutation Testing** (`targeted-mutation-fstar` + `tmtc`), and **9,870 differential checks** against `tiktoken` 0.14.0.
 
-## Key Properties & Head-to-Head Results vs Rust `tiktoken` 0.14.0 (Apple Silicon ARM64)
+## Head-to-Head Comparison Across 7 BPE Engines (Apple Silicon ARM64, Single-Thread)
 
-- **28.1x smaller compiled binary**: `libpulsetok.dylib` is **101.9 KiB** (`104,368` bytes) vs `_tiktoken.cpython-314-darwin.so` at **2,867.1 KiB** (`2,935,904` bytes).
-- **Zero regex engine dependency**: deterministic linear-time pre-tokenizers for `r50k_base`, `cl100k_base`, and `o200k_base` (including the sole non-ASCII Unicode contraction fold `U+017F` `'ſ'`) backed by a two-stage 8-class Unicode table exhaustively verified across all **1,112,064** Unicode scalar values against `tiktoken` 0.14.0 (`CoreBPE`), accelerated by Z3-verified 16-byte ARM64 NEON / x86-64 SSE2 scanners.
-- **Faster warm-cache initialization in both `.tiktoken` and `.ptok` `mmap` modes**:
+Benchmarked via `make bench` (`tools/bench_compare.py`) against **6 major Rust and C++ OSS BPE engines**:
+- **OpenAI `tiktoken` 0.14.0** (Rust + `fancy-regex`)
+- **GitHub `rs-bpe` 0.1.0** (Rust non-backtracking automaton + linear DP)
+- **`splintr-rs` 0.22.2** (Rust custom pre-tokenizer + piece memoization cache)
+- **`Quicktok` (`quicktok-v1` 0.4.0)** (C++ handwritten scanner + 2-byte trie + validity memos)
+- **`TokenDagger` 0.1.1** (C++17 + PCRE2 JIT)
+- **HuggingFace `tokenizers` 0.23.3** (Rust `tokenizers`)
 
-| Encoding | `tiktoken` `.tiktoken` Parse + Build | `pulsetok` `.tiktoken` Parse + Build | `pulsetok` `.ptok` `mmap` + Full Audit (`verify_crc=true`) | `pulsetok` Trusted `.ptok` `mmap` (`verify_crc=false`) |
+### 1. Compiled Native Binary Footprint & `tiktoken` Exactness
+
+| Engine | Language | Native Binary Size | Relative Size | `tiktoken` Token-Exact? |
+| --- | --- | ---: | ---: | --- |
+| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **102.2 KiB** (`104,672` B) | **1.0x** | **Yes (9,870/9,870 diff checks)** |
+| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **120.7 KiB** (`123,560` B) | **1.2x** | **Yes** |
+| `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 3.2x | Yes |
+| `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 3.4x+ | Yes |
+| OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 27.9x | Reference |
+| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 91.9x | **No** (diverges on `cl100k` `(?!\S)`) |
+| `splintr-rs` (`_core.abi3.so`, bundled vocabs) | Rust | 36,420.0 KiB (`37,294,032` B) | 356.3x | Yes |
+| GitHub `rs-bpe` (`bpe.so`, bundled vocabs) | Rust | 48,374.5 KiB (`49,535,472` B) | 473.2x | Yes |
+
+### 2. Warm-Cache Vocabulary Initialization Latency
+
+| Encoding | `tiktoken` `.tiktoken` Parse + Build | `pulsetok` `.tiktoken` Parse + Build | `pulsetok` `.ptok` `mmap` + Full Bijective Audit | `pulsetok` Trusted `.ptok` `mmap` |
 | --- | ---: | ---: | ---: | ---: |
-| `cl100k_base` | 36.78 ms | **8.90 ms (4.13x)** | **3.82 ms (9.6x)** | **0.015 ms (2,418x)** |
-| `o200k_base` | 91.53 ms | **22.82 ms (4.01x)** | **9.05 ms (10.1x)** | **0.023 ms (4,046x)** |
+| `cl100k_base` | 33.61 ms | **8.46 ms (3.97x)** | **3.67 ms (9.2x)** | **0.0139 ms (2,415x)** |
+| `o200k_base` | 69.21 ms | **17.28 ms (4.01x)** | **7.40 ms (9.4x)** | **0.0197 ms (3,512x)** |
 
-- **Faster encoding across all workloads in both Buffer API and End-to-End Python `list[int]` views**:
-  - **Buffer API View (`Buf`)**: compares `tiktoken` `CoreBPE.encode_to_tiktoken_buffer(text, set())` (its fastest zero-Python-list Rust `u32` buffer wrapper API from Python `str`) against `ptok_encode_ordinary_reuse` on UTF-8 byte buffers into a caller-reused C `uint32_t` buffer, and `CoreBPE.decode_bytes` against `ptok_decode_bytes` into a caller-reused C `uint8_t` buffer.
-  - **End-to-End Python View (`Py`)**: compares `CoreBPE.encode_ordinary(text) -> list[int]` (compiled PyO3 CPython extension) against calling `libpulsetok.dylib` through stock Python `ctypes` **including** per-call `text.encode("utf-8")`, fresh output buffer allocation, and materializing a fresh Python `list[int]`. *(Note: for decoding from a Python `list[int]`, stock `ctypes` varargs `(c_uint32 * N)(*ids)` unpacks $N$ Python integers in bytecode at `38–189 MiB/s`; passing contiguous `uint32_t` buffers / NumPy arrays runs at the C buffer decode rates shown below.)*
+### 3. Single-Thread Encoding Throughput (MiB/s — Per-Call Cold Piece Cache)
 
-| Encoding | Workload | `tiktoken` Buf (MiB/s) | `pulsetok` Buf (MiB/s) | Buf Encode Speedup | `tiktoken` Py `list[int]` (MiB/s) | `pulsetok` `ctypes` `list[int]` (MiB/s) | Py Encode Speedup | Buf Decode (`pulsetok` vs `tiktoken`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cl100k_base` | English Prose (1 MiB) | 30.6 | 204.8 | **6.69x** | 28.4 | 107.7 | **3.80x** | 1484.0 vs 436.0 MiB/s (**3.40x**) |
-| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 17.6 | 139.5 | **7.92x** | 16.5 | 71.9 | **4.37x** | 544.7 vs 175.9 MiB/s (**3.10x**) |
-| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 30.5 | 66.4 | **2.18x** | 27.3 | 41.1 | **1.50x** | 980.9 vs 211.8 MiB/s (**4.63x**) |
-| `cl100k_base` | Adversarial Long Piece (64 KiB) | 8.7 | 12.9 | **1.48x** | 9.7 | 12.6 | **1.31x** | 3835.4 vs 903.2 MiB/s (**4.25x**) |
-| `o200k_base` | English Prose (1 MiB) | 42.6 | 196.8 | **4.62x** | 38.6 | 118.3 | **3.06x** | 1558.4 vs 439.1 MiB/s (**3.55x**) |
-| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 31.7 | 170.2 | **5.36x** | 29.3 | 87.4 | **2.98x** | 616.7 vs 212.4 MiB/s (**2.90x**) |
-| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 41.8 | 68.6 | **1.64x** | 37.8 | 51.3 | **1.36x** | 1459.4 vs 383.9 MiB/s (**3.80x**) |
-| `o200k_base` | Adversarial Long Piece (64 KiB) | 12.0 | 16.2 | **1.34x** | 11.9 | 15.8 | **1.33x** | 4480.3 vs 1045.9 MiB/s (**4.28x**) |
+To avoid cross-iteration whole-document cache inflation, both `splintr-rs` and `pulsetok` clear their piece memoization caches **before every call** in the table below (`splintr` cold vs `pulsetok Py` cold & `pulsetok Buf(C)` cold).
+- **`pulsetok Py`**: CPython C-API extension (`_pulsetok_pyext.so`) taking a Python `str` and materializing a fresh Python `list[int]`, matching the exact Python interface of `HF`, `tiktoken`, `TokenDagger`, `rs-bpe`, `splintr`, and `Quicktok`.
+- **`pulsetok Buf(C)`**: Direct C API (`ptok_encode_ordinary_reuse`) writing `uint32_t` token IDs into a caller-reused buffer without Python `PyLong` list allocation. (For comparison, `tiktoken`'s zero-list buffer API `encode_to_tiktoken_buffer` runs at `11.8–55.7 MiB/s`, and `splintr.encode_raw` runs at `125.5–268.9 MiB/s` on prose/code/Japanese.)
+
+| Encoding | Workload | HF `tokenizers` | `tiktoken` | `TokenDagger` | `rs-bpe` | `splintr-rs` | `Quicktok` | **`pulsetok` Py** | **`pulsetok` Buf (C)** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cl100k_base` | English Prose (1 MiB) | 6.4* | 32.5 | 24.4 | 75.1 | 248.7 | 276.1 | **276.9** | **514.4** |
+| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 5.0* | 20.5 | 22.0 | 48.7 | 132.4 | 153.3 | 128.2 | **200.5** |
+| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 7.2* | 34.8 | 22.3 | 72.2 | 202.3 | 168.8 | 136.1 | **192.8** |
+| `cl100k_base` | Adversarial Homogeneous (64 KiB) | 6.4 | 11.9 | 0.06 | 209.2 | 29.5 | 549.8 | **837.9** | **3694.0** |
+| `cl100k_base` | Adversarial Heterogeneous (64 KiB) | 6.5 | 11.5 | 0.07 | 72.3 | 27.3 | **190.5** | 16.0 | 16.1 |
+| `o200k_base` | English Prose (1 MiB) | 6.4 | 51.6 | 23.8 | 80.9 | 265.3 | 285.5 | **295.3** | **484.9** |
+| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 4.9 | 29.9 | 21.3 | 47.9 | 120.0 | 134.4 | 127.3 | **196.6** |
+| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 7.4 | 38.2 | 20.6 | 80.1 | 216.0 | 166.3 | 171.5 | **265.9** |
+| `o200k_base` | Adversarial Homogeneous (64 KiB) | 6.5 | 12.0 | 0.06 | 212.1 | 29.4 | 427.6 | **851.4** | **5060.7** |
+| `o200k_base` | Adversarial Heterogeneous (64 KiB) | 6.3 | 11.4 | 0.07 | 53.4 | 25.7 | **125.9** | 15.5 | 15.6 |
+
+*\*HuggingFace `tokenizers` does not support lookahead `(?!\S)` in its standard `Regex` pre-tokenizer and diverges from `tiktoken` on `cl100k_base` whitespace splits.*
+
+### 4. Decoding Throughput (`list[int] -> bytes` & C Buffer `uint32_t* -> uint8_t*`, MiB/s)
+
+| Encoding | Workload | `Quicktok` Py | `tiktoken` Py | `splintr-rs` Py | **`pulsetok` Py** | **`pulsetok` Buf (C)** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `cl100k_base` | English Prose (1 MiB) | 373.0 | 513.3 | 545.0 | **1166.4** | **1670.5** |
+| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 199.9 | 213.4 | 282.9 | **511.0** | **603.4** |
+| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 194.9 | 262.8 | 301.7 | **745.0** | **1151.8** |
+| `o200k_base` | English Prose (1 MiB) | 391.8 | 526.2 | 567.5 | **1216.8** | **1735.1** |
+| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 196.8 | 211.1 | 272.9 | **501.5** | **597.4** |
+| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 293.5 | 393.9 | 435.5 | **956.2** | **1470.7** |
 
 ## Building & Running Verification Gates
 
 ```sh
 make build           # Builds test_main, ptok_cli, and libpulsetok.dylib (-std=c11 -O3 -flto -Wall -Wextra -Werror)
-make test            # Runs C11 unit, corruption, and boundary integration tests
+make test            # Runs C11 unit, corruption, cache, and boundary integration tests
 make diff-test       # Runs 9,870+ differential checks across r50k/cl100k/o200k against tiktoken 0.14.0
-make bench           # Runs head-to-head benchmark vs Rust tiktoken (saves build/bench_results.json)
+make bench           # Runs 7-engine head-to-head benchmark (saves build/bench_results.json)
 make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, C-with-PAL, CBMC, unit, and diff tests
 make verify-mutation # Runs targeted-mutation-fstar and targeted-mutation-c (tmtc)
 ```

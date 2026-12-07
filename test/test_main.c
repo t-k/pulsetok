@@ -613,7 +613,8 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   assert(ptok_encode_reuse(enc, (const uint8_t *)"a", 1U, NULL, NULL, 1U, &n_toks, NULL) == PTOK_ERR_INVALID_ARG);
   assert(ptok_encode_reuse(enc, (const uint8_t *)"a", PTOK_MAX_INPUT_BYTES + 1U, NULL, toks, 4U, &n_toks, NULL) == PTOK_ERR_INVALID_ARG);
 
-  /* Exact boundary between small stack BPE (64) and heap BPE (65, 135) */
+  /* Exact boundary between small stack BPE (64), homogeneous exact BPE (65, 135),
+     and heterogeneous lazy-heap BPE (65..135) */
   uint8_t a135[135];
   memset(a135, 'a', sizeof(a135));
   for (size_t sz = 63U; sz <= 66U; sz++) {
@@ -628,6 +629,35 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   /* Exact out_cap boundary (35 succeeds, 34 fails with BUFFER_TOO_SMALL) */
   assert(ptok_encode_ordinary_reuse(enc, a135, sizeof(a135), toks, 35U, &n_toks) == PTOK_OK && n_toks == 35U);
   assert(ptok_encode_ordinary_reuse(enc, a135, sizeof(a135), toks, 34U, &n_toks) == PTOK_ERR_BUFFER_TOO_SMALL && n_toks == 35U);
+
+  /* Heterogeneous >64B piece exercises lazy-heap BPE (`bpe_merge_large_heap`) + scratch reuse */
+  uint8_t het130[130];
+  for (size_t i = 0U; i < sizeof(het130); i++) {
+    het130[i] = (i % 5U == 4U) ? 'b' : 'a';
+  }
+  uint32_t het_uncached[140];
+  size_t het_un_len = 0U;
+  assert(ptok_encode_ordinary(v, het130, sizeof(het130), het_uncached, 140U, &het_un_len) == PTOK_OK);
+  assert(ptok_encode_ordinary_reuse(enc, het130, sizeof(het130), toks, 140U, &n_toks) == PTOK_OK);
+  assert(n_toks == het_un_len && memcmp(toks, het_uncached, n_toks * sizeof(uint32_t)) == 0);
+
+  /* Multi-token piece memoization cache (`cold miss -> warm hit -> clear_cache -> wraparound`) */
+  const char *multi_rep = "hellohello worldworld hellohello worldworld";
+  uint32_t exp_mrep[32];
+  size_t exp_mlen = 0U;
+  assert(ptok_encode_ordinary(v, (const uint8_t *)multi_rep, strlen(multi_rep), exp_mrep, 32U, &exp_mlen) == PTOK_OK);
+  ptok_encoder_clear_cache(NULL);
+  ptok_encoder_clear_cache(enc);
+  assert(ptok_encode_ordinary_reuse(enc, (const uint8_t *)multi_rep, strlen(multi_rep), toks, 32U, &n_toks) == PTOK_OK);
+  assert(n_toks == exp_mlen && memcmp(toks, exp_mrep, n_toks * sizeof(uint32_t)) == 0);
+  /* Warm hit + exact out_cap check on cached path */
+  assert(ptok_encode_ordinary_reuse(enc, (const uint8_t *)multi_rep, strlen(multi_rep), toks, exp_mlen - 1U, &n_toks) ==
+         PTOK_ERR_BUFFER_TOO_SMALL && n_toks == exp_mlen);
+  enc->cache_gen = 0xFFFFFFFFU;
+  ptok_encoder_clear_cache(enc);
+  assert(enc->cache_gen == 1U);
+  assert(ptok_encode_ordinary_reuse(enc, (const uint8_t *)multi_rep, strlen(multi_rep), toks, 32U, &n_toks) == PTOK_OK);
+  assert(n_toks == exp_mlen && memcmp(toks, exp_mrep, n_toks * sizeof(uint32_t)) == 0);
 
   /* Special token modes & exact out_cap boundary */
   const char *with_spec = "hello<|endoftext|><|fim_prefix|>a";

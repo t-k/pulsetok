@@ -161,15 +161,27 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
   if (vocab == NULL || out_enc == NULL) {
     return PTOK_ERR_INVALID_ARG;
   }
-  ptok_encoder_t *enc = (ptok_encoder_t *)malloc(sizeof(ptok_encoder_t));
+  ptok_encoder_t *enc = (ptok_encoder_t *)calloc(1U, sizeof(ptok_encoder_t));
   if (enc == NULL) {
     *out_enc = NULL;
     return PTOK_ERR_OOM;
   }
-  memset(enc, 0, sizeof(*enc));
   enc->vocab = vocab;
+  enc->cache_gen = 1U;
   *out_enc = enc;
   return PTOK_OK;
+}
+
+void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
+  if (enc == NULL) {
+    return;
+  }
+  if (enc->cache_gen == 0xFFFFFFFFU) {
+    memset(enc->piece_cache, 0, sizeof(enc->piece_cache));
+    enc->cache_gen = 1U;
+  } else {
+    enc->cache_gen += 1U;
+  }
 }
 
 void ptok_encoder_free(ptok_encoder_t *enc) {
@@ -229,14 +241,18 @@ static inline ptok_heap_node_t heap_pop(ptok_heap_node_t *heap, size_t *heap_len
   return top;
 }
 
-/* Stack-resident BPE merge for pieces of length 2..=PTOK_SMALL_BPE_MAX (zero heap allocs) */
-static ptok_status_t bpe_merge_small_stack(
+/* Stack-resident BPE merge for pieces of length 2..=PTOK_SMALL_BPE_MAX (zero heap allocs).
+   Optionally copies the produced token sequence (when `<= PTOK_PIECE_CACHE_MAX_TOKS`) into `opt_cache_slot`. */
+static ptok_status_t bpe_merge_small_stack_cached(
   const ptok_vocab_t *vocab,
   const uint8_t *piece,
   size_t piece_len,
   uint32_t *out_tokens,
   size_t out_cap,
-  size_t *io_pos
+  size_t *io_pos,
+  ptok_piece_cache_slot_t *opt_cache_slot,
+  uint32_t cache_gen,
+  uint32_t h32
 ) {
   uint16_t starts[PTOK_SMALL_BPE_MAX + 1U];
   uint32_t ranks[PTOK_SMALL_BPE_MAX];
@@ -288,6 +304,19 @@ static ptok_status_t bpe_merge_small_stack(
     }
   }
 
+  if (opt_cache_slot != NULL && piece_len <= PTOK_PIECE_CACHE_MAX_KEY && count <= PTOK_PIECE_CACHE_MAX_TOKS) {
+    opt_cache_slot->gen = cache_gen;
+    opt_cache_slot->hash32 = h32;
+    opt_cache_slot->key_len = (uint16_t)piece_len;
+    opt_cache_slot->n_toks = (uint16_t)count;
+    for (size_t i = 0U; i < piece_len; i++) {
+      opt_cache_slot->key[i] = piece[i];
+    }
+    for (size_t i = 0U; i < count; i++) {
+      opt_cache_slot->toks[i] = tok_ids[i];
+    }
+  }
+
   size_t wp = *io_pos;
   size_t next_wp = 0U;
   if (!checked_add_sz(wp, count, &next_wp)) {
@@ -296,6 +325,162 @@ static ptok_status_t bpe_merge_small_stack(
   if (next_wp <= out_cap && out_tokens != NULL) {
     for (size_t i = 0U; i < count; i++) {
       out_tokens[wp + i] = tok_ids[i];
+    }
+  }
+  *io_pos = next_wp;
+  return PTOK_OK;
+}
+
+#ifdef PTOK_CBMC
+static ptok_status_t bpe_merge_small_stack(
+  const ptok_vocab_t *vocab,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  return bpe_merge_small_stack_cached(vocab, piece, piece_len, out_tokens, out_cap, io_pos, NULL, 0U, 0U);
+}
+#endif
+
+/* Exact O(log N + max_token_bytes) leftmost-greedy BPE for homogeneous single-byte runs `b^N`
+   (e.g. long whitespace indentation, divider lines, or adversarial repeated-char inputs).
+   Zero heap allocations; `tail` is bounded by `<= floor(log2(N)) + 1 <= 32` entries. */
+static inline uint32_t homo_lookup_rank(
+  const ptok_vocab_t *vocab,
+  const uint8_t *piece,
+  size_t piece_len,
+  size_t byte_k
+) {
+  if (byte_k == 0U || byte_k > piece_len || byte_k > (size_t)vocab->max_token_bytes) {
+    return PTOK_RANK_NONE;
+  }
+  if (byte_k == 1U) {
+    return vocab->byte_to_rank[piece[0]];
+  }
+  if (byte_k == 2U && vocab->pair2_to_rank != NULL) {
+    uint32_t b = (uint32_t)piece[0];
+    return vocab->pair2_to_rank[(b << 8U) | b];
+  }
+  return ptok_vocab_lookup_bytes(vocab, piece, byte_k);
+}
+
+static inline bool is_homogeneous_piece(const uint8_t *piece, size_t piece_len) {
+  if (piece_len < 2U) {
+    return true;
+  }
+  uint8_t b0 = piece[0];
+  if (piece[1] != b0 || piece[piece_len - 1U] != b0 || piece[piece_len >> 1U] != b0) {
+    return false;
+  }
+#ifdef PTOK_CBMC
+  for (size_t i = 1U; i < piece_len; i++) {
+    if (piece[i] != b0) {
+      return false;
+    }
+  }
+  return true;
+#else
+  return memcmp(piece, piece + 1U, piece_len - 1U) == 0;
+#endif
+}
+
+static ptok_status_t bpe_merge_homogeneous_exact(
+  const ptok_vocab_t *vocab,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  size_t q = piece_len;
+  size_t cur_len = 1U;
+  uint32_t cur_tok = vocab->byte_to_rank[piece[0]];
+#ifdef PTOK_CBMC
+  size_t tail_len[8];
+  uint32_t tail_tok[8];
+#else
+  size_t tail_len[64];
+  uint32_t tail_tok[64];
+#endif
+  size_t m = 0U;
+
+  for (;;) {
+    uint32_t r_tt = (q >= 2U && cur_len <= piece_len / 2U)
+      ? homo_lookup_rank(vocab, piece, piece_len, cur_len * 2U)
+      : PTOK_RANK_NONE;
+    uint32_t r_bd = (q >= 1U && m >= 1U && cur_len <= piece_len - tail_len[0])
+      ? homo_lookup_rank(vocab, piece, piece_len, cur_len + tail_len[0])
+      : PTOK_RANK_NONE;
+
+    uint32_t best_tail_r = PTOK_RANK_NONE;
+    size_t best_tail_idx = 0U;
+    if (m >= 2U) {
+      for (size_t idx = 0U; idx + 1U < m; idx++) {
+        uint32_t r = homo_lookup_rank(vocab, piece, piece_len, tail_len[idx] + tail_len[idx + 1U]);
+        if (r < best_tail_r) {
+          best_tail_r = r;
+          best_tail_idx = idx;
+        }
+      }
+    }
+
+    uint32_t best = r_tt;
+    if (r_bd < best) {
+      best = r_bd;
+    }
+    if (best_tail_r < best) {
+      best = best_tail_r;
+    }
+    if (best == PTOK_RANK_NONE) {
+      break;
+    }
+
+    /* Leftmost tie-breaking: prefix `(T, T)` < boundary `(T, tail[0])` < internal `tail[idx]` */
+    if (r_tt == best) {
+      if ((q & 1U) != 0U) {
+        for (size_t k = m; k > 0U; k--) {
+          tail_len[k] = tail_len[k - 1U];
+          tail_tok[k] = tail_tok[k - 1U];
+        }
+        tail_len[0] = cur_len;
+        tail_tok[0] = cur_tok;
+        m++;
+      }
+      q >>= 1U;
+      cur_len <<= 1U;
+      cur_tok = r_tt;
+    } else if (r_bd == best) {
+      q -= 1U;
+      tail_len[0] += cur_len;
+      tail_tok[0] = r_bd;
+    } else {
+      tail_len[best_tail_idx] += tail_len[best_tail_idx + 1U];
+      tail_tok[best_tail_idx] = best_tail_r;
+      for (size_t k = best_tail_idx + 1U; k + 1U < m; k++) {
+        tail_len[k] = tail_len[k + 1U];
+        tail_tok[k] = tail_tok[k + 1U];
+      }
+      m--;
+    }
+  }
+
+  size_t total_out = 0U;
+  if (!checked_add_sz(q, m, &total_out)) {
+    return PTOK_ERR_BUFFER_TOO_SMALL;
+  }
+  size_t wp = *io_pos;
+  size_t next_wp = 0U;
+  if (!checked_add_sz(wp, total_out, &next_wp)) {
+    return PTOK_ERR_BUFFER_TOO_SMALL;
+  }
+  if (next_wp <= out_cap && out_tokens != NULL) {
+    for (size_t i = 0U; i < q; i++) {
+      out_tokens[wp + i] = cur_tok;
+    }
+    for (size_t j = 0U; j < m; j++) {
+      out_tokens[wp + q + j] = tail_tok[j];
     }
   }
   *io_pos = next_wp;
@@ -427,10 +612,88 @@ static inline ptok_status_t encode_piece_into(
     return PTOK_OK;
   }
 
-  /* Whole-piece vocabulary shortcut (hits ~80-90% of words in natural text & code!) */
+  /* Exact O(1) 2-byte piece resolution via flat 256 KiB `pair2_to_rank` table */
+  if (piece_len == 2U && vocab->pair2_to_rank != NULL) {
+    uint32_t r2 = vocab->pair2_to_rank[((uint32_t)piece[0] << 8U) | (uint32_t)piece[1]];
+    size_t wp = *io_pos;
+    if (r2 != PTOK_RANK_NONE) {
+      if (wp < out_cap && out_tokens != NULL) {
+        out_tokens[wp] = r2;
+      }
+      if (!checked_add_sz(wp, 1U, io_pos)) {
+        return PTOK_ERR_BUFFER_TOO_SMALL;
+      }
+      return PTOK_OK;
+    }
+    size_t next_wp = 0U;
+    if (!checked_add_sz(wp, 2U, &next_wp)) {
+      return PTOK_ERR_BUFFER_TOO_SMALL;
+    }
+    if (next_wp <= out_cap && out_tokens != NULL) {
+      out_tokens[wp] = vocab->byte_to_rank[piece[0]];
+      out_tokens[wp + 1U] = vocab->byte_to_rank[piece[1]];
+    }
+    *io_pos = next_wp;
+    return PTOK_OK;
+  }
+
+  /* Direct-mapped L2-resident piece memoization cache (`3..=52` bytes -> `1..=16` tokens) */
+  ptok_piece_cache_slot_t *cache_slot = NULL;
+  uint32_t h32 = 0U;
+  uint32_t cgen = 0U;
+  bool have_h32 = false;
+  if (opt_enc != NULL && piece_len <= PTOK_PIECE_CACHE_MAX_KEY) {
+    h32 = ptok_hash_bytes32(piece, piece_len);
+    have_h32 = true;
+    cgen = opt_enc->cache_gen;
+    cache_slot = &opt_enc->piece_cache[h32 & PTOK_PIECE_CACHE_MASK];
+    if (cache_slot->gen == cgen && cache_slot->hash32 == h32 &&
+        (size_t)cache_slot->key_len == piece_len) {
+      bool eq = true;
+#ifdef PTOK_CBMC
+      for (size_t i = 0U; i < piece_len; i++) {
+        if (cache_slot->key[i] != piece[i]) {
+          eq = false;
+          break;
+        }
+      }
+#else
+      eq = (memcmp(cache_slot->key, piece, piece_len) == 0);
+#endif
+      if (eq) {
+        size_t nt = (size_t)cache_slot->n_toks;
+        size_t wp = *io_pos;
+        size_t next_wp = 0U;
+        if (!checked_add_sz(wp, nt, &next_wp)) {
+          return PTOK_ERR_BUFFER_TOO_SMALL;
+        }
+        if (next_wp <= out_cap && out_tokens != NULL) {
+          for (size_t i = 0U; i < nt; i++) {
+            out_tokens[wp + i] = cache_slot->toks[i];
+          }
+        }
+        *io_pos = next_wp;
+        return PTOK_OK;
+      }
+    }
+  }
+
+  /* Whole-piece vocabulary shortcut (reusing `h32` when already computed) */
   if (piece_len <= (size_t)vocab->max_token_bytes) {
-    uint32_t whole = ptok_vocab_lookup_bytes(vocab, piece, piece_len);
+    uint32_t whole = have_h32
+      ? ptok_vocab_lookup_bytes_prehashed(vocab, piece, piece_len, h32)
+      : ptok_vocab_lookup_bytes(vocab, piece, piece_len);
     if (whole != PTOK_RANK_NONE) {
+      if (cache_slot != NULL) {
+        cache_slot->gen = cgen;
+        cache_slot->hash32 = h32;
+        cache_slot->key_len = (uint16_t)piece_len;
+        cache_slot->n_toks = 1U;
+        for (size_t i = 0U; i < piece_len; i++) {
+          cache_slot->key[i] = piece[i];
+        }
+        cache_slot->toks[0] = whole;
+      }
       size_t wp = *io_pos;
       if (wp < out_cap && out_tokens != NULL) {
         out_tokens[wp] = whole;
@@ -445,7 +708,8 @@ static inline ptok_status_t encode_piece_into(
 #ifdef PTOK_CBMC
   assert(piece_len <= 4U);
   if (piece_len <= PTOK_SMALL_BPE_MAX) {
-    return bpe_merge_small_stack(vocab, piece, piece_len, out_tokens, out_cap, io_pos);
+    return bpe_merge_small_stack_cached(
+      vocab, piece, piece_len, out_tokens, out_cap, io_pos, cache_slot, cgen, h32);
   }
   uint8_t s_alive[4];
   uint32_t s_prev[4];
@@ -456,7 +720,11 @@ static inline ptok_status_t encode_piece_into(
     vocab, s_alive, s_prev, s_next, s_tok, s_heap, piece, piece_len, out_tokens, out_cap, io_pos);
 #else
   if (piece_len <= PTOK_SMALL_BPE_MAX) {
-    return bpe_merge_small_stack(vocab, piece, piece_len, out_tokens, out_cap, io_pos);
+    return bpe_merge_small_stack_cached(
+      vocab, piece, piece_len, out_tokens, out_cap, io_pos, cache_slot, cgen, h32);
+  }
+  if (is_homogeneous_piece(piece, piece_len)) {
+    return bpe_merge_homogeneous_exact(vocab, piece, piece_len, out_tokens, out_cap, io_pos);
   }
 
   if (opt_enc != NULL) {

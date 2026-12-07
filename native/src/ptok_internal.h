@@ -163,6 +163,28 @@ typedef struct ptok_heap_node {
   uint32_t right_end;
 } ptok_heap_node_t;
 
+#ifdef PTOK_CBMC
+#define PTOK_PIECE_CACHE_CAP 4U
+#define PTOK_PIECE_CACHE_MAX_KEY 4U
+#define PTOK_PIECE_CACHE_MAX_TOKS 4U
+#else
+#define PTOK_PIECE_CACHE_CAP 4096U
+#define PTOK_PIECE_CACHE_MAX_KEY 52U
+#define PTOK_PIECE_CACHE_MAX_TOKS 16U
+#endif
+#define PTOK_PIECE_CACHE_MASK (PTOK_PIECE_CACHE_CAP - 1U)
+
+/* Direct-mapped memoization cache slot for multi-token & single-token pre-tokenized pieces
+   (128 bytes = 2 cache lines in release mode; caches exact greedy BPE outputs for `enc->vocab`) */
+typedef struct ptok_piece_cache_slot {
+  uint32_t gen;
+  uint32_t hash32;
+  uint16_t key_len;
+  uint16_t n_toks;
+  uint8_t key[PTOK_PIECE_CACHE_MAX_KEY];
+  uint32_t toks[PTOK_PIECE_CACHE_MAX_TOKS];
+} ptok_piece_cache_slot_t;
+
 struct ptok_encoder {
   const ptok_vocab_t *vocab;
   size_t scratch_cap_bytes;
@@ -171,6 +193,8 @@ struct ptok_encoder {
   uint32_t *next_idx;
   uint32_t *cur_tok;
   ptok_heap_node_t *heap;
+  uint32_t cache_gen;
+  ptok_piece_cache_slot_t piece_cache[PTOK_PIECE_CACHE_CAP];
 };
 
 /* Fast inline UTF-8 + Unicode category step (ASCII 1-byte fast path + Pulse RFC 3629 fallback) */
@@ -180,6 +204,12 @@ uint8_t ptok_utf8_cat_step(const uint8_t *buf, size_t len, size_t pos, uint32_t 
 /* Vocabulary lookup helpers */
 uint32_t ptok_hash_bytes32(const uint8_t *bytes, size_t len);
 uint32_t ptok_vocab_lookup_bytes(const ptok_vocab_t *vocab, const uint8_t *bytes, size_t len);
+uint32_t ptok_vocab_lookup_bytes_prehashed(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t h32
+);
 uint32_t ptok_crc32c_compute(const uint8_t *data, size_t len);
 
 #endif /* !C2PULSE */

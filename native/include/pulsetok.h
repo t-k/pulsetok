@@ -130,8 +130,9 @@ size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab);
 size_t ptok_vocab_special_count(const ptok_vocab_t *vocab);
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
 
-/* Reusable zero-allocation scratch encoder context */
+/* Reusable zero-allocation scratch & direct-mapped piece-cache encoder context */
 ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **out_enc);
+void ptok_encoder_clear_cache(ptok_encoder_t *enc);
 void ptok_encoder_free(ptok_encoder_t *enc);
 
 /* Encode ordinary text/bytes (ignores special tokens; lossless for all byte slices) */

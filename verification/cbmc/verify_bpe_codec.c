@@ -198,6 +198,62 @@ void proof_bpe_roundtrip_and_equiv(void) {
   }
 }
 
+/* Harness 2c: Symbolic homogeneous single-byte run (`b^2 .. b^4`) exact agreement
+   between `bpe_merge_homogeneous_exact` and `bpe_merge_small_stack` */
+void proof_bpe_homogeneous_equiv(void) {
+  cbmc_fixture_t fx;
+  init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
+
+  uint8_t b = nondet_u8();
+  __CPROVER_assume(is_rep_byte(b));
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 2U && len <= 4U);
+  uint8_t sym[4] = {b, b, b, b};
+
+  uint32_t stoks[4], htoks[4];
+  size_t sn = 0U, hn = 0U;
+  assert(bpe_merge_small_stack(&fx.vocab, sym, len, stoks, 4U, &sn) == PTOK_OK);
+  assert(bpe_merge_homogeneous_exact(&fx.vocab, sym, len, htoks, 4U, &hn) == PTOK_OK);
+  assert(hn == sn);
+  for (size_t i = 0U; i < sn; i++) {
+    assert(htoks[i] == stoks[i]);
+  }
+}
+
+/* Harness 2d: Direct-mapped piece memoization cache (`cold miss -> warm hit -> clear_cache`)
+   exact functional equivalence to uncached `encode_piece_into` */
+void proof_piece_cache_equiv(void) {
+  cbmc_fixture_t fx;
+  init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
+
+  uint8_t sym[3] = {nondet_u8(), nondet_u8(), nondet_u8()};
+  __CPROVER_assume(is_rep_byte(sym[0]) && is_rep_byte(sym[1]) && is_rep_byte(sym[2]));
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 1U && len <= 3U);
+
+  ptok_encoder_t stack_enc;
+  memset(&stack_enc, 0, sizeof(stack_enc));
+  stack_enc.vocab = &fx.vocab;
+  stack_enc.cache_gen = 1U;
+  uint32_t uncached_toks[3], cold_toks[3], warm_toks[3];
+  size_t uncached_n = 0U, cold_n = 0U, warm_n = 0U;
+  assert(encode_piece_into(&fx.vocab, NULL, sym, len, uncached_toks, 3U, &uncached_n) == PTOK_OK);
+  assert(encode_piece_into(&fx.vocab, &stack_enc, sym, len, cold_toks, 3U, &cold_n) == PTOK_OK);
+  assert(encode_piece_into(&fx.vocab, &stack_enc, sym, len, warm_toks, 3U, &warm_n) == PTOK_OK);
+  assert(cold_n == uncached_n && warm_n == uncached_n);
+  for (size_t i = 0U; i < uncached_n; i++) {
+    assert(cold_toks[i] == uncached_toks[i]);
+    assert(warm_toks[i] == uncached_toks[i]);
+  }
+  ptok_encoder_clear_cache(&stack_enc);
+  warm_n = 0U;
+  assert(encode_piece_into(&fx.vocab, &stack_enc, sym, len, warm_toks, 3U, &warm_n) == PTOK_OK);
+  assert(warm_n == uncached_n);
+  for (size_t i = 0U; i < uncached_n; i++) {
+    assert(warm_toks[i] == uncached_toks[i]);
+  }
+}
+
 /* Harness 2b: Dynamic `--malloc-may-fail` OOM rollback atomicity & pointer validity across
    `ptok_encoder_create` -> `ensure_encoder_scratch(3 -> 4)` -> `ptok_encoder_free` */
 void proof_encoder_oom_atomicity(void) {

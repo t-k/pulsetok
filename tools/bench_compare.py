@@ -1,22 +1,47 @@
 #!/usr/bin/env python3
-"""Head-to-head benchmark comparing pulsetok (verified C11) vs tiktoken 0.14.0 (Rust CoreBPE)."""
+"""Multi-engine head-to-head BPE benchmark:
+Compares pulsetok (formally verified C11) against OpenAI tiktoken (Rust), GitHub rs-bpe (Rust),
+splintr-rs (Rust), Quicktok (C++), TokenDagger (C++17 + PCRE2 JIT), and HuggingFace tokenizers (Rust).
+"""
 
 from __future__ import annotations
 
 import ctypes
 import hashlib
 import json
-import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 import time
+
+import quicktok
+import rs_bpe
+import splintr
 import tiktoken
+import tokenizers
+from tokenizers import Regex, Tokenizer as HFTokenizer, decoders, models, pre_tokenizers
+from tokenizers.pre_tokenizers import ByteLevel, Split
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CLI = ROOT / "build" / "ptok_cli"
-DYLIB = ROOT / "build" / "libpulsetok.dylib"
-VOCAB_DIR = ROOT / "build" / "vocab"
+BUILD_DIR = ROOT / "build"
+CLI = BUILD_DIR / "ptok_cli"
+DYLIB = BUILD_DIR / "libpulsetok.dylib"
+VOCAB_DIR = BUILD_DIR / "vocab"
+
+sys.path.insert(0, str(BUILD_DIR))
+import _pulsetok_pyext  # type: ignore[import-not-found]
+
+TD_DIR = BUILD_DIR / "tokendagger_ext" / "tokendagger-0.1.1"
+HAS_TOKENDAGGER = False
+if TD_DIR.exists():
+    sys.path.insert(0, str(TD_DIR))
+    try:
+        import tokendagger  # type: ignore[import-not-found]
+
+        HAS_TOKENDAGGER = getattr(tokendagger, "core", None) is not None
+    except Exception:
+        HAS_TOKENDAGGER = False
 
 TIKTOKEN_URLS = {
     "cl100k_base": "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
@@ -59,6 +84,7 @@ def load_pulsetok_ctypes() -> ctypes.CDLL:
     lib.ptok_vocab_free.argtypes = [ctypes.c_void_p]
     lib.ptok_encoder_create.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.ptok_encoder_create.restype = ctypes.c_int
+    lib.ptok_encoder_clear_cache.argtypes = [ctypes.c_void_p]
     lib.ptok_encoder_free.argtypes = [ctypes.c_void_p]
 
     lib.ptok_encode_ordinary_reuse.argtypes = [
@@ -70,18 +96,6 @@ def load_pulsetok_ctypes() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.ptok_encode_ordinary_reuse.restype = ctypes.c_int
-
-    lib.ptok_encode_reuse.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.POINTER(PtokEncodeOpts),
-        ctypes.POINTER(ctypes.c_uint32),
-        ctypes.c_size_t,
-        ctypes.POINTER(ctypes.c_size_t),
-        ctypes.POINTER(ctypes.c_size_t),
-    ]
-    lib.ptok_encode_reuse.restype = ctypes.c_int
 
     lib.ptok_decode_bytes.argtypes = [
         ctypes.c_void_p,
@@ -95,8 +109,49 @@ def load_pulsetok_ctypes() -> ctypes.CDLL:
     return lib
 
 
+def build_hf_from_tiktoken(enc: tiktoken.Encoding) -> HFTokenizer:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    b2u = {b: chr(c) for b, c in zip(bs, cs)}
+    vocab = {"".join(b2u[b] for b in tok_bytes): rank for tok_bytes, rank in enc._mergeable_ranks.items()}
+    merges: list[tuple[str, str]] = []
+    for tok_bytes, rank in sorted(enc._mergeable_ranks.items(), key=lambda kv: kv[1]):
+        if len(tok_bytes) < 2:
+            continue
+        parts = [bytes([b]) for b in tok_bytes]
+        while len(parts) > 2:
+            best_i, best_r = -1, 1 << 30
+            for i in range(len(parts) - 1):
+                r = enc._mergeable_ranks.get(parts[i] + parts[i + 1])
+                if r is not None and r < rank and r < best_r:
+                    best_r, best_i = r, i
+            if best_i < 0:
+                break
+            parts[best_i : best_i + 2] = [parts[best_i] + parts[best_i + 1]]
+        if len(parts) == 2 and parts[0] in enc._mergeable_ranks and parts[1] in enc._mergeable_ranks:
+            merges.append(("".join(b2u[b] for b in parts[0]), "".join(b2u[b] for b in parts[1])))
+    tok = HFTokenizer(models.BPE(vocab=vocab, merges=merges))
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            Split(Regex(enc._pat_str), behavior="isolated", invert=False),
+            ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    tok.decoder = decoders.ByteLevel()
+    return tok
+
+
 def build_corpora() -> list[tuple[str, str, int]]:
-    # 1. English technical prose (~1 MiB)
     prose_unit = (
         "Formal verification locks down the mathematical specification of a system—such as "
         "lossless round-trip tokenization, UTF-8 boundary soundness, and OOM rollback atomicity—"
@@ -105,15 +160,17 @@ def build_corpora() -> list[tuple[str, str, int]]:
     )
     prose = prose_unit * (1048576 // len(prose_unit.encode("utf-8")))
 
-    # 2. Real source code (~1 MiB from repository C/F*/Python/TLA+ sources, sanitized of literal EOT)
     code_chunks: list[str] = []
     for p in sorted(ROOT.rglob("*")):
-        if p.suffix in {".c", ".h", ".fst", ".py", ".tla"} and "ptok_ucat_table.h" not in p.name:
+        if (
+            "build" not in p.parts
+            and p.suffix in {".c", ".h", ".fst", ".py", ".tla"}
+            and "ptok_ucat_table.h" not in p.name
+        ):
             code_chunks.append(p.read_text(encoding="utf-8").replace("<|", "< |"))
     code_base = "\n".join(code_chunks)
     code = code_base * max(1, (1048576 // len(code_base.encode("utf-8"))))
 
-    # 3. Multilingual Japanese + English + Emoji (~1 MiB)
     ja_unit = (
         "仕様さえ維持していれば最適化が圧倒的に楽になる。Pure F*とPulseでコア仕様を機械証明し、"
         "C-with-PALとCBMCでポインタ境界・OOM耐性を保証し、ARM64 NEONの16バイトSIMDスキャナを"
@@ -121,18 +178,20 @@ def build_corpora() -> list[tuple[str, str, int]]:
     )
     ja_mix = ja_unit * (1048576 // len(ja_unit.encode("utf-8")))
 
-    # 4. Adversarial 64 KiB single piece without whitespace (O(N log N) heap vs O(N^2) linear scan)
-    adv_piece = "a" * 65536
+    adv_homo = "a" * 65536
+    het_seed = "alphabeta" + "gamma" + "delta" + "epsilon" + "zeta" + "eta" + "theta"
+    adv_hetero = (het_seed * ((65536 // len(het_seed)) + 1))[:65536]
 
     return [
-        ("English Prose (1 MiB)", prose, 25),
-        ("Source Code C/F*/Py (1 MiB)", code, 25),
-        ("Japanese + ASCII + Emoji (1 MiB)", ja_mix, 25),
-        ("Adversarial Long Piece (64 KiB)", adv_piece, 10),
+        ("English Prose (1 MiB)", prose, 15),
+        ("Source Code C/F*/Py (1 MiB)", code, 15),
+        ("Japanese + ASCII + Emoji (1 MiB)", ja_mix, 15),
+        ("Adversarial Homogeneous (64 KiB)", adv_homo, 15),
+        ("Adversarial Heterogeneous (64 KiB)", adv_hetero, 10),
     ]
 
 
-def median_mbs(n_bytes: int, iters: int, fn, rounds: int = 5) -> tuple[float, float]:
+def median_mbs(n_bytes: int, iters: int, fn, rounds: int = 5) -> float:
     fn()  # warmup
     times: list[float] = []
     for _ in range(rounds):
@@ -142,9 +201,17 @@ def median_mbs(n_bytes: int, iters: int, fn, rounds: int = 5) -> tuple[float, fl
         times.append(time.perf_counter() - t0)
     times.sort()
     best_med = times[len(times) // 2]
-    mbs = (n_bytes * iters / (1024.0 * 1024.0)) / best_med
-    ms_per_call = (best_med / iters) * 1000.0
-    return mbs, ms_per_call
+    return (n_bytes * iters / (1024.0 * 1024.0)) / best_med
+
+
+def module_native_bytes(mod: object) -> int:
+    f = getattr(mod, "__file__", None)
+    if not f:
+        return 0
+    p = pathlib.Path(f)
+    if p.name == "__init__.py":
+        return sum(s.stat().st_size for s in p.parent.rglob("*.so"))
+    return p.stat().st_size
 
 
 def main() -> int:
@@ -152,14 +219,27 @@ def main() -> int:
     cache_dir = pathlib.Path(tempfile.gettempdir()) / "data-gym-cache"
     lib = load_pulsetok_ctypes()
 
-    tiktoken_so = pathlib.Path(tiktoken._tiktoken.__file__)
-    print("=== Binary Size Comparison ===")
-    print(f"  pulsetok C11 shared library (`libpulsetok.dylib`): {DYLIB.stat().st_size:,} bytes ({DYLIB.stat().st_size / 1024:.1f} KiB)")
-    print(f"  tiktoken Rust extension (`{tiktoken_so.name}`):     {tiktoken_so.stat().st_size:,} bytes ({tiktoken_so.stat().st_size / 1024:.1f} KiB)")
-    print(f"  Size ratio: {tiktoken_so.stat().st_size / DYLIB.stat().st_size:.1f}x smaller!\n")
+    ptok_pyext_so = pathlib.Path(_pulsetok_pyext.__file__)
+    sizes = {
+        "pulsetok_c11_dylib": DYLIB.stat().st_size,
+        "pulsetok_cpython_so": ptok_pyext_so.stat().st_size,
+        "quicktok_cpp_so": module_native_bytes(quicktok),
+        "tiktoken_rust_so": module_native_bytes(tiktoken._tiktoken),
+        "hf_tokenizers_rust_so": module_native_bytes(tokenizers),
+        "splintr_rs_rust_so": module_native_bytes(splintr),
+        "rs_bpe_rust_so": module_native_bytes(rs_bpe),
+    }
+    if HAS_TOKENDAGGER:
+        sizes["tokendagger_cpp_so"] = module_native_bytes(tokendagger)  # type: ignore[name-defined]
+
+    print("=== 1. Native Compiled Binary Size Comparison (macOS ARM64) ===")
+    for k, sz in sorted(sizes.items(), key=lambda kv: kv[1]):
+        ratio = sz / sizes["pulsetok_c11_dylib"]
+        print(f"  {k:24s}: {sz:11,d} bytes ({sz / 1024:8.1f} KiB)  [{ratio:5.1f}x vs libpulsetok.dylib]")
+    print()
 
     corpora = build_corpora()
-    results_summary: list[dict[str, object]] = []
+    report: dict[str, object] = {"binary_sizes_bytes": sizes, "init_latency_ms": {}, "workloads": []}
 
     for enc_name, url in TIKTOKEN_URLS.items():
         enc = tiktoken.get_encoding(enc_name)
@@ -167,13 +247,9 @@ def main() -> int:
         ptok_path = VOCAB_DIR / f"{enc_name}.ptok"
         subprocess.run([str(CLI), "compile", enc_name, str(raw_tiktoken), str(ptok_path)], check=True)
 
-        # Measure warm-page-cache load latency across 3 explicit modes:
-        # (1) tiktoken `.tiktoken` text parse + CoreBPE build
-        # (2) pulsetok `.tiktoken` text parse + table build (`ptok_vocab_load_tiktoken_file`)
-        # (3) pulsetok precompiled `.ptok` zero-copy `mmap` (with & without `verify_crc=true` audit)
         from tiktoken.load import load_tiktoken_bpe
 
-        _ = load_tiktoken_bpe(url)  # warm OS file cache first
+        _ = load_tiktoken_bpe(url)
         tik_init_times: list[float] = []
         for _ in range(5):
             t0 = time.perf_counter()
@@ -192,55 +268,82 @@ def main() -> int:
         ) == 0
 
         vocab_ptr = ctypes.c_void_p()
-        raw_load_times: list[float] = []
+        raw_times: list[float] = []
         for _ in range(5):
-            t_raw0 = time.perf_counter()
-            assert lib.ptok_vocab_load_tiktoken_file(
-                str(raw_tiktoken).encode(), prof_c.value, specs_c, nspecs_c.value, ctypes.byref(vocab_ptr)
-            ) == 0
-            raw_load_times.append((time.perf_counter() - t_raw0) * 1000.0)
+            t0 = time.perf_counter()
+            assert (
+                lib.ptok_vocab_load_tiktoken_file(
+                    str(raw_tiktoken).encode(), prof_c.value, specs_c, nspecs_c.value, ctypes.byref(vocab_ptr)
+                )
+                == 0
+            )
+            raw_times.append((time.perf_counter() - t0) * 1000.0)
             lib.ptok_vocab_free(vocab_ptr)
-        raw_load_times.sort()
-        ptok_raw_load_ms = raw_load_times[2]
+        raw_times.sort()
+        ptok_raw_ms = raw_times[2]
 
-        mmap_times: list[float] = []
-        for _ in range(25):
-            t_m0 = time.perf_counter()
-            assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), False, ctypes.byref(vocab_ptr)) == 0
-            mmap_times.append((time.perf_counter() - t_m0) * 1000.0)
-            lib.ptok_vocab_free(vocab_ptr)
-        mmap_times.sort()
-        ptok_mmap_ms = mmap_times[12]
-
-        mmap_crc_times: list[float] = []
+        mmap_audit_times: list[float] = []
         for _ in range(9):
-            t_c0 = time.perf_counter()
+            t0 = time.perf_counter()
             assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), True, ctypes.byref(vocab_ptr)) == 0
-            mmap_crc_times.append((time.perf_counter() - t_c0) * 1000.0)
+            mmap_audit_times.append((time.perf_counter() - t0) * 1000.0)
             lib.ptok_vocab_free(vocab_ptr)
-        mmap_crc_times.sort()
-        ptok_mmap_crc_ms = mmap_crc_times[4]
+        mmap_audit_times.sort()
+        ptok_mmap_audit_ms = mmap_audit_times[4]
 
-        print(f"=== {enc_name} Warm-Cache Vocabulary Init Latency ===")
-        print(f"  tiktoken (.tiktoken parse + CoreBPE build): {tiktoken_init_ms:8.2f} ms")
-        print(f"  pulsetok (.tiktoken parse + image build):   {ptok_raw_load_ms:8.2f} ms ({tiktoken_init_ms / ptok_raw_load_ms:.2f}x)")
-        print(f"  pulsetok (precompiled .ptok mmap + audit):  {ptok_mmap_crc_ms:8.3f} ms ({tiktoken_init_ms / ptok_mmap_crc_ms:.1f}x faster)")
-        print(f"  pulsetok (trusted .ptok mmap, no audit):    {ptok_mmap_ms:8.3f} ms ({tiktoken_init_ms / ptok_mmap_ms:.1f}x faster)\n")
+        mmap_fast_times: list[float] = []
+        for _ in range(25):
+            t0 = time.perf_counter()
+            assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), False, ctypes.byref(vocab_ptr)) == 0
+            mmap_fast_times.append((time.perf_counter() - t0) * 1000.0)
+            lib.ptok_vocab_free(vocab_ptr)
+        mmap_fast_times.sort()
+        ptok_mmap_fast_ms = mmap_fast_times[12]
+
+        report["init_latency_ms"][enc_name] = {  # type: ignore[index]
+            "tiktoken_parse_build_ms": round(tiktoken_init_ms, 3),
+            "pulsetok_parse_build_ms": round(ptok_raw_ms, 3),
+            "pulsetok_mmap_audited_ms": round(ptok_mmap_audit_ms, 3),
+            "pulsetok_mmap_trusted_ms": round(ptok_mmap_fast_ms, 4),
+        }
+
+        print(f"=== 2. {enc_name} Warm-Cache Init Latency ===")
+        print(f"  tiktoken (.tiktoken parse + CoreBPE):      {tiktoken_init_ms:8.2f} ms")
+        print(f"  pulsetok (.tiktoken parse + table build):  {ptok_raw_ms:8.2f} ms ({tiktoken_init_ms / ptok_raw_ms:.2f}x)")
+        print(f"  pulsetok (.ptok mmap + bijective audit):   {ptok_mmap_audit_ms:8.3f} ms ({tiktoken_init_ms / ptok_mmap_audit_ms:.1f}x)")
+        print(f"  pulsetok (trusted .ptok mmap, zero-copy):  {ptok_mmap_fast_ms:8.4f} ms ({tiktoken_init_ms / ptok_mmap_fast_ms:.0f}x)\n")
+
+        # Instantiate all 7 engines
+        hf_tok = build_hf_from_tiktoken(enc)
+        t_rs = getattr(rs_bpe.bpe.openai, enc_name)()
+        t_sp = splintr.Tokenizer.from_pretrained(enc_name)
+        t_qt = quicktok.get_encoding(enc_name)
+        t_pt = _pulsetok_pyext.Encoder(str(ptok_path), True)
+        t_td = (
+            tokendagger.Encoding(  # type: ignore[name-defined]
+                enc_name,
+                pat_str=enc._pat_str,
+                mergeable_ranks=enc._mergeable_ranks,
+                special_tokens=enc._special_tokens,
+            )
+            if HAS_TOKENDAGGER
+            else None
+        )
 
         assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), True, ctypes.byref(vocab_ptr)) == 0
         enc_ptr = ctypes.c_void_p()
         assert lib.ptok_encoder_create(vocab_ptr, ctypes.byref(enc_ptr)) == 0
 
-        print(f"=== {enc_name} Throughput (Buffer Reuse View & End-to-End Python Object View) ===")
-        print(
-            f"{'Workload':32} | {'tiktoken Buf':>12} | {'pulsetok Buf':>12} | {'Buf x':>6} | "
-            f"{'tiktoken Py':>11} | {'pulsetok Py':>11} | {'Py x':>6}"
+        print(f"=== 3. {enc_name} Multi-Engine Single-Thread Throughput (MiB/s) ===")
+        hdr = (
+            f"{'Workload':35} | {'HF':>5} | {'tiktoken':>8} | {'TDagger':>7} | {'rs-bpe':>7} | "
+            f"{'splintr':>7} | {'quicktok':>8} | {'ptok Py':>8} | {'ptok Buf(C)':>11}"
         )
-        print("-" * 108)
+        print(hdr)
+        print("-" * len(hdr))
 
         core = enc._core_bpe
         empty_special: set[str] = set()
-        safe_opts = PtokEncodeOpts(0, 0, 0, False)
 
         for label, text, iters in corpora:
             raw_bytes = text.encode("utf-8")
@@ -249,117 +352,115 @@ def main() -> int:
             tok_arr = (ctypes.c_uint32 * out_cap)()
             dec_arr = (ctypes.c_uint8 * out_cap)()
             out_len = ctypes.c_size_t()
-            err_off = ctypes.c_size_t()
 
-            # Verify 100% exact token-ID match BEFORE benchmarking!
-            assert lib.ptok_encode_ordinary_reuse(
-                enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)
-            ) == 0
-            got_ids = list(tok_arr[: out_len.value])
             exp_ids = enc.encode_ordinary(text)
-            assert got_ids == exp_ids, f"Token mismatch on {label} ({enc_name})!"
+            n_toks = len(exp_ids)
 
-            # Compare zero-Python-list Rust buffer API (`encode_to_tiktoken_buffer`) AND `encode_ordinary`
-            # Note: `encode_to_tiktoken_buffer` is tiktoken's fastest zero-copy u32 buffer API (used by encode_to_numpy)!
-            tik_buf_mbs, tik_buf_ms = median_mbs(
-                n_bytes, iters, lambda: core.encode_to_tiktoken_buffer(text, empty_special)
+            # Verify exact token-for-token equivalence on all tiktoken-exact engines!
+            assert t_rs.encode(text) == exp_ids, f"rs-bpe mismatch on {label}"
+            assert t_sp.encode_ordinary(text) == exp_ids, f"splintr mismatch on {label}"
+            assert t_qt.encode_ordinary(text) == exp_ids, f"quicktok mismatch on {label}"
+            assert t_pt.encode_ordinary_cold(text) == exp_ids, f"pulsetok cold mismatch on {label}"
+            assert t_pt.encode_ordinary(text) == exp_ids, f"pulsetok warm mismatch on {label}"
+            assert t_pt.decode_bytes(exp_ids) == raw_bytes, f"pulsetok py decode mismatch on {label}"
+            if t_td is not None:
+                assert t_td.encode_ordinary(text) == exp_ids, f"tokendagger mismatch on {label}"
+
+            lib.ptok_encoder_clear_cache(enc_ptr)
+            assert (
+                lib.ptok_encode_ordinary_reuse(enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)) == 0
+                and list(tok_arr[: out_len.value]) == exp_ids
             )
-            tik_ord_mbs, _ = median_mbs(n_bytes, iters, lambda: core.encode_ordinary(text))
+            assert (
+                lib.ptok_decode_bytes(vocab_ptr, tok_arr, n_toks, dec_arr, out_cap, ctypes.byref(out_len)) == 0
+                and out_len.value == n_bytes
+            )
 
-            ptok_ord_mbs, ptok_ord_ms = median_mbs(
+            hf_ids = hf_tok.encode(text, add_special_tokens=False).ids
+            hf_exact = hf_ids == exp_ids
+
+            # Measure Python str -> list[int] across all engines
+            hf_mbs = median_mbs(n_bytes, max(2, iters // 3), lambda: hf_tok.encode(text, add_special_tokens=False).ids)
+            tik_py_mbs = median_mbs(n_bytes, iters, lambda: core.encode_ordinary(text))
+            tik_buf_mbs = median_mbs(n_bytes, iters, lambda: core.encode_to_tiktoken_buffer(text, empty_special))
+            td_py_mbs = median_mbs(n_bytes, max(3, iters // 2), lambda: t_td.encode_ordinary(text)) if t_td else 0.0
+            rs_py_mbs = median_mbs(n_bytes, iters, lambda: t_rs.encode(text))
+
+            t_sp.clear_cache()
+            sp_cold_mbs = median_mbs(n_bytes, iters, lambda: (t_sp.clear_cache(), t_sp.encode_ordinary(text))[1])
+            sp_warm_mbs = median_mbs(n_bytes, iters, lambda: t_sp.encode_ordinary(text))
+            sp_raw_mbs = median_mbs(n_bytes, iters, lambda: t_sp.encode_raw(text))
+
+            qt_py_mbs = median_mbs(n_bytes, iters, lambda: t_qt.encode_ordinary(text))
+
+            pt_py_cold_mbs = median_mbs(n_bytes, iters, lambda: t_pt.encode_ordinary_cold(text))
+            pt_py_warm_mbs = median_mbs(n_bytes, iters, lambda: t_pt.encode_ordinary(text))
+
+            def c_buf_cold() -> int:
+                lib.ptok_encoder_clear_cache(enc_ptr)
+                return lib.ptok_encode_ordinary_reuse(
+                    enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)
+                )
+
+            pt_buf_cold_mbs = median_mbs(n_bytes, iters, c_buf_cold)
+            pt_buf_warm_mbs = median_mbs(
                 n_bytes,
                 iters,
                 lambda: lib.ptok_encode_ordinary_reuse(
                     enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)
                 ),
             )
-            ptok_safe_mbs, _ = median_mbs(
+
+            # Decode throughput (Python list[int] -> bytes & C buffer -> bytes)
+            tik_dec_mbs = median_mbs(n_bytes, iters, lambda: core.decode_bytes(exp_ids))
+            qt_dec_mbs = median_mbs(n_bytes, iters, lambda: t_qt.decode_bytes(exp_ids))
+            sp_dec_mbs = median_mbs(n_bytes, iters, lambda: t_sp.decode_bytes(exp_ids))
+            pt_py_dec_mbs = median_mbs(n_bytes, iters, lambda: t_pt.decode_bytes(exp_ids))
+            pt_buf_dec_mbs = median_mbs(
                 n_bytes,
                 iters,
-                lambda: lib.ptok_encode_reuse(
-                    enc_ptr,
-                    raw_bytes,
-                    n_bytes,
-                    ctypes.byref(safe_opts),
-                    tok_arr,
-                    out_cap,
-                    ctypes.byref(out_len),
-                    ctypes.byref(err_off),
-                ),
+                lambda: lib.ptok_decode_bytes(vocab_ptr, tok_arr, n_toks, dec_arr, out_cap, ctypes.byref(out_len)),
             )
 
-            n_toks = len(exp_ids)
-            assert lib.ptok_encode_reuse(
-                enc_ptr, raw_bytes, n_bytes, ctypes.byref(safe_opts), tok_arr, out_cap, ctypes.byref(out_len), ctypes.byref(err_off)
-            ) == 0 and out_len.value == n_toks
-            assert lib.ptok_decode_bytes(
-                vocab_ptr, tok_arr, n_toks, dec_arr, out_cap, ctypes.byref(out_len)
-            ) == 0 and out_len.value == n_bytes
-
-            tik_dec_mbs, _ = median_mbs(n_bytes, iters, lambda: core.decode_bytes(exp_ids))
-            ptok_dec_mbs, _ = median_mbs(
-                n_bytes,
-                iters,
-                lambda: lib.ptok_decode_bytes(
-                    vocab_ptr, tok_arr, n_toks, dec_arr, out_cap, ctypes.byref(out_len)
-                ),
-            )
-
-            # End-to-end Python caller view: UTF-8 encode + fresh output allocation + Python list[int] / bytes return
-            def pulsetok_py_encode() -> list[int]:
-                b = text.encode("utf-8")
-                cap = len(b) + 1
-                arr = (ctypes.c_uint32 * cap)()
-                ol = ctypes.c_size_t()
-                lib.ptok_encode_ordinary_reuse(enc_ptr, b, len(b), arr, cap, ctypes.byref(ol))
-                return arr[: ol.value]
-
-            def pulsetok_py_decode() -> bytes:
-                n_t = len(exp_ids)
-                in_arr = (ctypes.c_uint32 * n_t)(*exp_ids)
-                out_b = ctypes.create_string_buffer(n_bytes)
-                ol = ctypes.c_size_t()
-                lib.ptok_decode_bytes(vocab_ptr, in_arr, n_t, out_b, n_bytes, ctypes.byref(ol))
-                return out_b.raw[: ol.value]
-
-            ptok_py_enc_mbs, _ = median_mbs(n_bytes, iters, pulsetok_py_encode)
-            ptok_py_dec_mbs, _ = median_mbs(n_bytes, iters, pulsetok_py_decode)
-
-            buf_speedup = ptok_ord_mbs / tik_buf_mbs
-            py_speedup = ptok_py_enc_mbs / tik_ord_mbs
-            dec_buf_speedup = ptok_dec_mbs / tik_dec_mbs
-            dec_py_speedup = ptok_py_dec_mbs / tik_dec_mbs
             print(
-                f"{label:32} | {tik_buf_mbs:12.1f} | {ptok_ord_mbs:12.1f} | {buf_speedup:5.2f}x | "
-                f"{tik_ord_mbs:11.1f} | {ptok_py_enc_mbs:11.1f} | {py_speedup:5.2f}x"
+                f"{label:35} | {hf_mbs:5.1f} | {tik_py_mbs:8.1f} | {td_py_mbs:7.1f} | {rs_py_mbs:7.1f} | "
+                f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | {pt_py_cold_mbs:8.1f} | {pt_buf_cold_mbs:11.1f}"
             )
-            results_summary.append(
+
+            report["workloads"].append(  # type: ignore[attr-defined]
                 {
                     "encoding": enc_name,
                     "workload": label,
                     "bytes": n_bytes,
                     "tokens": n_toks,
-                    "tiktoken_buffer_mbs": round(tik_buf_mbs, 2),
-                    "pulsetok_reused_buffer_mbs": round(ptok_ord_mbs, 2),
-                    "buffer_encode_speedup": round(buf_speedup, 2),
-                    "tiktoken_pylist_mbs": round(tik_ord_mbs, 2),
-                    "pulsetok_ctypes_pylist_mbs": round(ptok_py_enc_mbs, 2),
-                    "pylist_encode_speedup": round(py_speedup, 2),
-                    "pulsetok_safe_reused_buffer_mbs": round(ptok_safe_mbs, 2),
-                    "tiktoken_py_decode_mbs": round(tik_dec_mbs, 2),
-                    "pulsetok_reused_buffer_decode_mbs": round(ptok_dec_mbs, 2),
-                    "pulsetok_ctypes_py_decode_mbs": round(ptok_py_dec_mbs, 2),
-                    "buffer_decode_speedup": round(dec_buf_speedup, 2),
-                    "py_decode_speedup": round(dec_py_speedup, 2),
+                    "hf_tokenizers_py_mbs": round(hf_mbs, 2),
+                    "hf_tokenizers_tiktoken_exact": hf_exact,
+                    "tiktoken_py_mbs": round(tik_py_mbs, 2),
+                    "tiktoken_buf_mbs": round(tik_buf_mbs, 2),
+                    "tokendagger_py_mbs": round(td_py_mbs, 2),
+                    "rs_bpe_py_mbs": round(rs_py_mbs, 2),
+                    "splintr_py_cold_mbs": round(sp_cold_mbs, 2),
+                    "splintr_py_warm_mbs": round(sp_warm_mbs, 2),
+                    "splintr_raw_warm_mbs": round(sp_raw_mbs, 2),
+                    "quicktok_py_mbs": round(qt_py_mbs, 2),
+                    "pulsetok_py_cold_mbs": round(pt_py_cold_mbs, 2),
+                    "pulsetok_py_warm_mbs": round(pt_py_warm_mbs, 2),
+                    "pulsetok_c_buf_cold_mbs": round(pt_buf_cold_mbs, 2),
+                    "pulsetok_c_buf_warm_mbs": round(pt_buf_warm_mbs, 2),
+                    "decode_tiktoken_py_mbs": round(tik_dec_mbs, 2),
+                    "decode_quicktok_py_mbs": round(qt_dec_mbs, 2),
+                    "decode_splintr_py_mbs": round(sp_dec_mbs, 2),
+                    "decode_pulsetok_py_mbs": round(pt_py_dec_mbs, 2),
+                    "decode_pulsetok_c_buf_mbs": round(pt_buf_dec_mbs, 2),
                 }
             )
         print()
         lib.ptok_encoder_free(enc_ptr)
         lib.ptok_vocab_free(vocab_ptr)
 
-    out_json = ROOT / "build" / "bench_results.json"
-    out_json.write_text(json.dumps(results_summary, indent=2), encoding="utf-8")
-    print(f"Saved detailed benchmark JSON to {out_json}")
+    out_json = BUILD_DIR / "bench_results.json"
+    out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Saved full 7-engine benchmark JSON to {out_json}")
     return 0
 
 

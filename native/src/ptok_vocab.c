@@ -184,19 +184,19 @@ static inline bool slice_eq_fast(const uint8_t *a, const uint8_t *b, size_t len)
 #endif
 }
 
-static bool hash_table_lookup_slot(
+static bool hash_table_lookup_slot_prehashed(
   const ptok_hash_slot_t *slots,
   uint32_t hash_cap,
   uint32_t mask,
   const uint8_t *blob,
   const uint8_t *bytes,
   size_t len,
+  uint32_t h32,
   uint64_t *io_steps,
   uint64_t max_total_steps,
   uint32_t *out_slot,
   uint32_t *out_rank
 ) {
-  uint32_t h32 = ptok_hash_bytes32(bytes, len);
   uint32_t idx = h32 & mask;
   for (uint32_t step = 0U; step < hash_cap; step++) {
     if (io_steps != NULL) {
@@ -220,6 +220,23 @@ static bool hash_table_lookup_slot(
   return false;
 }
 
+static bool hash_table_lookup_slot(
+  const ptok_hash_slot_t *slots,
+  uint32_t hash_cap,
+  uint32_t mask,
+  const uint8_t *blob,
+  const uint8_t *bytes,
+  size_t len,
+  uint64_t *io_steps,
+  uint64_t max_total_steps,
+  uint32_t *out_slot,
+  uint32_t *out_rank
+) {
+  uint32_t h32 = ptok_hash_bytes32(bytes, len);
+  return hash_table_lookup_slot_prehashed(
+    slots, hash_cap, mask, blob, bytes, len, h32, io_steps, max_total_steps, out_slot, out_rank);
+}
+
 static uint32_t hash_table_lookup_raw(
   const ptok_hash_slot_t *slots,
   uint32_t hash_cap,
@@ -231,6 +248,31 @@ static uint32_t hash_table_lookup_raw(
   uint32_t found_slot = 0U;
   uint32_t found_rank = PTOK_RANK_NONE;
   if (hash_table_lookup_slot(slots, hash_cap, mask, blob, bytes, len, NULL, 0ULL, &found_slot, &found_rank)) {
+    return found_rank;
+  }
+  return PTOK_RANK_NONE;
+}
+
+uint32_t ptok_vocab_lookup_bytes_prehashed(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t h32
+) {
+  if (len == 0U || len > (size_t)vocab->max_token_bytes) {
+    return PTOK_RANK_NONE;
+  }
+  if (len == 1U) {
+    return vocab->byte_to_rank[bytes[0]];
+  }
+  if (len == 2U && vocab->pair2_to_rank != NULL) {
+    return vocab->pair2_to_rank[((uint32_t)bytes[0] << 8U) | (uint32_t)bytes[1]];
+  }
+  uint32_t found_slot = 0U;
+  uint32_t found_rank = PTOK_RANK_NONE;
+  if (hash_table_lookup_slot_prehashed(
+        vocab->hash_slots, vocab->hash_cap, vocab->hash_mask, vocab->blob,
+        bytes, len, h32, NULL, 0ULL, &found_slot, &found_rank)) {
     return found_rank;
   }
   return PTOK_RANK_NONE;

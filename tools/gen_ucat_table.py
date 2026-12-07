@@ -42,6 +42,12 @@ def main() -> int:
     s_n = probe_codepoint_set(r"\p{N}")
     s_ws = probe_codepoint_set(r"\s")
 
+    # Exhaustively verify across all 1,112,064 Unicode scalar values that U+017F ('ſ') is the
+    # ONLY non-ASCII codepoint matching any character or ligature in `(?i:[sdmt]|ll|ve|re)`.
+    s_ci_contr_any = probe_codepoint_set(r"(?i:[sdmtlver]|ll|ve|re)")
+    non_ascii_contr = {cp for cp in s_ci_contr_any if cp >= 0x80}
+    assert non_ascii_contr == {0x017F}, f"Unexpected non-ASCII contraction folds: {non_ascii_contr}"
+
     assert s_l == (s_lult | s_ll | s_lmlo), "L union mismatch against tiktoken"
     groups = [s_lult, s_ll, s_lmlo, s_m, s_n, s_ws]
     for i in range(len(groups)):

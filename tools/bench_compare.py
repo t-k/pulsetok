@@ -174,10 +174,15 @@ def main() -> int:
         from tiktoken.load import load_tiktoken_bpe
 
         _ = load_tiktoken_bpe(url)  # warm OS file cache first
-        t0 = time.perf_counter()
-        ranks = load_tiktoken_bpe(url)
-        _ = tiktoken._tiktoken.CoreBPE(ranks, enc._special_tokens, enc._pat_str)
-        tiktoken_init_ms = (time.perf_counter() - t0) * 1000.0
+        tik_init_times: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            ranks = load_tiktoken_bpe(url)
+            built_core = tiktoken._tiktoken.CoreBPE(ranks, enc._special_tokens, enc._pat_str)
+            tik_init_times.append((time.perf_counter() - t0) * 1000.0)
+            del built_core, ranks
+        tik_init_times.sort()
+        tiktoken_init_ms = tik_init_times[2]
 
         prof_c = ctypes.c_int()
         specs_c = ctypes.c_void_p()
@@ -187,24 +192,34 @@ def main() -> int:
         ) == 0
 
         vocab_ptr = ctypes.c_void_p()
-        t_raw0 = time.perf_counter()
-        assert lib.ptok_vocab_load_tiktoken_file(
-            str(raw_tiktoken).encode(), prof_c.value, specs_c, nspecs_c.value, ctypes.byref(vocab_ptr)
-        ) == 0
-        lib.ptok_vocab_free(vocab_ptr)
-        ptok_raw_load_ms = (time.perf_counter() - t_raw0) * 1000.0
+        raw_load_times: list[float] = []
+        for _ in range(5):
+            t_raw0 = time.perf_counter()
+            assert lib.ptok_vocab_load_tiktoken_file(
+                str(raw_tiktoken).encode(), prof_c.value, specs_c, nspecs_c.value, ctypes.byref(vocab_ptr)
+            ) == 0
+            raw_load_times.append((time.perf_counter() - t_raw0) * 1000.0)
+            lib.ptok_vocab_free(vocab_ptr)
+        raw_load_times.sort()
+        ptok_raw_load_ms = raw_load_times[2]
 
-        t_m0 = time.perf_counter()
-        for _ in range(50):
+        mmap_times: list[float] = []
+        for _ in range(25):
+            t_m0 = time.perf_counter()
             assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), False, ctypes.byref(vocab_ptr)) == 0
+            mmap_times.append((time.perf_counter() - t_m0) * 1000.0)
             lib.ptok_vocab_free(vocab_ptr)
-        ptok_mmap_ms = ((time.perf_counter() - t_m0) / 50.0) * 1000.0
+        mmap_times.sort()
+        ptok_mmap_ms = mmap_times[12]
 
-        t_c0 = time.perf_counter()
-        for _ in range(10):
+        mmap_crc_times: list[float] = []
+        for _ in range(9):
+            t_c0 = time.perf_counter()
             assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), True, ctypes.byref(vocab_ptr)) == 0
+            mmap_crc_times.append((time.perf_counter() - t_c0) * 1000.0)
             lib.ptok_vocab_free(vocab_ptr)
-        ptok_mmap_crc_ms = ((time.perf_counter() - t_c0) / 10.0) * 1000.0
+        mmap_crc_times.sort()
+        ptok_mmap_crc_ms = mmap_crc_times[4]
 
         print(f"=== {enc_name} Warm-Cache Vocabulary Init Latency ===")
         print(f"  tiktoken (.tiktoken parse + CoreBPE build): {tiktoken_init_ms:8.2f} ms")

@@ -184,6 +184,42 @@ static inline bool slice_eq_fast(const uint8_t *a, const uint8_t *b, size_t len)
 #endif
 }
 
+static bool hash_table_lookup_slot(
+  const ptok_hash_slot_t *slots,
+  uint32_t hash_cap,
+  uint32_t mask,
+  const uint8_t *blob,
+  const uint8_t *bytes,
+  size_t len,
+  uint64_t *io_steps,
+  uint64_t max_total_steps,
+  uint32_t *out_slot,
+  uint32_t *out_rank
+) {
+  uint32_t h32 = ptok_hash_bytes32(bytes, len);
+  uint32_t idx = h32 & mask;
+  for (uint32_t step = 0U; step < hash_cap; step++) {
+    if (io_steps != NULL) {
+      (*io_steps)++;
+      if (*io_steps > max_total_steps) {
+        return false;
+      }
+    }
+    const ptok_hash_slot_t *s = &slots[idx];
+    uint32_t r = s->rank;
+    if (r == PTOK_RANK_NONE) {
+      return false;
+    }
+    if (s->hash32 == h32 && (size_t)s->len == len && slice_eq_fast(blob + s->off, bytes, len)) {
+      *out_slot = idx;
+      *out_rank = r;
+      return true;
+    }
+    idx = (idx + 1U) & mask;
+  }
+  return false;
+}
+
 static uint32_t hash_table_lookup_raw(
   const ptok_hash_slot_t *slots,
   uint32_t hash_cap,
@@ -192,18 +228,10 @@ static uint32_t hash_table_lookup_raw(
   const uint8_t *bytes,
   size_t len
 ) {
-  uint32_t h32 = ptok_hash_bytes32(bytes, len);
-  uint32_t idx = h32 & mask;
-  for (uint32_t step = 0U; step < hash_cap; step++) {
-    const ptok_hash_slot_t *s = &slots[idx];
-    uint32_t r = s->rank;
-    if (r == PTOK_RANK_NONE) {
-      return PTOK_RANK_NONE;
-    }
-    if (s->hash32 == h32 && (size_t)s->len == len && slice_eq_fast(blob + s->off, bytes, len)) {
-      return r;
-    }
-    idx = (idx + 1U) & mask;
+  uint32_t found_slot = 0U;
+  uint32_t found_rank = PTOK_RANK_NONE;
+  if (hash_table_lookup_slot(slots, hash_cap, mask, blob, bytes, len, NULL, 0ULL, &found_slot, &found_rank)) {
+    return found_rank;
   }
   return PTOK_RANK_NONE;
 }
@@ -543,13 +571,28 @@ ptok_status_t ptok_vocab_from_image_borrowed(
         }
       }
     }
-    for (uint32_t b = 0U; b < 256U; b++) {
-      uint32_t r = byte_to_rank[b];
-      if (r > max_token_id || id_table[r].off == PTOK_RANK_NONE || id_table[r].len != 1U ||
-          blob[id_table[r].off] != (uint8_t)b) {
+
+    /* Track exact 1-to-1 partition of assigned `id_table` IDs into mergeable (1) XOR special (2) */
+    uint8_t *id_kind = (uint8_t *)calloc((size_t)max_token_id + 1U, 1U);
+    if (id_kind == NULL) {
+      return PTOK_ERR_OOM;
+    }
+    for (uint32_t s = 0U; s < n_specials; s++) {
+      uint32_t tid = specials[s].token_id;
+      if (id_kind[tid] != 0U) {
+        free(id_kind);
         return PTOK_ERR_CORRUPT_VOCAB;
       }
+      for (uint32_t s2 = 0U; s2 < s; s2++) {
+        if (specials[s].len == specials[s2].len &&
+            memcmp(blob + specials[s].off, blob + specials[s2].off, (size_t)specials[s].len) == 0) {
+          free(id_kind);
+          return PTOK_ERR_CORRUPT_VOCAB;
+        }
+      }
+      id_kind[tid] = 2U;
     }
+
     uint32_t occupied = 0U;
     uint32_t expected_pair2 = 0U;
     uint32_t mask = hash_cap - 1U;
@@ -559,36 +602,71 @@ ptok_status_t ptok_vocab_from_image_borrowed(
         occupied++;
         uint32_t off = hash_slots[k].off;
         uint32_t len = hash_slots[k].len;
-        if (r > max_token_id || id_table[r].off != off || id_table[r].len != len) {
+        /* Guard `off != PTOK_RANK_NONE && len != 0U` BEFORE forming `blob + off` so unassigned gap IDs cannot cause UB */
+        if (r > max_token_id || off == PTOK_RANK_NONE || len == 0U ||
+            id_table[r].off != off || id_table[r].len != len || id_kind[r] != 0U) {
+          free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
         uint32_t calc_h32 = ptok_hash_bytes32(blob + off, (size_t)len);
         if (hash_slots[k].hash32 != calc_h32) {
+          free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
+        id_kind[r] = 1U;
         if (len == 2U) {
           expected_pair2++;
         }
       }
     }
     if (occupied != n_mergeable) {
+      free(id_kind);
       return PTOK_ERR_CORRUPT_VOCAB;
     }
-    /* Verify probe-chain reachability & absence of duplicate byte keys for every slot */
+
+    /* Every assigned `id_table` slot must belong to either `hash_slots` (1) or `specials` (2) */
+    for (uint32_t id = 0U; id <= max_token_id; id++) {
+      bool assigned = (id_table[id].off != PTOK_RANK_NONE);
+      if (assigned != (id_kind[id] != 0U)) {
+        free(id_kind);
+        return PTOK_ERR_CORRUPT_VOCAB;
+      }
+    }
+    for (uint32_t b = 0U; b < 256U; b++) {
+      uint32_t r = byte_to_rank[b];
+      if (r > max_token_id || id_kind[r] != 1U || id_table[r].len != 1U ||
+          blob[id_table[r].off] != (uint8_t)b) {
+        free(id_kind);
+        return PTOK_ERR_CORRUPT_VOCAB;
+      }
+    }
+
+    /* Verify probe-chain reachability, exact slot uniqueness (`found_slot == k`, ruling out duplicate
+       byte keys), and linear worst-case probe budget (`<= 32 * hash_cap` total probe steps) */
+    uint64_t total_probe_steps = 0ULL;
+    uint64_t max_probe_budget = (uint64_t)hash_cap * 32ULL;
     for (uint32_t k = 0U; k < hash_cap; k++) {
       uint32_t r = hash_slots[k].rank;
       if (r != PTOK_RANK_NONE) {
         const uint8_t *tbytes = blob + hash_slots[k].off;
         size_t tlen = (size_t)hash_slots[k].len;
-        if (hash_table_lookup_raw(hash_slots, hash_cap, mask, blob, tbytes, tlen) != r) {
+        uint32_t found_slot = 0U;
+        uint32_t found_rank = PTOK_RANK_NONE;
+        if (!hash_table_lookup_slot(
+              hash_slots, hash_cap, mask, blob, tbytes, tlen,
+              &total_probe_steps, max_probe_budget, &found_slot, &found_rank) ||
+            found_slot != k || found_rank != r) {
+          free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
         if (tlen == 1U && byte_to_rank[tbytes[0]] != r) {
+          free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
       }
     }
-    /* Verify 2-byte fast lookup table matches 2-byte mergeable tokens bijectively */
+
+    /* Verify 2-byte fast lookup table matches 2-byte mergeable tokens (`id_kind[r] == 1`) bijectively */
     if (pair2_to_rank != NULL) {
       uint32_t actual_pair2 = 0U;
       for (uint32_t p = 0U; p < PTOK_PAIR2_TABLE_LEN; p++) {
@@ -597,18 +675,19 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           actual_pair2++;
           uint8_t b0 = (uint8_t)(p >> 8U);
           uint8_t b1 = (uint8_t)(p & 0xFFU);
-          uint8_t two[2] = {b0, b1};
-          if (r > max_token_id || id_table[r].off == PTOK_RANK_NONE || id_table[r].len != 2U ||
-              blob[id_table[r].off] != b0 || blob[id_table[r].off + 1U] != b1 ||
-              hash_table_lookup_raw(hash_slots, hash_cap, mask, blob, two, 2U) != r) {
+          if (r > max_token_id || id_kind[r] != 1U || id_table[r].len != 2U ||
+              blob[id_table[r].off] != b0 || blob[id_table[r].off + 1U] != b1) {
+            free(id_kind);
             return PTOK_ERR_CORRUPT_VOCAB;
           }
         }
       }
       if (actual_pair2 != expected_pair2) {
+        free(id_kind);
         return PTOK_ERR_CORRUPT_VOCAB;
       }
     }
+    free(id_kind);
   }
 
   ptok_vocab_t *v = (ptok_vocab_t *)malloc(sizeof(ptok_vocab_t));

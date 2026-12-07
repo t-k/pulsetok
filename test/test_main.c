@@ -471,6 +471,60 @@ static void test_vocab_and_gap_invariants(void) {
   assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_OK);
   ptok_vocab_free(v2);
 
+  /* Round 2 tamper checks on `v` (`has_pair2 == 0`, `hash_cap == 1024`, unassigned gap ID 264,
+     5B ID 260 "hello", 10B ID 267 "abcdefghij"): recompute CRC32C and verify rejection! */
+  #define RECOMPUTE_SYNTH_CRC(buf_p, total_n) do { \
+    uint32_t c_ = 0xFFFFFFFFU; \
+    for (size_t i_ = 0U; i_ < 36U; i_++) c_ = ptok_crc32c_byte_sw(c_, (buf_p)[i_]); \
+    for (size_t i_ = 64U; i_ < (total_n); i_++) c_ = ptok_crc32c_byte_sw(c_, (buf_p)[i_]); \
+    ptok_write_le32((buf_p), (total_n), 36U, ~c_); \
+  } while (0)
+
+  ptok_hash_slot_t *syn_slots = (ptok_hash_slot_t *)(void *)(img + 64U + 1024U);
+  ptok_id_entry_t *syn_ids = (ptok_id_entry_t *)(void *)(img + 64U + 1024U + 1024U * sizeof(ptok_hash_slot_t));
+  uint32_t slot_260 = 1024U;
+  uint32_t slot_267 = 1024U;
+  for (uint32_t k = 0U; k < 1024U; k++) {
+    if (syn_slots[k].rank == 260U) slot_260 = k;
+    if (syn_slots[k].rank == 267U) slot_267 = k;
+  }
+  assert(slot_260 < 1024U && slot_267 < 1024U);
+  ptok_hash_slot_t orig_s267 = syn_slots[slot_267];
+  ptok_id_entry_t orig_id267 = syn_ids[267U];
+
+  /* (1) Occupied hash slot referencing unassigned gap ID 264 (`{off=PTOK_RANK_NONE, len=0}`) -> rejected without UB */
+  syn_slots[slot_267].rank = 264U;
+  syn_slots[slot_267].hash32 = 0U;
+  syn_slots[slot_267].off = PTOK_RANK_NONE;
+  syn_slots[slot_267].len = 0U;
+  RECOMPUTE_SYNTH_CRC(img, img_len);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_ERR_CORRUPT_VOCAB);
+
+  /* (2) Duplicate >=3B hash slot (`rank=260`) masking missing assigned `id_table[267]` -> rejected */
+  syn_slots[slot_267] = syn_slots[slot_260];
+  RECOMPUTE_SYNTH_CRC(img, img_len);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_ERR_CORRUPT_VOCAB);
+
+  /* (3) Duplicate >=3B hash slot (`rank=260`) even if `id_table[267]` is cleared to unassigned -> rejected */
+  syn_ids[267U].off = PTOK_RANK_NONE;
+  syn_ids[267U].len = 0U;
+  RECOMPUTE_SYNTH_CRC(img, img_len);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_ERR_CORRUPT_VOCAB);
+
+  /* (4) Orphaned assigned `id_table[264]` (`{off=0, len=1}`) belonging to neither `hash_slots` nor `specials` -> rejected */
+  syn_slots[slot_267] = orig_s267;
+  syn_ids[267U] = orig_id267;
+  syn_ids[264U].off = 0U;
+  syn_ids[264U].len = 1U;
+  RECOMPUTE_SYNTH_CRC(img, img_len);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_ERR_CORRUPT_VOCAB);
+  syn_ids[264U].off = PTOK_RANK_NONE;
+  syn_ids[264U].len = 0U;
+  RECOMPUTE_SYNTH_CRC(img, img_len);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_OK);
+  ptok_vocab_free(v2);
+  #undef RECOMPUTE_SYNTH_CRC
+
   /* Header & CRC tamper checks */
   img[40U] = 1U; /* non-zero reserved byte */
   assert(ptok_vocab_from_image_borrowed(img, img_len, true, &v2) == PTOK_ERR_CORRUPT_VOCAB);

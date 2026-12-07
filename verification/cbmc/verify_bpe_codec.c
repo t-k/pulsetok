@@ -694,3 +694,92 @@ void proof_parallel_split_equiv(void) {
     assert(ptoks[i] == stoks[i]);
   }
 }
+
+/* Harness 17: Pair-Verified Linear Backtracking BPE (`bpe_merge_linear_backtrack_into`)
+   symbolic 1..2-byte equivalence (with `pair2_to_rank` direct lookup) + concrete 3-byte
+   rank-inversion backtrack (`"abc"` -> `['a', "bc"]` when `rank("bc")=3 < rank("ab")=4`)
+   and 3-byte non-constructible orphan rejection (`"aca"` rank 5 without `"ac"`/`"ca"` -> `['a','c','a']`). */
+void proof_bpe_linear_backtrack_equiv(void) {
+  static const uint32_t k_lin_byte_rank[256] = {
+    ['a'] = 0U,
+    ['b'] = 1U,
+    ['c'] = 2U,
+  };
+  static const uint8_t k_lin_blob[10] = {
+    'a', 'b', 'c',
+    'b', 'c',      /* 3..5:  ID 3 "bc" (rank 3 < rank 4 "ab" -> forces backtrack on "abc"!) */
+    'a', 'b',      /* 5..7:  ID 4 "ab" */
+    'a', 'c', 'a'  /* 7..10: ID 5 "aca" (orphan 3-byte token: bpe("aca") == ['a','c','a']!) */
+  };
+  static const ptok_id_entry_t k_lin_ids[6] = {
+    {0U, 1U}, {1U, 1U}, {2U, 1U},
+    {3U, 2U}, {5U, 2U}, {7U, 3U}
+  };
+  ptok_hash_slot_t hslots[8];
+  for (uint32_t k = 0U; k < 8U; k++) {
+    hslots[k].rank = PTOK_RANK_NONE;
+    hslots[k].hash32 = 0U;
+    hslots[k].off = 0U;
+    hslots[k].len = 0U;
+  }
+  insert_fixture_mergeable(hslots, k_lin_blob, 0U, 1U, 0U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 1U, 1U, 1U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 2U, 1U, 2U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 3U, 2U, 3U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 5U, 2U, 4U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 7U, 3U, 5U);
+
+  ptok_vocab_t v;
+  memset(&v, 0, sizeof(v));
+  v.profile = PTOK_PROFILE_CL100K;
+  v.model_kind = PTOK_MODEL_BPE_BYTES;
+  v.is_byte_level = true;
+  v.n_mergeable = 6U;
+  v.max_token_id = 5U;
+  v.max_token_bytes = 2U;
+  v.hash_cap = 8U;
+  v.hash_mask = 7U;
+  v.byte_to_rank = k_lin_byte_rank;
+  v.hash_slots = hslots;
+  v.id_table = k_lin_ids;
+  v.blob = k_lin_blob;
+  v.blob_len = 10U;
+
+  /* 1. Symbolic 1..2-byte full equivalence & bounds proof */
+  uint8_t sym[2] = {nondet_u8(), nondet_u8()};
+  __CPROVER_assume(
+    (sym[0] == 'a' || sym[0] == 'b' || sym[0] == 'c') &&
+    (sym[1] == 'a' || sym[1] == 'b' || sym[1] == 'c'));
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 1U && len <= 2U);
+
+  uint32_t stoks[3], ltoks[3];
+  uint32_t f_pos[3], f_tok[3], f_mask[3];
+  size_t sn = 0U, ln = 0U;
+  bool lok = false;
+
+  assert(bpe_merge_small_stack(&v, sym, len, stoks, 2U, &sn) == PTOK_OK);
+  assert(bpe_merge_linear_backtrack_into(
+           &v, NULL, NULL, 0U, 0U, f_pos, f_tok, f_mask, sym, len, ltoks, 2U, &ln, &lok) == PTOK_OK);
+  assert(lok && ln == sn);
+  for (size_t i = 0U; i < sn; i++) {
+    assert(ltoks[i] == stoks[i]);
+  }
+
+  /* 2. Concrete 3-byte rank-inversion backtrack (`"abc"`: greedy `"ab"` + `'c'` rejected by pair check,
+        backtracks to `'a'` + `"bc"` = `[0, 3]`) & 3-byte orphan rejection (`"aca"` -> `[0, 2, 0]`) */
+  v.max_token_bytes = 3U;
+  static const uint8_t s_abc[3] = {'a', 'b', 'c'};
+  sn = 0U; ln = 0U; lok = false;
+  assert(bpe_merge_small_stack(&v, s_abc, 3U, stoks, 3U, &sn) == PTOK_OK);
+  assert(bpe_merge_linear_backtrack_into(
+           &v, NULL, NULL, 0U, 0U, f_pos, f_tok, f_mask, s_abc, 3U, ltoks, 3U, &ln, &lok) == PTOK_OK);
+  assert(lok && ln == 2U && sn == 2U && ltoks[0] == 0U && ltoks[1] == 3U);
+
+  static const uint8_t s_aca[3] = {'a', 'c', 'a'};
+  sn = 0U; ln = 0U; lok = false;
+  assert(bpe_merge_small_stack(&v, s_aca, 3U, stoks, 3U, &sn) == PTOK_OK);
+  assert(bpe_merge_linear_backtrack_into(
+           &v, NULL, NULL, 0U, 0U, f_pos, f_tok, f_mask, s_aca, 3U, ltoks, 3U, &ln, &lok) == PTOK_OK);
+  assert(lok && ln == 3U && sn == 3U && ltoks[0] == 0U && ltoks[1] == 2U && ltoks[2] == 0U);
+}

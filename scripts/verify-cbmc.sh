@@ -49,7 +49,7 @@ echo "[cbmc] verify_bpe_codec.c (proof_bpe_homogeneous_inv_fallback) ..."
 echo "[cbmc] verify_bpe_codec.c (proof_piece_cache_equiv) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=3U \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_encoder_clear_cache.0:5,ptok_encoder_clear_cache.1:5,proof_piece_cache_equiv.1:5 \
+  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_encoder_clear_cache.0:5,ptok_encoder_clear_cache.1:5,ptok_encoder_clear_cache.2:5,proof_piece_cache_equiv.1:5 \
   --unwind 4 \
   --function proof_piece_cache_equiv verification/cbmc/verify_bpe_codec.c
 
@@ -94,4 +94,11 @@ echo "[cbmc] verify_bpe_codec.c (proof_parallel_split_equiv) ..."
   --unwind 4 \
   --function proof_parallel_split_equiv verification/cbmc/verify_bpe_codec.c
 
-echo "All 16 CBMC proofs succeeded."
+echo "[cbmc] verify_bpe_codec.c (proof_bpe_linear_backtrack_equiv) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=6U \
+  --unwindset proof_bpe_linear_backtrack_equiv.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,bpe_merge_linear_backtrack_into.2:6 \
+  --unwind 4 \
+  --function proof_bpe_linear_backtrack_equiv verification/cbmc/verify_bpe_codec.c
+
+echo "All 17 CBMC proofs succeeded."

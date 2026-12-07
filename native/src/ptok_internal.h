@@ -124,6 +124,9 @@ bool ptok_bpe_heap_entry_is_valid(
 
 #ifndef C2PULSE
 
+#ifndef PTOK_CBMC
+#include <stdatomic.h>
+#endif
 #include "PtokWire.h"
 
 /* Open-addressing hash slot (16 bytes -> 4 slots per 64-byte cache line) */
@@ -252,7 +255,30 @@ struct ptok_vocab {
 
   /* Owned backing allocations when loaded from `.tiktoken` / `tokenizer.json` */
   uint8_t *owned_slab;
+
+  /* Lazy immutable 3-byte / 4-byte prefix length bitmasks for linear backtracking BPE */
+#ifdef PTOK_CBMC
+  void *lazy_lin_masks;
+#else
+  _Atomic(void *) lazy_lin_masks;
+#endif
 };
+
+/* Static 512 KiB 3-byte & 4-byte prefix length bitmasks (`bit (L - 1)` for `3 <= L <= 32`, `bit 0` for `L > 32`) */
+typedef struct ptok_lin_prefix_masks {
+  uint32_t tri3[65536];
+  uint32_t quad4[65536];
+} ptok_lin_prefix_masks_t;
+
+static inline uint32_t ptok_lin_tri3_hash(uint8_t b0, uint8_t b1, uint8_t b2) {
+  uint32_t v = ((uint32_t)b0 << 16U) | ((uint32_t)b1 << 8U) | (uint32_t)b2;
+  return ((v * 2654435761U) >> 16U) & 65535U;
+}
+
+static inline uint32_t ptok_lin_quad4_hash(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+  uint32_t v = ((uint32_t)b0 << 24U) | ((uint32_t)b1 << 16U) | ((uint32_t)b2 << 8U) | (uint32_t)b3;
+  return ((v * 2246822519U) >> 16U) & 65535U;
+}
 
 typedef struct ptok_heap_node {
   uint64_t key; /* `(uint64_t)rank << 32 | left` — proved == lex_lt in verify_simd_equiv.smt2 */
@@ -266,13 +292,13 @@ typedef struct ptok_heap_node {
 #define PTOK_PIECE_CACHE_MAX_TOKS 4U
 #else
 #define PTOK_PIECE_CACHE_CAP 4096U
-#define PTOK_PIECE_CACHE_MAX_KEY 52U
-#define PTOK_PIECE_CACHE_MAX_TOKS 16U
+#define PTOK_PIECE_CACHE_MAX_KEY 128U
+#define PTOK_PIECE_CACHE_MAX_TOKS 64U
 #endif
 #define PTOK_PIECE_CACHE_MASK (PTOK_PIECE_CACHE_CAP - 1U)
 
 /* Direct-mapped memoization cache slot for multi-token & single-token pre-tokenized pieces
-   (128 bytes = 2 cache lines in release mode; caches exact greedy BPE outputs for `enc->vocab`) */
+   (400 bytes in release mode; covers CJK clauses up to 42 characters / 128 UTF-8 bytes) */
 typedef struct ptok_piece_cache_slot {
   uint32_t gen;
   uint32_t hash32;
@@ -297,6 +323,71 @@ typedef struct ptok_dyn_pair_cache_slot {
   uint32_t gen;
 } ptok_dyn_pair_cache_slot_t;
 
+#ifdef PTOK_CBMC
+#define PTOK_LIN_SELF_CAP 4U
+#define PTOK_LIN_PAIR_CAP 4U
+#define PTOK_LIN_TOK8_CAP 4U
+#else
+#define PTOK_LIN_SELF_CAP 1024U
+#define PTOK_LIN_PAIR_CAP 2048U
+#define PTOK_LIN_TOK8_CAP 1024U
+#endif
+#define PTOK_LIN_SELF_MASK (PTOK_LIN_SELF_CAP - 1U)
+#define PTOK_LIN_PAIR_MASK (PTOK_LIN_PAIR_CAP - 1U)
+#define PTOK_LIN_TOK8_MASK (PTOK_LIN_TOK8_CAP - 1U)
+
+typedef struct ptok_lin_self_slot {
+  uint32_t tok_id;
+  uint32_t gen;
+  uint8_t valid;
+  uint8_t pad[3];
+} ptok_lin_self_slot_t;
+
+typedef struct ptok_lin_pair_slot {
+  uint64_t pair_key;
+  uint32_t gen;
+  uint8_t valid;
+  uint8_t pad[3];
+} ptok_lin_pair_slot_t;
+
+typedef struct ptok_lin_tok8_slot {
+  uint64_t b0;
+  uint64_t b1;
+  uint32_t left_tok;
+  uint32_t tok_id;
+  uint32_t gen;
+  uint16_t tok_len;
+  uint16_t pad;
+} ptok_lin_tok8_slot_t;
+
+typedef struct ptok_lin_bpe_memo {
+  ptok_lin_self_slot_t self_memo[PTOK_LIN_SELF_CAP];
+  ptok_lin_pair_slot_t pair_memo[PTOK_LIN_PAIR_CAP];
+  ptok_lin_tok8_slot_t tok8_memo[PTOK_LIN_TOK8_CAP];
+} ptok_lin_bpe_memo_t;
+
+#ifdef PTOK_CBMC
+#define PTOK_LARGE_CACHE_SLOTS 4U
+#else
+#define PTOK_LARGE_CACHE_SLOTS 8U
+#endif
+#define PTOK_LARGE_CACHE_MAX_KEY 262144U
+#define PTOK_LARGE_CACHE_MAX_TOTAL_BYTES 2097152U
+
+typedef struct ptok_large_piece_slot {
+  uint32_t gen;
+  uint32_t key_len;
+  uint32_t n_toks;
+  uint32_t cap_bytes;
+  uint32_t cap_toks;
+  uint32_t pad;
+  uint64_t hash64;
+  uint8_t *key;
+  uint32_t *toks;
+} ptok_large_piece_slot_t;
+
+typedef struct ptok_thread_pool ptok_thread_pool_t;
+
 struct ptok_encoder {
   const ptok_vocab_t *vocab;
   size_t scratch_cap_bytes;
@@ -309,6 +400,11 @@ struct ptok_encoder {
   ptok_piece_cache_slot_t *piece_cache;
   uint32_t pair_cache_gen;
   ptok_dyn_pair_cache_slot_t *pair_cache;
+  ptok_lin_bpe_memo_t *lin_memo;
+  size_t large_cache_alloc_bytes;
+  uint32_t large_cache_hand;
+  ptok_large_piece_slot_t large_cache[PTOK_LARGE_CACHE_SLOTS];
+  ptok_thread_pool_t *pool;
   /* Phase 3: Reusable Viterbi DP & Metaspace scratch buffers */
   size_t meta_cap;
   uint8_t *meta_buf;
@@ -346,6 +442,7 @@ bool ptok_vocab_lookup_pair_merge(
 );
 uint32_t ptok_crc32c_compute(const uint8_t *data, size_t len);
 void populate_special_masks(ptok_vocab_t *v);
+const ptok_lin_prefix_masks_t *ptok_vocab_get_lin_masks(const ptok_vocab_t *vocab);
 
 /* Raw builder item types shared between `.tiktoken` and HuggingFace `tokenizer.json` loaders */
 typedef struct ptok_build_tok {

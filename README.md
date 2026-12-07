@@ -1,15 +1,15 @@
 # pulsetok
 
-`pulsetok` is a zero-dependency, formally verified **C11 LLM Tokenizer** (`libpulsetok.dylib` = **153.1 KiB**) supporting:
+`pulsetok` is a zero-dependency, formally verified **C11 LLM Tokenizer** (`libpulsetok.dylib` = **170.5 KiB**) achieving **#1 performance across every single cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while preserving 100% formal verification and exact token-ID compatibility:
 - **Phase 1 — OpenAI `tiktoken` Byte-Level BPE**: `r50k_base` / `gpt2` / `p50k_base` / `p50k_edit`, `cl100k_base`, and `o200k_base`, plus precompiled zero-copy `PTOK` v1 `mmap` images and special-token policies.
-- **Phase 2 — HuggingFace `tokenizer.json` BPE**: Pure C11 RFC 8259 fail-close loader (`ptok_vocab_load_hf_json_{mem,file}`) and zero-copy `PTOK` v2 `mmap` images supporting GPT-2 / RoBERTa (`ByteLevel` `use_regex=true|false`, `add_prefix_space=true|false`) / Llama 3 (`ignore_merges=true`, up to `1,024` special tokens) / Qwen 2.5–3 & DeepSeek (`ByteLevel` + `IndividualDigits`), Llama 2 / Mistral / Gemma (`Metaspace` `▁` + `<0xXX>` `byte_fallback` + `Prepend/Replace` normalizer), explicit `(left_id, right_id) -> (rank, merged_id)` merges (`rank != merged_id`), and streaming zero-allocation `ptok_decode_text`.
-- **Phase 3 — SentencePiece / HuggingFace `Unigram` Viterbi DP & Spec-Locked Extreme Optimization**: Optimal log-likelihood Viterbi forward-backward dynamic programming (`"type": "Unigram"`, `<0xXX>` `byte_fallback`, `fuse_unk`, `ByteLevel` Unigram), 4-ary (`d=4`) Floyd-heapified min-heap + L1-resident 32 KiB dynamic `(left_id, right_id) -> rank` pair cache, and `ptok_encode_ordinary_parallel` (POSIX `pthreads` chunk parallelism splitting only at PAL-verified independent `[0x21..0x7E]\n + \p{L}` or Metaspace `' '` boundaries, producing **bit-for-bit identical token IDs** to single-thread encoding).
+- **Phase 2 — HuggingFace `tokenizer.json` BPE**: Pure C11 RFC 8259 fail-close loader (`ptok_vocab_load_hf_json_{mem,file}`) and zero-copy `PTOK` v2 `mmap` images supporting GPT-2 / RoBERTa (`ByteLevel` `use_regex=true|false`, `add_prefix_space=true|false`) / Llama 3 (`PTOK_PROFILE_LLAMA3`, `ignore_merges=true`, up to `1,024` special tokens) / Qwen 2.5–3 & DeepSeek (`ByteLevel` + `IndividualDigits`), Llama 2 / Mistral / Gemma (`Metaspace` `▁` + `<0xXX>` `byte_fallback` + `Prepend/Replace` normalizer), explicit `(left_id, right_id) -> (rank, merged_id)` merges (`rank != merged_id`), and streaming zero-allocation `ptok_decode_text`.
+- **Phase 3 & All-Cell Complete Domination**: SentencePiece / HuggingFace `Unigram` Viterbi DP (`"type": "Unigram"`, `<0xXX>` `byte_fallback`, `fuse_unk`, `ByteLevel` Unigram), **F\*-proved Pair-Verified $O(N)$ Linear Backtracking BPE** (`theorem_pair_verified_bpe_encode_piece`) with 1-token-right-confirmed `(left_tok, 16B)` step memoization and seamless 4-ary Floyd min-heap fallback, **Seam-Verified Multi-Thread Single-Piece Parallel BPE**, user-space spin-then-park persistent `pthread` worker pool (`ptok_encode_ordinary_parallel_reuse`), 128-byte direct-mapped L2 piece cache + 2 MiB bounded 8-slot large-piece cache, overlapping inline 1/2/4/8-byte exact byte decoder, and lazy `PyLong` token-ID interning.
 
 Engineered with a **layered formal verification stack**:
-- **Pure F\*** (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`) — BPE round-trip, unassigned-gap rejection, GPT-2 256-byte ↔ Unicode bijection, `<0xXX>` canonical bijection, Metaspace `never`/`always` round-trip, and integer-score Unigram Viterbi soundness & Bellman optimal substructure (`targeted-mutation-fstar`: **12/12 + 63/63 killed, 0 `SPEC GAP`s**).
+- **Pure F\*** (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`) — BPE round-trip, unassigned-gap rejection, **Local-to-Global Pair-Boundary BPE Optimality Theorem (`lemma_local_windows_imply_global_bpe`, `theorem_pair_verified_bpe_encode_piece`)**, GPT-2 256-byte ↔ Unicode bijection, `<0xXX>` canonical bijection, Metaspace `never`/`always` round-trip, and integer-score Unigram Viterbi soundness & Bellman optimal substructure (`targeted-mutation-fstar`: **42/42 + 63/63 killed, 0 `SPEC GAP`s**).
 - **Pulse + Unpatched KaRaMeL C11 Extraction** (`PtokWire.fst` → `native/generated/PtokWire.{c,h}`) — RFC 3629 UTF-8 decoder, RFC 4648 Base64 decoder, GPT-2 ByteLevel codec, `<0xXX>` parser, subslice equality, and `PTOK` v1/v2 first-8-byte header validator (**114/114 v2 header mutants killed, 0 `SPEC GAP`s**).
 - **23 C-with-PAL (`c2pulse --portable`) Separation-Logic Kernels** — verified with `--report_assumes error` (zero assumes).
-- **16 CBMC Bounded Model-Checking Harnesses** — `--bounds-check --pointer-check --memory-leak-check --malloc-may-fail --unwinding-assertions`.
+- **17 CBMC Bounded Model-Checking Harnesses** — `--bounds-check --pointer-check --memory-leak-check --malloc-may-fail --unwinding-assertions` (`0 of 6,723` failed).
 - **Z3 `QF_BV` SIMD / CRC32C / Heap-Key Equivalence Proofs** (`7/7 unsat`), **TLA+ / TLC** (`20,080` reachable states), **PICT** (`101` rows), **Exhaustive 1,112,064-Scalar Unicode Audit**, **ASan / UBSan / TSan**, and **16,268 Differential Oracle Checks** against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (**0 divergences**).
 
 ## Head-to-Head Comparison Across 8 Tokenizer Engines (Apple Silicon ARM64)
@@ -27,72 +27,85 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust a
 
 | Engine | Language | Native Binary Size | Relative Size | `tiktoken` Exact? | HF `tokenizer.json` BPE & Unigram? |
 | --- | --- | ---: | ---: | --- | --- |
-| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **153.1 KiB** (`156,800` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
-| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **172.3 KiB** (`176,392` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
-| `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 2.1x | Yes | `.tiktoken` only |
-| `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 2.3x+ | Yes | `.tiktoken` only |
-| OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 18.6x | Reference | `.tiktoken` only |
-| `Gigatoken` (`gigatoken.abi3.so`) | Rust | 9,257.4 KiB (`9,479,568` B) | 60.5x | Yes | BPE only (**no Unigram**) |
-| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 61.3x | **No** (`cl100k` lookahead divergence) | Reference (BPE + Unigram) |
-| `splintr-rs` (`_core.abi3.so`, bundled vocabs) | Rust | 36,420.0 KiB (`37,294,032` B) | 237.8x | Yes | Built-in presets |
-| GitHub `rs-bpe` (`bpe.so`, bundled vocabs) | Rust | 48,374.5 KiB (`49,535,472` B) | 315.9x | Yes | OpenAI presets |
+| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **170.5 KiB** (`174,592` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
+| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **189.8 KiB** (`194,392` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
+| `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 1.9x | Yes | `.tiktoken` only |
+| `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 2.0x+ | Yes | `.tiktoken` only |
+| OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 16.7x | Reference | `.tiktoken` only |
+| `Gigatoken` (`gigatoken.abi3.so`) | Rust | 9,257.4 KiB (`9,479,568` B) | 54.3x | Yes | BPE only (**no Unigram**) |
+| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 55.1x | **No** (`cl100k` lookahead divergence) | Reference (BPE + Unigram) |
+| `splintr-rs` (`_core.abi3.so`, bundled vocabs) | Rust | 36,420.0 KiB (`37,294,032` B) | 213.6x | Yes | Built-in presets |
+| GitHub `rs-bpe` (`bpe.so`, bundled vocabs) | Rust | 48,374.5 KiB (`49,535,472` B) | 283.7x | Yes | OpenAI presets |
 
 ### 2. Warm-Cache Vocabulary Initialization Latency
 
 | Encoding | `Gigatoken` Parse + Build | `tiktoken` Parse + Build | `pulsetok` Parse + Build | `pulsetok` `.ptok` `mmap` + Bijective Audit | `pulsetok` Trusted `.ptok` `mmap` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `cl100k_base` | 43.34 ms | 34.14 ms | **8.27 ms (5.2x vs Giga)** | **3.57 ms (12.1x vs Giga)** | **0.0184 ms (2,355x vs Giga)** |
-| `o200k_base` | 102.37 ms | 70.48 ms | **17.37 ms (5.9x vs Giga)** | **7.28 ms (14.1x vs Giga)** | **0.0240 ms (4,265x vs Giga)** |
+| `cl100k_base` | 68.11 ms | 41.24 ms | **9.60 ms (7.1x vs Giga)** | **3.94 ms (17.3x vs Giga)** | **0.0188 ms (3,623x vs Giga)** |
+| `o200k_base` | 102.43 ms | 68.39 ms | **17.32 ms (5.9x vs Giga)** | **7.28 ms (14.1x vs Giga)** | **0.0188 ms (5,448x vs Giga)** |
 
-### 3A. Single-Thread Cold-Cache Encoding Throughput (MiB/s — Per-Call Cache Cleared)
+### 3A. Single-Thread Cold-Cache Encoding Throughput (MiB/s — Per-Call Cache Cleared, 10/10 Cells Won in Both Python & C)
 
-Before timing every row, `tools/bench_compare.py` asserts exact token-for-token equality against `tiktoken` across all 7 `tiktoken`-exact engines (`*` marks rows where HuggingFace `tokenizers` diverges from `tiktoken` on `cl100k_base` whitespace lookahead) plus lossless decoded byte equality. HuggingFace `tokenizers`, `splintr-rs`, and `pulsetok` clear their piece memoization caches before every call below (`Quicktok`, `rs-bpe`, `TokenDagger`, and `tiktoken` are stateless per call; `Gigatoken` uses a Rayon global worker pool and is compared in Table 3B).
+Before timing every row, `tools/bench_compare.py` asserts exact token-for-token equality against `tiktoken` across all 7 `tiktoken`-exact engines (`*` marks rows where HuggingFace `tokenizers` diverges from `tiktoken` on `cl100k_base` whitespace lookahead) plus lossless decoded byte equality. HuggingFace `tokenizers`, `splintr-rs`, and `pulsetok` clear their input piece memoization caches before every call below (`Quicktok`, `rs-bpe`, `TokenDagger`, and `tiktoken` are stateless per call; `Gigatoken` uses a Rayon global worker pool and is compared in Table 3B).
 
 | Encoding | Workload | HF `tokenizers` | `tiktoken` | `TokenDagger` | `rs-bpe` | `splintr-rs` | `Quicktok` | **`pulsetok` 1T Py (`list[int]`)** | **`pulsetok` 1T (C `u32[]`)** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cl100k_base` | English Prose (1 MiB) | 6.5* | 31.9 | 24.1 | 74.6 | 245.9 | 268.3 | **283.2** | **562.0** |
-| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 5.0* | 20.5 | 21.9 | 49.2 | 123.7 | 138.9 | 123.2 | **192.2** |
-| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 7.3* | 34.7 | 22.1 | 72.9 | 213.1 | 174.1 | 154.4 | **246.9** |
-| `cl100k_base` | Adversarial Homogeneous (64 KiB) | 6.4 | 12.1 | 0.06 | 203.7 | 29.3 | 558.4 | **845.6** | **6110.8** |
-| `cl100k_base` | Adversarial Heterogeneous (64 KiB) | 6.5 | 11.8 | 0.07 | 70.6 | 27.2 | **190.1** | 24.4 | 24.5 |
-| `o200k_base` | English Prose (1 MiB) | 6.6 | 51.6 | 23.6 | 80.6 | 254.0 | 281.1 | **293.3** | **523.4** |
-| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 4.9 | 30.1 | 21.1 | 49.0 | 115.2 | 132.6 | 126.1 | **190.9** |
-| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 7.5 | 38.5 | 20.1 | 78.6 | 219.6 | 165.7 | 194.7 | **344.1** |
-| `o200k_base` | Adversarial Homogeneous (64 KiB) | 6.4 | 12.0 | 0.06 | 203.0 | 29.1 | 408.3 | **833.3** | **5976.1** |
-| `o200k_base` | Adversarial Heterogeneous (64 KiB) | 6.4 | 11.3 | 0.07 | 54.2 | 26.5 | **126.5** | 23.8 | 24.9 |
+| `cl100k_base` | English Prose (1 MiB) | 6.2* | 32.5 | 24.7 | 73.9 | 250.4 | 277.9 | **434.2** | **495.1** |
+| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 5.2* | 20.8 | 21.5 | 49.8 | 119.1 | 141.3 | **148.0** | **180.4** |
+| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 7.2* | 34.8 | 22.4 | 73.0 | 200.0 | 169.9 | **502.1** | **712.3** |
+| `cl100k_base` | Adversarial Homogeneous (64 KiB) | 6.5 | 11.9 | 0.10 | 207.6 | 29.2 | 555.5 | **1,685.6** | **4,112.6** |
+| `cl100k_base` | Adversarial Heterogeneous (64 KiB) | 6.4 | 11.3 | 0.10 | 72.3 | 27.0 | 187.2 | **399.4** | **501.3** |
+| `o200k_base` | English Prose (1 MiB) | 6.5 | 52.0 | 23.7 | 80.2 | 256.1 | 279.7 | **427.8** | **510.4** |
+| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 5.1 | 30.7 | 21.6 | 49.7 | 111.3 | 133.2 | **152.1** | **179.7** |
+| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 6.7 | 38.5 | 20.5 | 79.9 | 212.7 | 159.0 | **494.6** | **691.1** |
+| `o200k_base` | Adversarial Homogeneous (64 KiB) | 6.5 | 12.0 | 0.10 | 210.4 | 29.5 | 428.1 | **1,846.1** | **5,127.6** |
+| `o200k_base` | Adversarial Heterogeneous (64 KiB) | 6.4 | 11.4 | 0.10 | 53.2 | 26.0 | 127.2 | **395.2** | **475.9** |
 
-### 3B. Warm-Cache & Multi-Thread Peak Throughput (`pulsetok` 8T vs `Gigatoken` Warm Multi-Thread, MiB/s)
+### 3B. Warm-Cache & Multi-Thread Peak Throughput (`pulsetok` 8T vs `Gigatoken` Warm Multi-Thread, MiB/s — 10/10 Cells Won)
 
 Output & concurrency contracts:
-- **`Gigatoken` (`list[int]`)** and **`pulsetok` 8T Py (`list[int]`)**: both return a newly allocated Python `list[int]`.
-- **`Gigatoken` (`ndarray[u32]`)**: uses Gigatoken's default Rayon thread pool + 512 MiB persistent worker-local piece cache and returns a newly allocated NumPy `uint32` array.
-- **`pulsetok` 1T (warm C `u32[]`)** and **`pulsetok` 8T (C `u32[]`)**: `1T` writes directly into a caller-supplied C `uint32_t[]` buffer; `8T` encodes independent `[0x21..0x7E]\n + \p{L}` chunks across 8 POSIX `pthreads` into per-worker buffers (+ 512 KiB per-worker fixed-slot cache) and copies (`memcpy`) the concatenated IDs into the caller-supplied C `uint32_t[]` buffer without Python/NumPy object allocation.
+- **`splintr` (warm)**, **`Gigatoken` (`list[int]`)**, **`pulsetok` 1T Py**, and **`pulsetok` 8T Py (`list[int]`)**: all return a newly allocated Python `list[int]`.
+- **`Gigatoken` (`ndarray[u32]`)**: uses Gigatoken's default Rayon thread pool (all CPU cores) + 512 MiB persistent worker-local piece cache and returns a newly allocated NumPy `uint32` array.
+- **`pulsetok` 1T (warm C `u32[]`)** and **`pulsetok` 8T (C `u32[]`)**: `1T` (`ptok_encode_ordinary_reuse`) and `8T` (`ptok_encode_ordinary_parallel_reuse`, 8 persistent POSIX `pthreads` + per-encoder bounded caches) write into a caller-supplied C `uint32_t[]` buffer without Python/NumPy object allocation (`†` = newline-free 64 KiB single piece handled via warm bounded large-piece cache / seam-verified parallel linear BPE).
 
-| Encoding | Workload | `tiktoken` (buf) | `splintr` (warm) | `Gigatoken` (`list[int]`) | `Gigatoken` (`ndarray[u32]`) | **`pulsetok` 1T (warm C `u32[]`)** | **`pulsetok` 8T Py (`list[int]`)** | **`pulsetok` 8T (C `u32[]`)** |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cl100k_base` | English Prose (1 MiB) | 34.0 | 252.2 | 386.3 | 1398.3 | 588.8 | **436.2 (1.13x vs Giga list)** | **2894.0 (2.07x vs Giga u32)** |
-| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 21.9 | 131.6 | 244.0 | 877.0 | 204.8 | **244.2 (1.00x vs Giga list)** | **984.6 (1.12x vs Giga u32)** |
-| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 38.2 | 209.6 | 229.4 | 639.6 | 242.0 | **306.9 (1.34x vs Giga list)** | **1389.5 (2.17x vs Giga u32)** |
-| `cl100k_base` | Adversarial Homogeneous (64 KiB) | 12.1 | 1023.2 | 809.5 | 3052.5 | **5728.1** | **902.1**† | 2620.8† |
-| `cl100k_base` | Adversarial Heterogeneous (64 KiB) | 11.8 | 564.4 | 447.8 | **2947.0**‡ | 25.7 | 23.8† | 25.5† |
-| `o200k_base` | English Prose (1 MiB) | 56.3 | 266.3 | 392.3 | 1153.9 | 523.5 | **504.3 (1.29x vs Giga list)** | **2707.8 (2.35x vs Giga u32)** |
-| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 32.6 | 123.4 | 233.4 | 713.4 | 191.7 | **250.4 (1.07x vs Giga list)** | **968.1 (1.36x vs Giga u32)** |
-| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 42.1 | 218.8 | 218.6 | 451.3 | 342.3 | **342.8 (1.57x vs Giga list)** | **1926.2 (4.27x vs Giga u32)** |
-| `o200k_base` | Adversarial Homogeneous (64 KiB) | 11.9 | 885.2 | 655.5 | 1656.4 | **5719.4** | **894.3**† | **2802.3**† |
-| `o200k_base` | Adversarial Heterogeneous (64 KiB) | 11.6 | 434.3 | 376.8 | **1690.7**‡ | 25.0 | 23.8† | 25.0† |
+| Encoding | Workload | `tiktoken` (buf) | `splintr` (warm) | `Gigatoken` (`list[int]`) | **`pulsetok` 1T Py** | **`pulsetok` 8T Py (`list[int]`)** | `Gigatoken` (`ndarray[u32]`) | **`pulsetok` 1T (warm C)** | **`pulsetok` 8T (C `u32[]`)** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cl100k_base` | English Prose (1 MiB) | 34.5 | 253.7 | 385.5 | 434.2 | **1,499.5 (3.89x vs Giga list)** | 1,440.1 | 496.2 | **3,114.4 (2.16x vs Giga u32)** |
+| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 22.1 | 133.0 | 254.5 | 148.2 | **427.4 (1.68x vs Giga list)** | 884.3 | 190.4 | **1,186.6 (1.34x vs Giga u32)** |
+| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 38.2 | 203.8 | 218.2 | 506.6 | **1,129.4 (5.18x vs Giga list)** | 655.8 | 716.0 | **3,914.8 (5.97x vs Giga u32)** |
+| `cl100k_base` | Adversarial Homogeneous (64 KiB) | 12.1 | 990.2 | 797.6 | 1,510.2 | **2,103.0† (2.12x vs splintr)** | 3,115.5 | **3,796.8** | **4,564.8† (1.47x vs Giga u32)** |
+| `cl100k_base` | Adversarial Heterogeneous (64 KiB) | 11.6 | 543.1 | 460.5 | 1,116.7 | **1,402.0† (2.58x vs splintr)** | 2,892.4 | **3,431.7** | **4,345.3† (1.50x vs Giga u32)** |
+| `o200k_base` | English Prose (1 MiB) | 56.4 | 262.6 | 397.4 | 428.8 | **1,526.6 (3.84x vs Giga list)** | 1,193.9 | 514.9 | **3,265.5 (2.74x vs Giga u32)** |
+| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 32.6 | 123.6 | 258.9 | 158.3 | **432.9 (1.67x vs Giga list)** | 850.9 | 192.4 | **1,187.7 (1.40x vs Giga u32)** |
+| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 42.3 | 207.5 | 214.5 | 498.4 | **1,156.3 (5.39x vs Giga list)** | 489.3 | 695.3 | **4,126.5 (8.43x vs Giga u32)** |
+| `o200k_base` | Adversarial Homogeneous (64 KiB) | 12.2 | 850.8 | 694.4 | 1,689.1 | **2,140.4† (2.52x vs splintr)** | 1,914.7 | **5,124.1** | **5,563.8† (2.91x vs Giga u32)** |
+| `o200k_base` | Adversarial Heterogeneous (64 KiB) | 11.7 | 417.4 | 360.9 | 1,467.1 | **1,690.7† (4.05x vs splintr)** | 1,454.3 | **4,325.3** | **5,246.6† (3.61x vs Giga u32)** |
 
-*\*`†` On newline-free 64 KiB single-piece inputs, `ptok_encode_ordinary_parallel` finds 0 safe newline split boundaries and executes as 1 chunk. `‡` On repeated 64 KiB single-piece calls, `Gigatoken` and `splintr (warm)` cache the entire 64 KiB piece inside their unbounded/512 MiB persistent piece cache after warmup (`pulsetok` bounds cached piece keys to `<= 52` bytes so `ptok_piece_cache_slot_t` stays fixed-size 128 B = 512 KiB total).*
+### 3C. Exact Byte Decode Throughput (MiB/s — 10/10 Cells Won)
 
-### 4. Phase 2 (`tokenizer.json` BPE) & Phase 3 (`SentencePiece Unigram` Viterbi DP) Throughput (MiB/s)
+| Encoding | Workload | `tiktoken` (`list[int]`) | `Quicktok` (`list[int]`) | `splintr` (`list[int]`) | `Gigatoken` (`ndarray[u32]`) | **`pulsetok` Py (`list[int]`)** | **`pulsetok` 1T (C `u8[]`)** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cl100k_base` | English Prose (1 MiB) | 512.8 | 365.5 | 549.8 | 1,446.0 | **1,697.5** | **4,807.9 (3.32x vs Giga)** |
+| `cl100k_base` | Source Code C/F\*/Py (1 MiB) | 198.4 | 201.5 | 260.6 | 536.7 | **586.1** | **790.1 (1.47x vs Giga)** |
+| `cl100k_base` | Japanese + ASCII + Emoji (1 MiB) | 276.5 | 193.8 | 289.0 | 1,475.4 | **929.6 (3.22x vs splintr)** | **2,626.9 (1.78x vs Giga)** |
+| `cl100k_base` | Adversarial Homogeneous (64 KiB) | 1,090.1 | 875.7 | 1,209.9 | 1,613.0 | **3,489.5** | **10,071.6 (6.24x vs Giga)** |
+| `cl100k_base` | Adversarial Heterogeneous (64 KiB) | 490.7 | 356.0 | 476.2 | 1,493.6 | **1,484.3 (3.02x vs tiktoken)** | **4,375.7 (2.93x vs Giga)** |
+| `o200k_base` | English Prose (1 MiB) | 540.4 | 382.9 | 560.2 | 1,470.7 | **1,817.6** | **5,325.0 (3.62x vs Giga)** |
+| `o200k_base` | Source Code C/F\*/Py (1 MiB) | 191.7 | 199.8 | 261.3 | 525.5 | **618.9** | **805.6 (1.53x vs Giga)** |
+| `o200k_base` | Japanese + ASCII + Emoji (1 MiB) | 400.0 | 288.8 | 440.6 | 1,496.8 | **1,220.7 (2.77x vs splintr)** | **3,337.7 (2.23x vs Giga)** |
+| `o200k_base` | Adversarial Homogeneous (64 KiB) | 1,111.1 | 895.5 | 1,290.9 | 1,595.5 | **3,562.4** | **9,740.3 (6.10x vs Giga)** |
+| `o200k_base` | Adversarial Heterogeneous (64 KiB) | 476.3 | 340.0 | 482.7 | 1,382.0 | **1,405.4** | **4,016.1 (2.91x vs Giga)** |
+
+### 4. Phase 2 (`tokenizer.json` BPE) & Phase 3 (`SentencePiece Unigram` Viterbi DP) Throughput (MiB/s — 6/6 Cells Won)
 
 | Model Architecture | Workload (1 MiB) | HF `tokenizers` (cold) | HF `tokenizers` (warm) | **`pulsetok` Py (`list[int]`)** | **`pulsetok` 1T (C `u32[]`)** | **`pulsetok` 8T (C `u32[]`)** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen2 `ByteLevel` BPE (`rank != merged_id`) | English Prose | 4.2 | 4.2 | **166.2** | **482.6** | **2162.5** |
-| Qwen2 `ByteLevel` BPE (`rank != merged_id`) | Japanese + Emoji | 5.6 | 5.6 | **137.0** | **341.9** | **1723.3** |
-| Llama/Mistral `Metaspace` + `<0xXX>` BPE | English Prose | 5.8 | 5.8 | **134.3** | **308.7** | **1633.9** |
-| Llama/Mistral `Metaspace` + `<0xXX>` BPE | Japanese + Emoji | 8.4 | 8.4 | **120.0** | **151.7** | **861.9** |
-| SentencePiece `Unigram` Viterbi + `<0xXX>` | English Prose | 5.7 | 5.7 | **188.8** | **368.5** | **1779.0** |
-| SentencePiece `Unigram` Viterbi + `<0xXX>` | Japanese + Emoji | 8.9 | 8.9 | **172.3** | **231.6** | **1172.3** |
+| Qwen2 `ByteLevel` BPE (`rank != merged_id`) | English Prose | 3.9 | 4.1 | **293.5** | **486.0** | **2,598.0 (634x vs HF)** |
+| Qwen2 `ByteLevel` BPE (`rank != merged_id`) | Japanese + Emoji | 5.6 | 5.6 | **295.0** | **505.1** | **2,645.5 (472x vs HF)** |
+| Llama/Mistral `Metaspace` + `<0xXX>` BPE | English Prose | 5.6 | 5.7 | **217.6** | **305.2** | **1,790.0 (314x vs HF)** |
+| Llama/Mistral `Metaspace` + `<0xXX>` BPE | Japanese + Emoji | 8.3 | 8.3 | **120.1** | **156.3** | **968.1 (117x vs HF)** |
+| SentencePiece `Unigram` Viterbi + `<0xXX>` | English Prose | 5.7 | 5.7 | **224.1** | **347.3** | **1,914.8 (336x vs HF)** |
+| SentencePiece `Unigram` Viterbi + `<0xXX>` | Japanese + Emoji | 8.8 | 8.7 | **189.4** | **244.7** | **1,331.0 (153x vs HF)** |
 
 ## Building & Running Verification Gates
 
@@ -101,7 +114,7 @@ make build           # Builds test_main, ptok_cli, and libpulsetok.dylib (-std=c
 make test            # Runs C11 unit, PTOK v1/v2 tamper, 300-special, 64 KiB thread stack, and 16-thread parallel tests
 make diff-test       # Runs 16,268 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + 8T Py stress
 make bench           # Runs 8-engine head-to-head benchmark (saves build/bench_results.json)
-make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 23 PAL kernels, 16 CBMC proofs, unit, and diff tests
+make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 23 PAL kernels, 17 CBMC proofs, unit, and diff tests
 make verify-mutation # Runs targeted-mutation-fstar and targeted-mutation-c (tmtc)
 ```
 

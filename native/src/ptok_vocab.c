@@ -1807,6 +1807,12 @@ void ptok_vocab_free(ptok_vocab_t *vocab) {
   if (vocab == NULL) {
     return;
   }
+#ifdef PTOK_CBMC
+  free(vocab->lazy_lin_masks);
+#else
+  void *lin_masks = atomic_load_explicit(&vocab->lazy_lin_masks, memory_order_relaxed);
+  free(lin_masks);
+#endif
   free(vocab->owned_pair_merges);
   free(vocab->owned_unigram_nodes);
   free(vocab->owned_unigram_edges);
@@ -1819,6 +1825,53 @@ void ptok_vocab_free(ptok_vocab_t *vocab) {
   }
 #endif
   free(vocab);
+}
+
+const ptok_lin_prefix_masks_t *ptok_vocab_get_lin_masks(const ptok_vocab_t *vocab) {
+#ifdef PTOK_CBMC
+  (void)vocab;
+  return NULL;
+#else
+  if (vocab == NULL || vocab->hash_slots == NULL) {
+    return NULL;
+  }
+  void *cur = atomic_load_explicit(&vocab->lazy_lin_masks, memory_order_acquire);
+  if (cur != NULL) {
+    return (const ptok_lin_prefix_masks_t *)cur;
+  }
+  ptok_lin_prefix_masks_t *built =
+    (ptok_lin_prefix_masks_t *)calloc(1U, sizeof(ptok_lin_prefix_masks_t));
+  if (built == NULL) {
+    return NULL;
+  }
+  const ptok_hash_slot_t *slots = vocab->hash_slots;
+  const uint8_t *blob = vocab->blob;
+  uint32_t cap = vocab->hash_cap;
+  for (uint32_t i = 0U; i < cap; i++) {
+    if (slots[i].rank == PTOK_RANK_NONE) {
+      continue;
+    }
+    uint32_t tlen = slots[i].len;
+    if (tlen < 3U) {
+      continue;
+    }
+    const uint8_t *p = blob + slots[i].off;
+    uint32_t bit = (tlen <= 32U) ? (1U << (tlen - 1U)) : 1U;
+    built->tri3[ptok_lin_tri3_hash(p[0], p[1], p[2])] |= bit;
+    if (tlen >= 4U) {
+      built->quad4[ptok_lin_quad4_hash(p[0], p[1], p[2], p[3])] |= bit;
+    }
+  }
+  void *expected = NULL;
+  ptok_vocab_t *mut_v = (ptok_vocab_t *)vocab;
+  if (atomic_compare_exchange_strong_explicit(
+        &mut_v->lazy_lin_masks, &expected, (void *)built,
+        memory_order_acq_rel, memory_order_acquire)) {
+    return built;
+  }
+  free(built);
+  return (const ptok_lin_prefix_masks_t *)expected;
+#endif
 }
 
 uint32_t ptok_vocab_max_token_id(const ptok_vocab_t *vocab) {
@@ -1874,6 +1927,88 @@ ptok_status_t ptok_decode_bytes(
   const ptok_id_entry_t *id_tbl = vocab->id_table;
   uint32_t max_id = vocab->max_token_id;
   const uint8_t *blob = vocab->blob;
+
+#ifndef PTOK_CBMC
+  if (out_bytes == NULL) {
+    for (size_t i = 0U; i < n_tokens; i++) {
+      uint32_t tid = tokens[i];
+      if (tid > max_id) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      uint32_t off = id_tbl[tid].off;
+      uint32_t tlen = id_tbl[tid].len;
+      if (off == PTOK_RANK_NONE) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      if (((size_t)-1) - pos < (size_t)tlen) {
+        return PTOK_ERR_BUFFER_TOO_SMALL;
+      }
+      pos += (size_t)tlen;
+    }
+    *out_len = pos;
+    return pos > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
+  }
+  if (out_bytes != NULL) {
+    size_t i = 0U;
+    while (i < n_tokens) {
+      uint32_t tid = tokens[i];
+      if (tid > max_id) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      uint32_t off = id_tbl[tid].off;
+      uint32_t tlen = id_tbl[tid].len;
+      if (off == PTOK_RANK_NONE) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      if (pos > out_cap || out_cap - pos < (size_t)tlen) {
+        break;
+      }
+      uint8_t *dst = out_bytes + pos;
+      const uint8_t *src = blob + off;
+      if (tlen <= 4U) {
+        if (tlen == 1U) {
+          dst[0] = src[0];
+        } else if (tlen == 2U) {
+          __builtin_memcpy(dst, src, 2U);
+        } else if (tlen >= 3U) {
+          __builtin_memcpy(dst, src, 2U);
+          __builtin_memcpy(dst + tlen - 2U, src + tlen - 2U, 2U);
+        }
+      } else if (tlen <= 8U) {
+        __builtin_memcpy(dst, src, 4U);
+        __builtin_memcpy(dst + tlen - 4U, src + tlen - 4U, 4U);
+      } else if (tlen <= 16U) {
+        __builtin_memcpy(dst, src, 8U);
+        __builtin_memcpy(dst + tlen - 8U, src + tlen - 8U, 8U);
+      } else {
+        memcpy(dst, src, (size_t)tlen);
+      }
+      pos += (size_t)tlen;
+      i++;
+    }
+    if (i == n_tokens) {
+      *out_len = pos;
+      return PTOK_OK;
+    }
+    /* Remaining tokens overflowed `out_cap`: validate IDs and accumulate exact required `*out_len` */
+    for (; i < n_tokens; i++) {
+      uint32_t tid = tokens[i];
+      if (tid > max_id) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      uint32_t off = id_tbl[tid].off;
+      uint32_t tlen = id_tbl[tid].len;
+      if (off == PTOK_RANK_NONE) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      if (!checked_add_sz(pos, (size_t)tlen, &pos)) {
+        return PTOK_ERR_BUFFER_TOO_SMALL;
+      }
+    }
+    *out_len = pos;
+    return PTOK_ERR_BUFFER_TOO_SMALL;
+  }
+#endif
 
   for (size_t i = 0U; i < n_tokens; i++) {
     uint32_t tid = tokens[i];

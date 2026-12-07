@@ -113,6 +113,17 @@ def load_pulsetok_ctypes() -> ctypes.CDLL:
     ]
     lib.ptok_encode_ordinary_parallel.restype = ctypes.c_int
 
+    lib.ptok_encode_ordinary_parallel_reuse.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ptok_encode_ordinary_parallel_reuse.restype = ctypes.c_int
+
     lib.ptok_decode_bytes.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_uint32),
@@ -375,13 +386,15 @@ def main() -> int:
 
         assert lib.ptok_vocab_mmap_image_file(str(ptok_path).encode(), True, ctypes.byref(vocab_ptr)) == 0
         enc_ptr = ctypes.c_void_p()
+        par_enc_ptr = ctypes.c_void_p()
         assert lib.ptok_encoder_create(vocab_ptr, ctypes.byref(enc_ptr)) == 0
+        assert lib.ptok_encoder_create(vocab_ptr, ctypes.byref(par_enc_ptr)) == 0
 
-        print(f"=== 3A. {enc_name} 8-Engine Cold-Cache / Per-Call Throughput (MiB/s) ===")
-        print("  (* = HF tokenizers token-ID divergence from tiktoken; all other 7 engines verified 100% ID-exact)")
+        print(f"=== 3A. {enc_name} Single-Thread Cold-Cache / Per-Call Throughput (MiB/s) ===")
+        print("  (* = HF tokenizers token-ID divergence from tiktoken; all other engines verified 100% ID-exact)")
         hdr = (
             f"{'Workload':35} | {'HF':>6} | {'tiktoken':>8} | {'TDagger':>7} | {'rs-bpe':>7} | "
-            f"{'splintr':>7} | {'quicktok':>8} | {'giga(c=0)':>9} | {'ptok Py':>8} | {'ptok 1T(C)':>10}"
+            f"{'splintr':>7} | {'quicktok':>8} | {'ptok Py':>8} | {'ptok 1T(C)':>10}"
         )
         print(hdr)
         print("-" * len(hdr))
@@ -389,6 +402,7 @@ def main() -> int:
         core = enc._core_bpe
         empty_special: set[str] = set()
         warm_mt_rows: list[str] = []
+        dec_rows: list[str] = []
 
         for label, text, iters in corpora:
             raw_bytes = text.encode("utf-8")
@@ -422,6 +436,13 @@ def main() -> int:
             assert (
                 lib.ptok_encode_ordinary_parallel(
                     vocab_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
+                )
+                == 0
+                and list(tok_arr[: out_len.value]) == exp_ids
+            )
+            assert (
+                lib.ptok_encode_ordinary_parallel_reuse(
+                    par_enc_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
                 )
                 == 0
                 and list(tok_arr[: out_len.value]) == exp_ids
@@ -486,11 +507,18 @@ def main() -> int:
                     enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)
                 ),
             )
+            def c_buf_par_cold() -> int:
+                lib.ptok_encoder_clear_cache(par_enc_ptr)
+                return lib.ptok_encode_ordinary_parallel_reuse(
+                    par_enc_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
+                )
+
+            pt_buf_par_cold_mbs = median_mbs(n_bytes, iters, c_buf_par_cold)
             pt_buf_par_mbs = median_mbs(
                 n_bytes,
                 iters,
-                lambda: lib.ptok_encode_ordinary_parallel(
-                    vocab_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
+                lambda: lib.ptok_encode_ordinary_parallel_reuse(
+                    par_enc_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
                 ),
             )
 
@@ -534,12 +562,17 @@ def main() -> int:
             par_tag = "†" if is_single_chunk else " "
             print(
                 f"{label:35} | {hf_cell:>6} | {tik_py_mbs:8.1f} | {td_cell} | {rs_py_mbs:7.1f} | "
-                f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | {gt_nocache_u32_mbs:9.1f} | "
+                f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | "
                 f"{pt_py_cold_mbs:8.1f} | {pt_buf_cold_mbs:10.1f}"
             )
             warm_mt_rows.append(
                 f"{label:35} | {tik_buf_mbs:8.1f} | {sp_warm_mbs:8.1f} | {gt_warm_list_mbs:9.1f} | "
-                f"{gt_warm_u32_mbs:10.1f} | {pt_buf_warm_mbs:10.1f} | {pt_py_par_mbs:8.1f}{par_tag} | {pt_buf_par_mbs:9.1f}{par_tag}"
+                f"{pt_py_warm_mbs:9.1f} | {pt_py_par_mbs:8.1f}{par_tag} | "
+                f"{gt_warm_u32_mbs:10.1f} | {pt_buf_warm_mbs:10.1f} | {pt_buf_par_mbs:9.1f}{par_tag}"
+            )
+            dec_rows.append(
+                f"{label:35} | {tik_dec_mbs:8.1f} | {qt_dec_mbs:8.1f} | {sp_dec_mbs:8.1f} | "
+                f"{gt_dec_mbs:10.1f} | {pt_py_dec_mbs:8.1f} | {pt_buf_dec_mbs:10.1f}"
             )
 
             report["workloads"].append(  # type: ignore[attr-defined]
@@ -566,6 +599,7 @@ def main() -> int:
                     "pulsetok_py_parallel_8t_mbs": round(pt_py_par_mbs, 2),
                     "pulsetok_c_buf_cold_mbs": round(pt_buf_cold_mbs, 2),
                     "pulsetok_c_buf_warm_mbs": round(pt_buf_warm_mbs, 2),
+                    "pulsetok_c_buf_parallel_cold_8t_mbs": round(pt_buf_par_cold_mbs, 2),
                     "pulsetok_c_buf_parallel_8t_mbs": round(pt_buf_par_mbs, 2),
                     "decode_tiktoken_py_mbs": round(tik_dec_mbs, 2),
                     "decode_quicktok_py_mbs": round(qt_dec_mbs, 2),
@@ -577,11 +611,11 @@ def main() -> int:
             )
         print()
         print(f"=== 3B. {enc_name} Warm-Cache & Multi-Thread Peak Throughput (MiB/s) ===")
-        print("  (Contracts: giga(lst)/ptok 8TPy -> Python list[int]; giga(u32) -> fresh NumPy u32[] via Rayon default pool;")
-        print("   ptok 1T(w)/8T(C) -> caller-supplied C uint32_t[] [8T copies worker chunks]; † = 0 safe splits -> 1-chunk fallback)")
+        print("  (Contracts: spl(wrm)/giga(lst)/ptok 1TPy/8TPy -> Python list[int]; giga(u32) -> fresh NumPy u32[] via Rayon default pool;")
+        print("   ptok 1T(w)/8T(C) -> caller-supplied C uint32_t[]; † = 0 newline splits -> single-piece seam/cache path)")
         whdr = (
             f"{'Workload':35} | {'tik(buf)':>8} | {'spl(wrm)':>8} | {'giga(lst)':>9} | "
-            f"{'giga(u32)':>10} | {'ptok 1T(w)':>10} | {'ptok 8TPy':>9} | {'ptok 8T(C)':>10}"
+            f"{'ptok 1TPy':>9} | {'ptok 8TPy':>9} | {'giga(u32)':>10} | {'ptok 1T(w)':>10} | {'ptok 8T(C)':>10}"
         )
         print(whdr)
         print("-" * len(whdr))
@@ -589,6 +623,18 @@ def main() -> int:
             print(r)
         print()
 
+        print(f"=== 3C. {enc_name} Exact Byte Decode Throughput (MiB/s) ===")
+        dhdr = (
+            f"{'Workload':35} | {'tiktoken':>8} | {'quicktok':>8} | {'splintr':>8} | "
+            f"{'giga(u32)':>10} | {'ptok Py':>8} | {'ptok 1T(C)':>10}"
+        )
+        print(dhdr)
+        print("-" * len(dhdr))
+        for r in dec_rows:
+            print(r)
+        print()
+
+        lib.ptok_encoder_free(par_enc_ptr)
         lib.ptok_encoder_free(enc_ptr)
         lib.ptok_vocab_free(vocab_ptr)
 
@@ -675,7 +721,7 @@ def main() -> int:
             pt_8t = median_mbs(
                 nb,
                 10,
-                lambda: lib.ptok_encode_ordinary_parallel(v_ptr, raw_b, nb, 8, t_arr, ocap, ctypes.byref(o_len)),
+                lambda: lib.ptok_encode_ordinary_parallel_reuse(e_ptr, raw_b, nb, 8, t_arr, ocap, ctypes.byref(o_len)),
             )
             row_name = f"{mlabel} / {wshort}"
             print(f"{row_name:42} | {hf_cold:8.1f} | {hf_warm:8.1f} | {pt_py:8.1f} | {pt_1t:10.1f} | {pt_8t:10.1f}")

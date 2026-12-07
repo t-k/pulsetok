@@ -1397,6 +1397,120 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
   ptok_vocab_free(v_uni);
 }
 
+static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
+  /* Build a `CL100K` Byte-Level BPE vocab containing:
+     - Rank inversion: `"bc"` (rank 260) < `"ab"` (rank 261), `"bca"` (rank 262) < `"abc"` (rank 263)
+       so greedy longest match at `"abca..."` MUST backtrack across `"abc"` vs `'a' + "bca"`!
+     - Orphan 4-byte token `"qxzw"` (rank 270) with NO 2-byte or 3-byte sub-merges!
+     - >32-byte token: 36-byte `"zzzz...z"` (rank 275, via 2->4->8->16->32->36 merges) to exercise
+       `>32B` linear bailout + 4-ary heap fallback! */
+  char *buf = (char *)malloc(32768U);
+  assert(buf != NULL);
+  size_t blen = build_256_base_lines(buf, 0U);
+  blen += encode_b64_line((const uint8_t *)"bc", 2U, 260U, buf + blen);
+  blen += encode_b64_line((const uint8_t *)"ab", 2U, 261U, buf + blen);
+  blen += encode_b64_line((const uint8_t *)"bca", 3U, 262U, buf + blen);
+  blen += encode_b64_line((const uint8_t *)"abc", 3U, 263U, buf + blen);
+  blen += encode_b64_line((const uint8_t *)"abca", 4U, 264U, buf + blen);
+  blen += encode_b64_line((const uint8_t *)"qxzw", 4U, 270U, buf + blen);
+  static const uint8_t z36[37] = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+  blen += encode_b64_line(z36, 2U, 271U, buf + blen);
+  blen += encode_b64_line(z36, 4U, 272U, buf + blen);
+  blen += encode_b64_line(z36, 8U, 273U, buf + blen);
+  blen += encode_b64_line(z36, 16U, 274U, buf + blen);
+  blen += encode_b64_line(z36, 32U, 275U, buf + blen);
+  blen += encode_b64_line(z36, 36U, 276U, buf + blen);
+
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_tiktoken_mem(
+           (const uint8_t *)buf, blen, PTOK_PROFILE_CL100K, NULL, 0U, &v) == PTOK_OK);
+  free(buf);
+
+  /* 1. Single 72,000-byte heterogeneous piece (`> 64 KiB`, zero newlines/spaces) slicing right
+        through `"abcabcaqxzw..."` boundaries at 16 KiB / 32 KiB / 48 KiB seams!
+        Cross-check `bpe_merge_linear_backtrack` AND `ptok_encode_ordinary_parallel[_reuse]` (1..16T)
+        against reference 4-ary heap BPE (`ptok_encode_single_piece`) and verify exact round-trip! */
+  const char *pat = "abcabcabcaqxzwbcabcabca";
+  size_t pat_len = strlen(pat);
+  size_t het_len = 72000U;
+  uint8_t *het = (uint8_t *)malloc(het_len);
+  uint32_t *t_ref = (uint32_t *)malloc((het_len + 16U) * sizeof(uint32_t));
+  uint32_t *t_par = (uint32_t *)malloc((het_len + 16U) * sizeof(uint32_t));
+  uint8_t *dec = (uint8_t *)malloc(het_len + 32U);
+  assert(het != NULL && t_ref != NULL && t_par != NULL && dec != NULL);
+  for (size_t i = 0U; i < het_len; i++) {
+    het[i] = (uint8_t)pat[i % pat_len];
+  }
+
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+
+  size_t n_ref = 0U, n_par = 0U;
+  assert(ptok_encode_ordinary(v, het, het_len, t_ref, het_len + 16U, &n_ref) == PTOK_OK);
+
+  /* Verify orphan `"qxzw"` inside `het` was NEVER emitted as token 270 (since `het` > 4 bytes,
+     `"qxzw"` is not whole-piece and is non-constructible by bottom-up BPE merges)! */
+  for (size_t i = 0U; i < n_ref; i++) {
+    assert(t_ref[i] != 270U);
+  }
+
+  const size_t tcounts[5] = {1U, 2U, 4U, 8U, 16U};
+  for (size_t ti = 0U; ti < 5U; ti++) {
+    ptok_encoder_clear_cache(enc);
+    assert(ptok_encode_ordinary_parallel_reuse(
+             enc, het, het_len, tcounts[ti], t_par, het_len + 16U, &n_par) == PTOK_OK);
+    assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+    /* Second call exercises warm `large_cache` hit! */
+    assert(ptok_encode_ordinary_parallel_reuse(
+             enc, het, het_len, tcounts[ti], t_par, het_len + 16U, &n_par) == PTOK_OK);
+    assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+    /* Stateless parallel API too */
+    assert(ptok_encode_ordinary_parallel(
+             v, het, het_len, tcounts[ti], t_par, het_len + 16U, &n_par) == PTOK_OK);
+    assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+  }
+
+  /* 2. >32-byte token (`36` `'z'`s + `"abca..."` = 80 bytes) bailout to 4-ary heap produces token 276! */
+  uint8_t z80[80];
+  memcpy(z80, z36, 36U);
+  for (size_t i = 36U; i < 80U; i++) {
+    z80[i] = (uint8_t)pat[(i - 36U) % pat_len];
+  }
+  size_t nz = 0U;
+  assert(ptok_encode_ordinary_reuse(enc, z80, 80U, t_par, 128U, &nz) == PTOK_OK);
+  assert(nz >= 2U && t_par[0] == 276U);
+
+  /* 3. `ptok_decode_bytes` canary test: bytes at `dec[het_len .. het_len + 31]` MUST remain `0xA5`! */
+  memset(dec, 0xA5, het_len + 32U);
+  size_t dec_len = 0U;
+  assert(ptok_decode_bytes(v, t_ref, n_ref, dec, het_len + 32U, &dec_len) == PTOK_OK);
+  assert(dec_len == het_len && memcmp(dec, het, het_len) == 0);
+  for (size_t c = het_len; c < het_len + 32U; c++) {
+    assert(dec[c] == 0xA5U);
+  }
+
+  /* 4. Large-piece cache 2 MiB eviction cap across 12 distinct 200 KiB pieces */
+  uint8_t *big_p = (uint8_t *)malloc(200000U);
+  uint32_t *big_o = (uint32_t *)malloc(200016U * sizeof(uint32_t));
+  assert(big_p != NULL && big_o != NULL);
+  for (uint32_t round = 0U; round < 12U; round++) {
+    for (size_t i = 0U; i < 200000U; i++) {
+      big_p[i] = (uint8_t)('a' + ((i + round) % 3U));
+    }
+    size_t bo_n = 0U;
+    assert(ptok_encode_ordinary_reuse(enc, big_p, 200000U, big_o, 200016U, &bo_n) == PTOK_OK);
+    assert(enc->large_cache_alloc_bytes <= PTOK_LARGE_CACHE_MAX_TOTAL_BYTES);
+  }
+  free(big_o);
+  free(big_p);
+  free(dec);
+  free(t_par);
+  free(t_ref);
+  free(het);
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -1405,6 +1519,7 @@ int main(void) {
   test_bpe_small_vs_heap_and_specials();
   test_small_thread_stack_safety();
   test_hf_json_v2_unigram_and_parallel();
+  test_linear_backtrack_seam_parallel_and_decode_canary();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

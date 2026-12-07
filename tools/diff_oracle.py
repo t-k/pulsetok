@@ -833,17 +833,28 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
         ("Hello world 12345!\nNextLine alpha beta\n" * 2200),
         ("日本語の並列Python拡張スレッド安全性テスト🚀\nLineBreak alpha\n" * 1700),
         ("def f(x):\n    return x * 2 + 1\n" * 3500),
+        ("alphabetagammadeltaepsilonzetaetatheta" * 1800),
     ]
     expected = [cl_enc.encode_ordinary(p) for p in payloads]
+    expected_bytes = [p.encode("utf-8") for p in payloads]
     errors: list[BaseException] = []
 
     def py_worker(tid: int) -> None:
         try:
             for it in range(12):
                 idx = (tid + it) % len(payloads)
+                if (it % 4) == 0:
+                    shared_py_enc.clear_cache()
                 got = shared_py_enc.encode_ordinary_parallel(payloads[idx], 4)
                 if got != expected[idx]:
                     raise AssertionError(f"thread {tid} iter {it} mismatch")
+                if (it % 3) == 1:
+                    got_1t = shared_py_enc.encode_ordinary(payloads[idx])
+                    if got_1t != expected[idx]:
+                        raise AssertionError(f"thread {tid} 1T mismatch")
+                    dec_b = shared_py_enc.decode_bytes(got_1t)
+                    if dec_b != expected_bytes[idx]:
+                        raise AssertionError(f"thread {tid} decode_bytes mismatch")
                 ntoks = shared_py_enc.encode_to_buffer_parallel(payloads[idx], 4)
                 if ntoks != len(expected[idx]):
                     raise AssertionError(f"thread {tid} buffer token count mismatch: {ntoks} != {len(expected[idx])}")

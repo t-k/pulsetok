@@ -199,6 +199,18 @@ ptok_status_t ptok_encode_ordinary_parallel(
   size_t *out_len
 );
 
+/* Reusable multi-threaded ordinary encoding using a persistent worker pool & caches owned by `enc`
+   (produces bit-for-bit identical token IDs to single-thread `ptok_encode_ordinary`). */
+ptok_status_t ptok_encode_ordinary_parallel_reuse(
+  ptok_encoder_t *enc,
+  const uint8_t *text,
+  size_t text_len,
+  size_t n_threads,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len
+);
+
 /* Full encode with special token enforcement/splitting.
    Standard OpenAI `<|...|>` special tokens are prefix-free and match `tiktoken.Encoding.encode`
    identically. If custom special tokens share prefixes, `pulsetok` deterministically checks all

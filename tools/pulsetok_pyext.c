@@ -6,23 +6,121 @@
 
 #include "pulsetok.h"
 
+#define PTOK_PY_ID_CACHE_MAX_ID 524288U
+
 typedef struct {
   PyObject_HEAD
   ptok_vocab_t *vocab;
   ptok_encoder_t *enc;
+  ptok_encoder_t *par_enc;
   uint32_t *tok_buf;
   size_t tok_cap;
+  uint32_t *par_tok_buf;
+  size_t par_tok_cap;
   uint8_t *byte_buf;
   size_t byte_cap;
+  PyObject **py_id_cache;
+  size_t py_id_cache_len;
   size_t in_flight_parallel;
+  int par_enc_busy;
+  int par_clear_pending;
 } PyPulsetokObject;
 
+static void free_py_id_cache(PyPulsetokObject *self) {
+  if (self->py_id_cache != NULL) {
+    for (size_t i = 0U; i < self->py_id_cache_len; i++) {
+      Py_XDECREF(self->py_id_cache[i]);
+    }
+    free(self->py_id_cache);
+    self->py_id_cache = NULL;
+    self->py_id_cache_len = 0U;
+  }
+}
+
+static int ensure_py_id_cache(PyPulsetokObject *self) {
+  if (self->py_id_cache != NULL || self->vocab == NULL) {
+    return 0;
+  }
+  uint32_t max_id = ptok_vocab_max_token_id(self->vocab);
+  if (max_id > PTOK_PY_ID_CACHE_MAX_ID) {
+    return 0;
+  }
+  size_t n = (size_t)max_id + 1U;
+  PyObject **tbl = (PyObject **)calloc(n, sizeof(PyObject *));
+  if (tbl == NULL) {
+    PyErr_NoMemory();
+    return -1;
+  }
+  self->py_id_cache = tbl;
+  self->py_id_cache_len = n;
+  return 0;
+}
+
+static PyObject *build_pylist_from_toks(PyPulsetokObject *self, const uint32_t *toks, size_t n_toks) {
+  if (n_toks > 0U && ensure_py_id_cache(self) < 0) {
+    return NULL;
+  }
+  PyObject *lst = PyList_New((Py_ssize_t)n_toks);
+  if (lst == NULL) {
+    return NULL;
+  }
+  PyObject **cache = self->py_id_cache;
+  size_t cache_len = self->py_id_cache_len;
+  for (size_t i = 0U; i < n_toks; i++) {
+    uint32_t tid = toks[i];
+    PyObject *item = NULL;
+    if ((size_t)tid < cache_len) {
+      item = cache[tid];
+      if (item != NULL) {
+        Py_INCREF(item);
+      } else {
+        item = PyLong_FromUnsignedLong((unsigned long)tid);
+        if (item == NULL) {
+          Py_DECREF(lst);
+          return NULL;
+        }
+        Py_INCREF(item);
+        cache[tid] = item;
+      }
+    } else {
+      item = PyLong_FromUnsignedLong((unsigned long)tid);
+      if (item == NULL) {
+        Py_DECREF(lst);
+        return NULL;
+      }
+    }
+    PyList_SET_ITEM(lst, (Py_ssize_t)i, item);
+  }
+  return lst;
+}
+
 static void PyPulsetok_dealloc(PyPulsetokObject *self) {
+  free_py_id_cache(self);
   free(self->byte_buf);
+  free(self->par_tok_buf);
   free(self->tok_buf);
+  ptok_encoder_free(self->par_enc);
   ptok_encoder_free(self->enc);
   ptok_vocab_free(self->vocab);
   Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static int ensure_par_tok_buf(PyPulsetokObject *self, size_t need) {
+  if (need <= self->par_tok_cap) {
+    return 0;
+  }
+  if (need > ((size_t)-1) / sizeof(uint32_t)) {
+    PyErr_NoMemory();
+    return -1;
+  }
+  uint32_t *nb = (uint32_t *)realloc(self->par_tok_buf, need * sizeof(uint32_t));
+  if (nb == NULL) {
+    PyErr_NoMemory();
+    return -1;
+  }
+  self->par_tok_buf = nb;
+  self->par_tok_cap = need;
+  return 0;
 }
 
 static int ensure_tok_buf(PyPulsetokObject *self, size_t need) {
@@ -69,10 +167,14 @@ static int PyPulsetok_init(PyPulsetokObject *self, PyObject *args, PyObject *kwd
     PyErr_SetString(PyExc_RuntimeError, "cannot re-initialize Encoder while parallel encode is running");
     return -1;
   }
-  ptok_vocab_free(self->vocab);
+  free_py_id_cache(self);
+  ptok_encoder_free(self->par_enc);
   ptok_encoder_free(self->enc);
-  self->vocab = NULL;
+  ptok_vocab_free(self->vocab);
+  self->par_enc = NULL;
   self->enc = NULL;
+  self->vocab = NULL;
+  self->par_clear_pending = 0;
 
   ptok_status_t st = hf_json
     ? ptok_vocab_load_hf_json_file(path, &self->vocab)
@@ -145,20 +247,7 @@ static PyObject *encode_ordinary_impl(PyPulsetokObject *self, PyObject *arg, int
   if (!return_list) {
     return PyLong_FromSize_t(out_len);
   }
-  PyObject *lst = PyList_New((Py_ssize_t)out_len);
-  if (lst == NULL) {
-    return NULL;
-  }
-  const uint32_t *toks = self->tok_buf;
-  for (size_t i = 0U; i < out_len; i++) {
-    PyObject *item = PyLong_FromUnsignedLong((unsigned long)toks[i]);
-    if (item == NULL) {
-      Py_DECREF(lst);
-      return NULL;
-    }
-    PyList_SET_ITEM(lst, (Py_ssize_t)i, item);
-  }
-  return lst;
+  return build_pylist_from_toks(self, self->tok_buf, out_len);
 }
 
 static PyObject *PyPulsetok_encode_ordinary(PyPulsetokObject *self, PyObject *arg) {
@@ -208,9 +297,74 @@ static PyObject *encode_parallel_impl(PyPulsetokObject *self, PyObject *args, in
   if (need_cap > ((size_t)-1) / sizeof(uint32_t)) {
     return PyErr_NoMemory();
   }
-  /* Allocate a call-private token buffer and pin `text_obj` + `self->in_flight_parallel`
-     so concurrent Python threads calling `encode_ordinary_parallel` on the same `Encoder`
-     never race on `self->tok_buf` or `self->vocab`! */
+  if (!self->par_enc_busy) {
+    if (self->par_enc == NULL) {
+      if (ptok_encoder_create(v, &self->par_enc) != PTOK_OK) {
+        return PyErr_NoMemory();
+      }
+    }
+    if (self->par_clear_pending) {
+      ptok_encoder_clear_cache(self->par_enc);
+      self->par_clear_pending = 0;
+    }
+    if (ensure_par_tok_buf(self, need_cap) < 0) {
+      return NULL;
+    }
+    ptok_encoder_t *penc = self->par_enc;
+    uint32_t *pbuf = self->par_tok_buf;
+    size_t pcap = self->par_tok_cap;
+    Py_INCREF(text_obj);
+    self->in_flight_parallel++;
+    self->par_enc_busy = 1;
+
+    size_t out_len = 0U;
+    ptok_status_t st = PTOK_OK;
+    Py_BEGIN_ALLOW_THREADS
+    st = ptok_encode_ordinary_parallel_reuse(
+      penc, (const uint8_t *)s, n_bytes, (size_t)n_threads,
+      pbuf, pcap, &out_len);
+    Py_END_ALLOW_THREADS
+
+    if (st == PTOK_ERR_BUFFER_TOO_SMALL && out_len <= ((size_t)-1) / sizeof(uint32_t)) {
+      if (ensure_par_tok_buf(self, out_len) < 0) {
+        if (self->par_clear_pending) {
+          ptok_encoder_clear_cache(self->par_enc);
+          self->par_clear_pending = 0;
+        }
+        self->par_enc_busy = 0;
+        self->in_flight_parallel--;
+        Py_DECREF(text_obj);
+        return NULL;
+      }
+      pbuf = self->par_tok_buf;
+      pcap = self->par_tok_cap;
+      Py_BEGIN_ALLOW_THREADS
+      st = ptok_encode_ordinary_parallel_reuse(
+        penc, (const uint8_t *)s, n_bytes, (size_t)n_threads,
+        pbuf, pcap, &out_len);
+      Py_END_ALLOW_THREADS
+    }
+
+    PyObject *ret_obj = NULL;
+    if (st != PTOK_OK) {
+      PyErr_Format(PyExc_RuntimeError, "ptok_encode_ordinary_parallel_reuse failed (%d)", (int)st);
+    } else if (!return_list) {
+      ret_obj = PyLong_FromSize_t(out_len);
+    } else {
+      ret_obj = build_pylist_from_toks(self, self->par_tok_buf, out_len);
+    }
+
+    if (self->par_clear_pending) {
+      ptok_encoder_clear_cache(self->par_enc);
+      self->par_clear_pending = 0;
+    }
+    self->par_enc_busy = 0;
+    self->in_flight_parallel--;
+    Py_DECREF(text_obj);
+    return ret_obj;
+  }
+
+  /* Concurrent fallback when another Python thread is already executing on `self->par_enc` */
   uint32_t *local_buf = (uint32_t *)malloc(need_cap * sizeof(uint32_t));
   if (local_buf == NULL) {
     return PyErr_NoMemory();
@@ -255,20 +409,7 @@ static PyObject *encode_parallel_impl(PyPulsetokObject *self, PyObject *args, in
     free(local_buf);
     return PyLong_FromSize_t(out_len);
   }
-  PyObject *lst = PyList_New((Py_ssize_t)out_len);
-  if (lst == NULL) {
-    free(local_buf);
-    return NULL;
-  }
-  for (size_t i = 0U; i < out_len; i++) {
-    PyObject *item = PyLong_FromUnsignedLong((unsigned long)local_buf[i]);
-    if (item == NULL) {
-      free(local_buf);
-      Py_DECREF(lst);
-      return NULL;
-    }
-    PyList_SET_ITEM(lst, (Py_ssize_t)i, item);
-  }
+  PyObject *lst = build_pylist_from_toks(self, local_buf, out_len);
   free(local_buf);
   return lst;
 }
@@ -283,6 +424,13 @@ static PyObject *PyPulsetok_encode_to_buffer_parallel(PyPulsetokObject *self, Py
 
 static PyObject *PyPulsetok_clear_cache(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
   ptok_encoder_clear_cache(self->enc);
+  if (self->par_enc != NULL) {
+    if (self->par_enc_busy) {
+      self->par_clear_pending = 1;
+    } else {
+      ptok_encoder_clear_cache(self->par_enc);
+    }
+  }
   Py_RETURN_NONE;
 }
 
@@ -353,29 +501,35 @@ static PyObject *decode_seq_impl(PyPulsetokObject *self, PyObject *arg, int deco
   if (PyList_CheckExact(arg) || PyTuple_CheckExact(arg)) {
     Py_ssize_t n = PyList_CheckExact(arg) ? PyList_GET_SIZE(arg) : PyTuple_GET_SIZE(arg);
     PyObject **items = PySequence_Fast_ITEMS(arg);
+    size_t n_toks = (size_t)n;
+    if (ensure_tok_buf(self, n_toks + 1U) < 0) {
+      return NULL;
+    }
     int all_exact_long = 1;
-    for (Py_ssize_t i = 0; i < n; i++) {
-      if (!PyLong_CheckExact(items[i])) {
+    uint32_t *dst_toks = self->tok_buf;
+    for (size_t i = 0U; i < n_toks; i++) {
+      PyObject *it = items[i];
+      if (!PyLong_CheckExact(it)) {
         all_exact_long = 0;
         break;
       }
-    }
-    if (all_exact_long) {
-      size_t n_toks = (size_t)n;
-      if (ensure_tok_buf(self, n_toks + 1U) < 0) {
-        return NULL;
-      }
-      for (size_t i = 0U; i < n_toks; i++) {
-        unsigned long v = PyLong_AsUnsignedLong(items[i]);
-        if (v > 0xFFFFFFFFUL || (v == (unsigned long)-1 && PyErr_Occurred())) {
+      int overflow = 0;
+      long lv = PyLong_AsLongAndOverflow(it, &overflow);
+      if (overflow != 0 || lv < 0L || (unsigned long)lv > 0xFFFFFFFFUL) {
+        unsigned long uv = PyLong_AsUnsignedLong(it);
+        if (uv > 0xFFFFFFFFUL || (uv == (unsigned long)-1 && PyErr_Occurred())) {
           if (!PyErr_Occurred()) {
             PyErr_SetString(PyExc_KeyError, "token ID out of uint32 range");
           }
           return NULL;
         }
-        self->tok_buf[i] = (uint32_t)v;
+        dst_toks[i] = (uint32_t)uv;
+      } else {
+        dst_toks[i] = (uint32_t)lv;
       }
-      return decode_toks_to_pybytes(self, self->tok_buf, n_toks, 1, decode_text_mode);
+    }
+    if (all_exact_long) {
+      return decode_toks_to_pybytes(self, dst_toks, n_toks, 0, decode_text_mode);
     }
   }
 

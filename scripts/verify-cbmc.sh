@@ -37,10 +37,17 @@ echo "[cbmc] verify_bpe_codec.c (proof_bpe_homogeneous_equiv) ..."
   --unwind 5 \
   --function proof_bpe_homogeneous_equiv verification/cbmc/verify_bpe_codec.c
 
+echo "[cbmc] verify_bpe_codec.c (proof_bpe_homogeneous_inv_fallback) ..."
+# shellcheck disable=SC2086
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_SMALL_BPE_MAX=4U \
+  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,proof_bpe_homogeneous_inv_fallback.0:9 \
+  --unwind 5 \
+  --function proof_bpe_homogeneous_inv_fallback verification/cbmc/verify_bpe_codec.c
+
 echo "[cbmc] verify_bpe_codec.c (proof_piece_cache_equiv) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_SMALL_BPE_MAX=3U \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 \
+  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_encoder_clear_cache.0:5,proof_piece_cache_equiv.1:5 \
   --unwind 4 \
   --function proof_piece_cache_equiv verification/cbmc/verify_bpe_codec.c
 

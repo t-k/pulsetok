@@ -143,54 +143,139 @@ static PyObject *PyPulsetok_clear_cache(PyPulsetokObject *self, PyObject *Py_UNU
   Py_RETURN_NONE;
 }
 
-static PyObject *PyPulsetok_decode_bytes(PyPulsetokObject *self, PyObject *arg) {
-  PyObject *seq = PySequence_Fast(arg, "tokens must be a sequence of ints");
-  if (seq == NULL) {
-    return NULL;
-  }
-  Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
-  PyObject **items = PySequence_Fast_ITEMS(seq);
-  size_t n_toks = (size_t)n;
-  if (ensure_tok_buf(self, n_toks + 1U) < 0) {
-    Py_DECREF(seq);
-    return NULL;
-  }
-  for (size_t i = 0U; i < n_toks; i++) {
-    unsigned long v = PyLong_AsUnsignedLong(items[i]);
-    if (v > 0xFFFFFFFFUL || (v == (unsigned long)-1 && PyErr_Occurred())) {
-      if (!PyErr_Occurred()) {
-        PyErr_SetString(PyExc_KeyError, "token ID out of uint32 range");
+static PyObject *decode_toks_to_pybytes(
+  PyPulsetokObject *self,
+  const uint32_t *toks,
+  size_t n_toks,
+  int use_shared_byte_buf
+) {
+  if (use_shared_byte_buf) {
+    size_t guess_cap = n_toks <= (((size_t)-1) - 64U) / 8U ? (n_toks * 8U + 64U) : (n_toks + 64U);
+    if (ensure_byte_buf(self, guess_cap) < 0) {
+      return NULL;
+    }
+    size_t out_len = 0U;
+    ptok_status_t st = ptok_decode_bytes(
+      self->vocab, toks, n_toks, self->byte_buf, self->byte_cap, &out_len);
+    if (st == PTOK_ERR_BUFFER_TOO_SMALL) {
+      if (ensure_byte_buf(self, out_len + 1U) < 0) {
+        return NULL;
       }
-      Py_DECREF(seq);
+      st = ptok_decode_bytes(
+        self->vocab, toks, n_toks, self->byte_buf, self->byte_cap, &out_len);
+    }
+    if (st == PTOK_ERR_INVALID_TOKEN_ID) {
+      PyErr_SetString(PyExc_KeyError, "invalid or unassigned token ID");
       return NULL;
     }
-    self->tok_buf[i] = (uint32_t)v;
+    if (st != PTOK_OK) {
+      PyErr_Format(PyExc_RuntimeError, "ptok_decode_bytes failed (%d)", (int)st);
+      return NULL;
+    }
+    return PyBytes_FromStringAndSize((const char *)self->byte_buf, (Py_ssize_t)out_len);
   }
-  Py_DECREF(seq);
 
-  size_t guess_cap = n_toks * 8U + 64U;
-  if (ensure_byte_buf(self, guess_cap) < 0) {
-    return NULL;
-  }
-  size_t out_len = 0U;
-  ptok_status_t st = ptok_decode_bytes(
-    self->vocab, self->tok_buf, n_toks, self->byte_buf, self->byte_cap, &out_len);
-  if (st == PTOK_ERR_BUFFER_TOO_SMALL) {
-    if (ensure_byte_buf(self, out_len + 1U) < 0) {
-      return NULL;
-    }
-    st = ptok_decode_bytes(
-      self->vocab, self->tok_buf, n_toks, self->byte_buf, self->byte_cap, &out_len);
-  }
+  /* Reentrancy-isolated slow path: query exact decoded byte length first, then decode into
+     a local buffer so arbitrary `__index__` / `__del__` callbacks on `self` cannot clobber us! */
+  size_t exact_len = 0U;
+  ptok_status_t st = ptok_decode_bytes(self->vocab, toks, n_toks, NULL, 0U, &exact_len);
   if (st == PTOK_ERR_INVALID_TOKEN_ID) {
     PyErr_SetString(PyExc_KeyError, "invalid or unassigned token ID");
     return NULL;
   }
-  if (st != PTOK_OK) {
+  if (st != PTOK_OK && st != PTOK_ERR_BUFFER_TOO_SMALL) {
     PyErr_Format(PyExc_RuntimeError, "ptok_decode_bytes failed (%d)", (int)st);
     return NULL;
   }
-  return PyBytes_FromStringAndSize((const char *)self->byte_buf, (Py_ssize_t)out_len);
+  PyObject *res = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)exact_len);
+  if (res == NULL) {
+    return NULL;
+  }
+  if (exact_len > 0U) {
+    size_t written = 0U;
+    st = ptok_decode_bytes(
+      self->vocab, toks, n_toks, (uint8_t *)PyBytes_AS_STRING(res), exact_len, &written);
+    if (st != PTOK_OK || written != exact_len) {
+      Py_DECREF(res);
+      PyErr_Format(PyExc_RuntimeError, "ptok_decode_bytes failed (%d)", (int)st);
+      return NULL;
+    }
+  }
+  return res;
+}
+
+static PyObject *PyPulsetok_decode_bytes(PyPulsetokObject *self, PyObject *arg) {
+  /* Zero-callback fast path when `arg` is an exact `list` or `tuple` of exact `int` (`PyLong_CheckExact`):
+     cannot execute `__index__` or `__del__`, so `arg` cannot mutate and `self` cannot be re-entered! */
+  if (PyList_CheckExact(arg) || PyTuple_CheckExact(arg)) {
+    Py_ssize_t n = PyList_CheckExact(arg) ? PyList_GET_SIZE(arg) : PyTuple_GET_SIZE(arg);
+    PyObject **items = PySequence_Fast_ITEMS(arg);
+    int all_exact_long = 1;
+    for (Py_ssize_t i = 0; i < n; i++) {
+      if (!PyLong_CheckExact(items[i])) {
+        all_exact_long = 0;
+        break;
+      }
+    }
+    if (all_exact_long) {
+      size_t n_toks = (size_t)n;
+      if (ensure_tok_buf(self, n_toks + 1U) < 0) {
+        return NULL;
+      }
+      for (size_t i = 0U; i < n_toks; i++) {
+        unsigned long v = PyLong_AsUnsignedLong(items[i]);
+        if (v > 0xFFFFFFFFUL || (v == (unsigned long)-1 && PyErr_Occurred())) {
+          if (!PyErr_Occurred()) {
+            PyErr_SetString(PyExc_KeyError, "token ID out of uint32 range");
+          }
+          return NULL;
+        }
+        self->tok_buf[i] = (uint32_t)v;
+      }
+      return decode_toks_to_pybytes(self, self->tok_buf, n_toks, 1);
+    }
+  }
+
+  /* General reentrancy-safe path: snapshot input into an immutable tuple (`tup`), convert via
+     `PyNumber_Index` into a private `local_toks` buffer, decode directly into a fresh `PyBytes`
+     buffer, and keep `tup` alive until AFTER `PyBytes` is finalized so `__del__` cannot clobber! */
+  PyObject *tup = PySequence_Tuple(arg);
+  if (tup == NULL) {
+    return NULL;
+  }
+  size_t n_toks = (size_t)PyTuple_GET_SIZE(tup);
+  if (n_toks > ((size_t)-1) / sizeof(uint32_t) - 1U) {
+    Py_DECREF(tup);
+    return PyErr_NoMemory();
+  }
+  uint32_t *local_toks = (uint32_t *)malloc((n_toks + 1U) * sizeof(uint32_t));
+  if (local_toks == NULL) {
+    Py_DECREF(tup);
+    return PyErr_NoMemory();
+  }
+  for (size_t i = 0U; i < n_toks; i++) {
+    PyObject *idx_obj = PyNumber_Index(PyTuple_GET_ITEM(tup, (Py_ssize_t)i));
+    if (idx_obj == NULL) {
+      free(local_toks);
+      Py_DECREF(tup);
+      return NULL;
+    }
+    unsigned long v = PyLong_AsUnsignedLong(idx_obj);
+    Py_DECREF(idx_obj);
+    if (v > 0xFFFFFFFFUL || (v == (unsigned long)-1 && PyErr_Occurred())) {
+      if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_KeyError, "token ID out of uint32 range");
+      }
+      free(local_toks);
+      Py_DECREF(tup);
+      return NULL;
+    }
+    local_toks[i] = (uint32_t)v;
+  }
+  PyObject *res = decode_toks_to_pybytes(self, local_toks, n_toks, 0);
+  free(local_toks);
+  Py_DECREF(tup);
+  return res;
 }
 
 static PyMethodDef PyPulsetok_methods[] = {

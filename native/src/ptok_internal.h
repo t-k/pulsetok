@@ -194,7 +194,7 @@ struct ptok_encoder {
   uint32_t *cur_tok;
   ptok_heap_node_t *heap;
   uint32_t cache_gen;
-  ptok_piece_cache_slot_t piece_cache[PTOK_PIECE_CACHE_CAP];
+  ptok_piece_cache_slot_t *piece_cache;
 };
 
 /* Fast inline UTF-8 + Unicode category step (ASCII 1-byte fast path + Pulse RFC 3629 fallback) */

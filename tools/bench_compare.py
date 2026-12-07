@@ -379,11 +379,19 @@ def main() -> int:
             hf_ids = hf_tok.encode(text, add_special_tokens=False).ids
             hf_exact = hf_ids == exp_ids
 
-            # Measure Python str -> list[int] across all engines
-            hf_mbs = median_mbs(n_bytes, max(2, iters // 3), lambda: hf_tok.encode(text, add_special_tokens=False).ids)
+            # Measure Python str -> list[int] across all engines (clearing BPE word caches per call!)
+            hf_mbs = median_mbs(
+                n_bytes,
+                max(2, iters // 3),
+                lambda: (hf_tok.model._clear_cache(), hf_tok.encode(text, add_special_tokens=False).ids)[1],
+            )
             tik_py_mbs = median_mbs(n_bytes, iters, lambda: core.encode_ordinary(text))
             tik_buf_mbs = median_mbs(n_bytes, iters, lambda: core.encode_to_tiktoken_buffer(text, empty_special))
-            td_py_mbs = median_mbs(n_bytes, max(3, iters // 2), lambda: t_td.encode_ordinary(text)) if t_td else 0.0
+            td_py_mbs = (
+                median_mbs(n_bytes, max(3, iters // 2), lambda: t_td.encode_ordinary(text))
+                if t_td is not None
+                else None
+            )
             rs_py_mbs = median_mbs(n_bytes, iters, lambda: t_rs.encode(text))
 
             t_sp.clear_cache()
@@ -422,8 +430,9 @@ def main() -> int:
                 lambda: lib.ptok_decode_bytes(vocab_ptr, tok_arr, n_toks, dec_arr, out_cap, ctypes.byref(out_len)),
             )
 
+            td_cell = f"{td_py_mbs:7.1f}" if td_py_mbs is not None else f"{'N/A':>7}"
             print(
-                f"{label:35} | {hf_mbs:5.1f} | {tik_py_mbs:8.1f} | {td_py_mbs:7.1f} | {rs_py_mbs:7.1f} | "
+                f"{label:35} | {hf_mbs:5.1f} | {tik_py_mbs:8.1f} | {td_cell} | {rs_py_mbs:7.1f} | "
                 f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | {pt_py_cold_mbs:8.1f} | {pt_buf_cold_mbs:11.1f}"
             )
 
@@ -437,7 +446,7 @@ def main() -> int:
                     "hf_tokenizers_tiktoken_exact": hf_exact,
                     "tiktoken_py_mbs": round(tik_py_mbs, 2),
                     "tiktoken_buf_mbs": round(tik_buf_mbs, 2),
-                    "tokendagger_py_mbs": round(td_py_mbs, 2),
+                    "tokendagger_py_mbs": round(td_py_mbs, 2) if td_py_mbs is not None else None,
                     "rs_bpe_py_mbs": round(rs_py_mbs, 2),
                     "splintr_py_cold_mbs": round(sp_cold_mbs, 2),
                     "splintr_py_warm_mbs": round(sp_warm_mbs, 2),
@@ -458,9 +467,10 @@ def main() -> int:
         lib.ptok_encoder_free(enc_ptr)
         lib.ptok_vocab_free(vocab_ptr)
 
+    n_engines = 7 if HAS_TOKENDAGGER else 6
     out_json = BUILD_DIR / "bench_results.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"Saved full 7-engine benchmark JSON to {out_json}")
+    print(f"Saved full {n_engines}-engine benchmark JSON to {out_json}")
     return 0
 
 

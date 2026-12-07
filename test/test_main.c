@@ -1,6 +1,8 @@
 #include "ptok_internal.h"
 
 #include <assert.h>
+#include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -653,11 +655,45 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   /* Warm hit + exact out_cap check on cached path */
   assert(ptok_encode_ordinary_reuse(enc, (const uint8_t *)multi_rep, strlen(multi_rep), toks, exp_mlen - 1U, &n_toks) ==
          PTOK_ERR_BUFFER_TOO_SMALL && n_toks == exp_mlen);
-  enc->cache_gen = 0xFFFFFFFFU;
-  ptok_encoder_clear_cache(enc);
-  assert(enc->cache_gen == 1U);
-  assert(ptok_encode_ordinary_reuse(enc, (const uint8_t *)multi_rep, strlen(multi_rep), toks, 32U, &n_toks) == PTOK_OK);
-  assert(n_toks == exp_mlen && memcmp(toks, exp_mrep, n_toks * sizeof(uint32_t)) == 0);
+
+  /* Populate a slot at `cache_gen == 1U`, then force `0xFFFFFFFFU -> 1U` wraparound and confirm
+     the old `gen == 1U` slot was wiped rather than colliding! */
+  ptok_encoder_t *wenc = NULL;
+  assert(ptok_encoder_create(v, &wenc) == PTOK_OK);
+  assert(wenc->cache_gen == 1U);
+  assert(ptok_encode_ordinary_reuse(wenc, (const uint8_t *)"hellohello", 10U, toks, 32U, &n_toks) == PTOK_OK);
+  uint32_t hh = ptok_hash_bytes32((const uint8_t *)"hellohello", 10U) & PTOK_PIECE_CACHE_MASK;
+  assert(wenc->piece_cache[hh].gen == 1U);
+  wenc->cache_gen = 0xFFFFFFFFU;
+  ptok_encoder_clear_cache(wenc);
+  assert(wenc->cache_gen == 1U && wenc->piece_cache[hh].gen == 0U);
+  ptok_encoder_free(wenc);
+
+  /* Non-monotonic custom vocabulary counterexample (`aa=257`, `aaa=256`, `rank(aaa) < rank(aa)`):
+     65 `'a'`s MUST match leftmost greedy BPE `[256] * 21 + [257]` (`22` tokens), NOT `[257]*31 + [256]`! */
+  char *inv_buf = (char *)malloc(16384U);
+  assert(inv_buf != NULL);
+  size_t inv_len = build_256_base_lines(inv_buf, 0U);
+  inv_len += encode_b64_line((const uint8_t *)"aaa", 3U, 256U, inv_buf + inv_len);
+  inv_len += encode_b64_line((const uint8_t *)"aa", 2U, 257U, inv_buf + inv_len);
+  ptok_vocab_t *v_inv = NULL;
+  assert(ptok_vocab_load_tiktoken_mem((const uint8_t *)inv_buf, inv_len, PTOK_PROFILE_CL100K, NULL, 0U, &v_inv) == PTOK_OK);
+  free(inv_buf);
+
+  uint8_t a66[66];
+  memset(a66, 'a', sizeof(a66));
+  uint32_t t64[66], t65[66], t66[66];
+  size_t n64 = 0U, n65 = 0U, n66 = 0U;
+  assert(ptok_encode_ordinary(v_inv, a66, 64U, t64, 66U, &n64) == PTOK_OK);
+  assert(n64 == 22U && t64[0] == 256U && t64[20] == 256U && t64[21] == 'a');
+  assert(ptok_encode_ordinary(v_inv, a66, 65U, t65, 66U, &n65) == PTOK_OK);
+  assert(n65 == 22U);
+  for (size_t i = 0U; i < 21U; i++) {
+    assert(t65[i] == 256U);
+  }
+  assert(t65[21] == 257U);
+  assert(ptok_encode_ordinary(v_inv, a66, 66U, t66, 66U, &n66) == PTOK_OK && n66 == 22U && t66[21] == 256U);
+  ptok_vocab_free(v_inv);
 
   /* Special token modes & exact out_cap boundary */
   const char *with_spec = "hello<|endoftext|><|fim_prefix|>a";
@@ -676,12 +712,41 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   ptok_vocab_free(v);
 }
 
+static void *small_stack_worker(void *arg) {
+  const ptok_vocab_t *v = (const ptok_vocab_t *)arg;
+  uint32_t toks[140];
+  size_t n = 0U;
+  assert(ptok_encode_ordinary(v, (const uint8_t *)"x", 1U, toks, 4U, &n) == PTOK_OK && n == 1U);
+  uint8_t het[100];
+  for (size_t i = 0U; i < sizeof(het); i++) het[i] = (i & 1U) ? 'a' : 'b';
+  assert(ptok_encode_ordinary(v, het, sizeof(het), toks, 140U, &n) == PTOK_OK && n > 0U);
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  assert(ptok_encode_ordinary_reuse(enc, het, sizeof(het), toks, 140U, &n) == PTOK_OK && n > 0U);
+  ptok_encoder_free(enc);
+  return NULL;
+}
+
+static void test_small_thread_stack_safety(void) {
+  ptok_vocab_t *v = build_synthetic_vocab(PTOK_PROFILE_CL100K);
+  pthread_attr_t attr;
+  assert(pthread_attr_init(&attr) == 0);
+  size_t stack_sz = PTHREAD_STACK_MIN > 65536U ? (size_t)PTHREAD_STACK_MIN : 65536U;
+  assert(pthread_attr_setstacksize(&attr, stack_sz) == 0);
+  pthread_t th;
+  assert(pthread_create(&th, &attr, small_stack_worker, v) == 0);
+  assert(pthread_join(th, NULL) == 0);
+  pthread_attr_destroy(&attr);
+  ptok_vocab_free(v);
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
   test_vocab_and_gap_invariants();
   test_pretok_profiles_and_simd_boundaries();
   test_bpe_small_vs_heap_and_specials();
+  test_small_thread_stack_safety();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

@@ -23,7 +23,7 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **6 major Rust a
 | `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 3.2x | Yes |
 | `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 3.4x+ | Yes |
 | OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 27.9x | Reference |
-| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 91.9x | **No** (diverges on `cl100k` `(?!\S)`) |
+| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 91.9x | **No** (token differences observed on `cl100k_base`) |
 | `splintr-rs` (`_core.abi3.so`, bundled vocabs) | Rust | 36,420.0 KiB (`37,294,032` B) | 356.3x | Yes |
 | GitHub `rs-bpe` (`bpe.so`, bundled vocabs) | Rust | 48,374.5 KiB (`49,535,472` B) | 473.2x | Yes |
 
@@ -36,7 +36,7 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **6 major Rust a
 
 ### 3. Single-Thread Encoding Throughput (MiB/s — Per-Call Cold Piece Cache)
 
-To avoid cross-iteration whole-document cache inflation, both `splintr-rs` and `pulsetok` clear their piece memoization caches **before every call** in the table below (`splintr` cold vs `pulsetok Py` cold & `pulsetok Buf(C)` cold).
+To avoid cross-iteration whole-document cache inflation, HuggingFace `tokenizers`, `splintr-rs`, and `pulsetok` all clear their internal BPE / piece memoization caches **before every call** in the table below (`splintr` cold vs `pulsetok Py` cold & `pulsetok Buf(C)` cold).
 - **`pulsetok Py`**: CPython C-API extension (`_pulsetok_pyext.so`) taking a Python `str` and materializing a fresh Python `list[int]`, matching the exact Python interface of `HF`, `tiktoken`, `TokenDagger`, `rs-bpe`, `splintr`, and `Quicktok`.
 - **`pulsetok Buf(C)`**: Direct C API (`ptok_encode_ordinary_reuse`) writing `uint32_t` token IDs into a caller-reused buffer without Python `PyLong` list allocation. (For comparison, `tiktoken`'s zero-list buffer API `encode_to_tiktoken_buffer` runs at `11.8–55.7 MiB/s`, and `splintr.encode_raw` runs at `125.5–268.9 MiB/s` on prose/code/Japanese.)
 
@@ -53,7 +53,7 @@ To avoid cross-iteration whole-document cache inflation, both `splintr-rs` and `
 | `o200k_base` | Adversarial Homogeneous (64 KiB) | 6.5 | 12.0 | 0.06 | 212.1 | 29.4 | 427.6 | **851.4** | **5060.7** |
 | `o200k_base` | Adversarial Heterogeneous (64 KiB) | 6.3 | 11.4 | 0.07 | 53.4 | 25.7 | **125.9** | 15.5 | 15.6 |
 
-*\*HuggingFace `tokenizers` does not support lookahead `(?!\S)` in its standard `Regex` pre-tokenizer and diverges from `tiktoken` on `cl100k_base` whitespace splits.*
+*\*HuggingFace `tokenizers` constructed via `Split(Regex(pat_str)) + ByteLevel` exhibits minor token-sequence divergences from `tiktoken` on `cl100k_base` prose/code/Japanese corpora (`hf_tokenizers_tiktoken_exact: false` in `bench_results.json`).*
 
 ### 4. Decoding Throughput (`list[int] -> bytes` & C Buffer `uint32_t* -> uint8_t*`, MiB/s)
 

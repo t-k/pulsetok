@@ -199,7 +199,8 @@ void proof_bpe_roundtrip_and_equiv(void) {
 }
 
 /* Harness 2c: Symbolic homogeneous single-byte run (`b^2 .. b^4`) exact agreement
-   between `bpe_merge_homogeneous_exact` and `bpe_merge_small_stack` */
+   between `bpe_merge_homogeneous_exact` (including non-monotonic rank-inversion fallback)
+   and `bpe_merge_small_stack` */
 void proof_bpe_homogeneous_equiv(void) {
   cbmc_fixture_t fx;
   init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
@@ -212,15 +213,66 @@ void proof_bpe_homogeneous_equiv(void) {
 
   uint32_t stoks[4], htoks[4];
   size_t sn = 0U, hn = 0U;
+  bool fast_ok = false;
   assert(bpe_merge_small_stack(&fx.vocab, sym, len, stoks, 4U, &sn) == PTOK_OK);
-  assert(bpe_merge_homogeneous_exact(&fx.vocab, sym, len, htoks, 4U, &hn) == PTOK_OK);
+  assert(bpe_merge_homogeneous_exact(&fx.vocab, sym, len, htoks, 4U, &hn, &fast_ok) == PTOK_OK);
+  assert(fast_ok);
   assert(hn == sn);
   for (size_t i = 0U; i < sn; i++) {
     assert(htoks[i] == stoks[i]);
   }
 }
 
-/* Harness 2d: Direct-mapped piece memoization cache (`cold miss -> warm hit -> clear_cache`)
+/* Harness 2c-inv: Non-monotonic rank inversion (`rank("aaa") = 8 < rank("aa") = 9`) triggers
+   clean fallback (`!fast_ok` for `len >= 3`) without mutating `io_pos` */
+void proof_bpe_homogeneous_inv_fallback(void) {
+  cbmc_fixture_t fx;
+  init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 2U && len <= 4U);
+  uint32_t stoks[4], htoks[4];
+  static const uint8_t k_inv_blob[14] = {
+    0x00U, 'a', 'b', 'c', '<', '|', 0xEDU, 0xFFU,
+    'a', 'a', 'a', /* 8..11: ID 8 "aaa" (lower rank than "aa"!) */
+    'a', 'a', 0U   /* 11..13: ID 9 "aa" */
+  };
+  static const ptok_id_entry_t k_inv_ids[10] = {
+    {0U, 1U}, {1U, 1U}, {2U, 1U}, {3U, 1U},
+    {4U, 1U}, {5U, 1U}, {6U, 1U}, {7U, 1U},
+    {8U, 3U}, {11U, 2U},
+  };
+  ptok_hash_slot_t inv_slots[8];
+  for (uint32_t k = 0U; k < 8U; k++) {
+    inv_slots[k].rank = PTOK_RANK_NONE;
+    inv_slots[k].hash32 = 0U;
+    inv_slots[k].off = 0U;
+    inv_slots[k].len = 0U;
+  }
+  insert_fixture_mergeable(inv_slots, k_inv_blob, 8U, 3U, 8U);
+  insert_fixture_mergeable(inv_slots, k_inv_blob, 11U, 2U, 9U);
+  ptok_vocab_t inv_v = fx.vocab;
+  inv_v.n_mergeable = 10U;
+  inv_v.n_specials = 0U;
+  inv_v.max_token_id = 9U;
+  inv_v.max_token_bytes = 3U;
+  inv_v.hash_slots = inv_slots;
+  inv_v.id_table = k_inv_ids;
+  inv_v.blob = k_inv_blob;
+  inv_v.blob_len = 13U;
+
+  uint8_t a4[4] = {'a', 'a', 'a', 'a'};
+  size_t is_n = 0U, ih_n = 0U;
+  bool inv_fast = true;
+  assert(bpe_merge_small_stack(&inv_v, a4, len, stoks, 4U, &is_n) == PTOK_OK);
+  assert(bpe_merge_homogeneous_exact(&inv_v, a4, len, htoks, 4U, &ih_n, &inv_fast) == PTOK_OK);
+  if (len >= 3U) {
+    assert(!inv_fast && ih_n == 0U);
+  } else {
+    assert(inv_fast && ih_n == is_n && htoks[0] == stoks[0]);
+  }
+}
+
+/* Harness 2d: Direct-mapped piece memoization cache (`cold miss -> warm hit -> clear_cache -> wraparound`)
    exact functional equivalence to uncached `encode_piece_into` */
 void proof_piece_cache_equiv(void) {
   cbmc_fixture_t fx;
@@ -231,10 +283,14 @@ void proof_piece_cache_equiv(void) {
   size_t len = nondet_size();
   __CPROVER_assume(len >= 1U && len <= 3U);
 
+  ptok_piece_cache_slot_t stack_cache[PTOK_PIECE_CACHE_CAP];
+  memset(stack_cache, 0, sizeof(stack_cache));
   ptok_encoder_t stack_enc;
   memset(&stack_enc, 0, sizeof(stack_enc));
   stack_enc.vocab = &fx.vocab;
   stack_enc.cache_gen = 1U;
+  stack_enc.piece_cache = stack_cache;
+
   uint32_t uncached_toks[3], cold_toks[3], warm_toks[3];
   size_t uncached_n = 0U, cold_n = 0U, warm_n = 0U;
   assert(encode_piece_into(&fx.vocab, NULL, sym, len, uncached_toks, 3U, &uncached_n) == PTOK_OK);
@@ -245,7 +301,14 @@ void proof_piece_cache_equiv(void) {
     assert(cold_toks[i] == uncached_toks[i]);
     assert(warm_toks[i] == uncached_toks[i]);
   }
+
+  /* Verify 0xFFFFFFFFU generation wraparound wipes stale `gen == 1U` entries */
+  stack_enc.cache_gen = 0xFFFFFFFFU;
   ptok_encoder_clear_cache(&stack_enc);
+  assert(stack_enc.cache_gen == 1U);
+  for (size_t s = 0U; s < PTOK_PIECE_CACHE_CAP; s++) {
+    assert(stack_cache[s].gen == 0U);
+  }
   warm_n = 0U;
   assert(encode_piece_into(&fx.vocab, &stack_enc, sym, len, warm_toks, 3U, &warm_n) == PTOK_OK);
   assert(warm_n == uncached_n);

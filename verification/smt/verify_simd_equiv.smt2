@@ -348,3 +348,48 @@
 (assert (not (= (crc32c_8bytes_seq crc_in word64) (crc32c_u64_hw crc_in word64))))
 (check-sat)
 (pop)
+
+; --- Theorem 6: 64-bit packed heap key `(rank << 32) | left` == lexicographic `(r1, l1) < (r2, l2)` ---
+(declare-const r1 (_ BitVec 32))
+(declare-const l1 (_ BitVec 32))
+(declare-const r2 (_ BitVec 32))
+(declare-const l2 (_ BitVec 32))
+
+(define-fun lex_lt () Bool
+  (or (bvult r1 r2) (and (= r1 r2) (bvult l1 l2))))
+(define-fun packed_lt () Bool
+  (bvult (concat r1 l1) (concat r2 l2)))
+
+(push)
+(assert (not (= lex_lt packed_lt)))
+(check-sat)
+(pop)
+
+; --- Theorem 7: 3-byte CJK UTF-8 fast-path (`b0 in [0xE1..0xEC] U [0xEE..0xEF]`) == RFC 3629 spec ---
+(define-fun is_cont_bv ((x (_ BitVec 8))) Bool
+  (= (bvand x #xc0) #x80))
+
+(define-fun fast_utf8_3b_hit () Bool
+  (and (or (and (bvuge b0 #xe1) (bvule b0 #xec))
+           (and (bvuge b0 #xee) (bvule b0 #xef)))
+       (is_cont_bv b1)
+       (is_cont_bv b2)))
+
+(define-fun fast_utf8_3b_cp () (_ BitVec 32)
+  (bvor (bvshl (bvand ((_ zero_extend 24) b0) #x0000000f) (_ bv12 32))
+        (bvor (bvshl (bvand ((_ zero_extend 24) b1) #x0000003f) (_ bv6 32))
+              (bvand ((_ zero_extend 24) b2) #x0000003f))))
+
+(define-fun spec_utf8_3b_cp () (_ BitVec 32)
+  (bvadd (bvmul (bvsub ((_ zero_extend 24) b0) (_ bv224 32)) (_ bv4096 32))
+         (bvadd (bvmul (bvsub ((_ zero_extend 24) b1) (_ bv128 32)) (_ bv64 32))
+                (bvsub ((_ zero_extend 24) b2) (_ bv128 32)))))
+
+(push)
+(assert (and fast_utf8_3b_hit
+             (or (not (= fast_utf8_3b_cp spec_utf8_3b_cp))
+                 (bvult fast_utf8_3b_cp #x00000800)
+                 (and (bvuge fast_utf8_3b_cp #x0000d800) (bvule fast_utf8_3b_cp #x0000dfff))
+                 (bvugt fast_utf8_3b_cp #x0000ffff))))
+(check-sat)
+(pop)

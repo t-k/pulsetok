@@ -20,6 +20,7 @@ static const uint8_t ptok_ascii_ucat[128U] = {
   2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 0U, 0U, 0U, 0U, 0U,
 };
 
+#ifndef PTOK_CBMC_COMPACT_UCAT
 static const uint8_t ptok_ucat_stage1[4352U] = {
   0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U,
   16U, 17U, 18U, 19U, 20U, 17U, 21U, 22U, 23U, 24U, 25U, 26U, 27U, 28U, 29U, 30U,
@@ -2537,5 +2538,6 @@ static const uint8_t ptok_ucat_stage2[35840U] = {
   4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U, 4U,
   0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U,
 };
+#endif
 
 #endif

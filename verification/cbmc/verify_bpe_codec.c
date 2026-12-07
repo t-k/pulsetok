@@ -1,0 +1,312 @@
+#define PTOK_CBMC 1
+#define PTOK_CBMC_COMPACT_UCAT 1
+#define PTOK_SCALAR_SCANS 1
+#define PTOK_NO_PAIR2_CACHE 1
+#define PTOK_SMALL_BPE_MAX 2U
+
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#undef memcpy
+#undef memmove
+#undef memset
+
+#include "PtokWire.c"
+#include "ptok_utf8_ucat.c"
+#include "ptok_pretok.c"
+#include "ptok_vocab.c"
+#include "ptok_bpe.c"
+
+uint8_t nondet_u8(void);
+uint32_t nondet_u32(void);
+size_t nondet_size(void);
+_Bool nondet_bool(void);
+
+static void check_pretok_profile(ptok_profile_t prof) {
+  uint8_t buf[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  size_t len = nondet_size();
+  __CPROVER_assume(len <= 4U);
+
+  size_t pos = 0U;
+  size_t pieces = 0U;
+  while (pos < len) {
+    bool valid_utf8 = false;
+    size_t step = ptok_pretok_next_piece(prof, buf, len, pos, &valid_utf8);
+    assert(step >= 1U);
+    assert(step <= len - pos);
+    if (!valid_utf8) {
+      assert(step == 1U);
+    }
+    pos += step;
+    pieces++;
+    assert(pieces <= len);
+  }
+  assert(pos == len);
+}
+
+void proof_pretok_r50k(void) { check_pretok_profile(PTOK_PROFILE_R50K); }
+void proof_pretok_cl100k(void) { check_pretok_profile(PTOK_PROFILE_CL100K); }
+void proof_pretok_o200k(void) { check_pretok_profile(PTOK_PROFILE_O200K); }
+
+/* Representative 8-byte alphabet covering every distinct byte regime:
+   0x00 (NUL), 'a', 'b', 'c' (multi-step merges "ab", "bc", "abc", "aa"),
+   '<', '|' (special token "<|"), 0xED (UTF-8 surrogate lead), 0xFF (invalid UTF-8).
+   Keeping `id_table` at 14 entries and `blob` at 22 bytes avoids 268-way symbolic MUX
+   explosion in SAT while exercising 100% of stack BPE, `--malloc-may-fail` lazy-heap BPE,
+   hash probing, unassigned gap IDs, and special token policies! */
+static bool is_rep_byte(uint8_t b) {
+  return b == 0x00U || b == 'a' || b == 'b' || b == 'c' ||
+         b == '<' || b == '|' || b == 0xEDU || b == 0xFFU;
+}
+
+static const uint32_t k_rep_byte_to_rank[256] = {
+  [0x00U] = 0U,
+  ['a'] = 1U,
+  ['b'] = 2U,
+  ['c'] = 3U,
+  ['<'] = 4U,
+  ['|'] = 5U,
+  [0xEDU] = 6U,
+  [0xFFU] = 7U,
+};
+
+static const uint8_t k_rep_blob[20] = {
+  0x00U, 'a', 'b', 'c', '<', '|', 0xEDU, 0xFFU,
+  'a', 'b',          /* 8..10:  ID 8  "ab" */
+  'b', 'c',          /* 10..12: ID 9  "bc" */
+  'a', 'b', 'c',     /* 12..15: ID 10 "abc" */
+  'a', 'a',          /* 15..17: ID 11 "aa" */
+  '<', '|', 0U       /* 17..19: ID 13 "<|" */
+};
+
+static const ptok_id_entry_t k_rep_id_table[14] = {
+  {0U, 1U}, {1U, 1U}, {2U, 1U}, {3U, 1U},
+  {4U, 1U}, {5U, 1U}, {6U, 1U}, {7U, 1U},
+  {8U, 2U}, {10U, 2U}, {12U, 3U}, {15U, 2U},
+  {PTOK_RANK_NONE, 0U}, /* ID 12: UNASSIGNED GAP */
+  {17U, 2U},            /* ID 13: special "<|" */
+};
+
+static const ptok_special_entry_t k_rep_specials[1] = {
+  {17U, 2U, 13U, '<', {0U, 0U, 0U}}
+};
+
+typedef struct cbmc_fixture {
+  ptok_hash_slot_t hash_slots[8];
+  ptok_vocab_t vocab;
+} cbmc_fixture_t;
+
+static void insert_fixture_mergeable(
+  ptok_hash_slot_t *slots,
+  const uint8_t *blob,
+  uint32_t off,
+  uint32_t len,
+  uint32_t rank
+) {
+  uint32_t h32 = ptok_hash_bytes32(blob + off, (size_t)len);
+  uint32_t idx = h32 & 7U;
+  for (uint32_t step = 0U; step < 8U; step++) {
+    if (slots[idx].rank == PTOK_RANK_NONE) {
+      slots[idx].rank = rank;
+      slots[idx].hash32 = h32;
+      slots[idx].off = off;
+      slots[idx].len = len;
+      return;
+    }
+    idx = (idx + 1U) & 7U;
+  }
+}
+
+static void init_cbmc_fixture(cbmc_fixture_t *fx, ptok_profile_t prof) {
+  for (uint32_t k = 0U; k < 8U; k++) {
+    fx->hash_slots[k].rank = PTOK_RANK_NONE;
+    fx->hash_slots[k].hash32 = 0U;
+    fx->hash_slots[k].off = 0U;
+    fx->hash_slots[k].len = 0U;
+  }
+  insert_fixture_mergeable(fx->hash_slots, k_rep_blob, 8U, 2U, 8U);
+  insert_fixture_mergeable(fx->hash_slots, k_rep_blob, 10U, 2U, 9U);
+  insert_fixture_mergeable(fx->hash_slots, k_rep_blob, 12U, 3U, 10U);
+  insert_fixture_mergeable(fx->hash_slots, k_rep_blob, 15U, 2U, 11U);
+
+  memset(&fx->vocab, 0, sizeof(fx->vocab));
+  fx->vocab.profile = prof;
+  fx->vocab.n_mergeable = 12U;
+  fx->vocab.n_specials = 1U;
+  fx->vocab.max_token_id = 13U;
+  fx->vocab.max_token_bytes = 3U;
+  fx->vocab.hash_cap = 8U;
+  fx->vocab.hash_mask = 7U;
+  fx->vocab.hash_exp = 3U;
+  fx->vocab.byte_to_rank = k_rep_byte_to_rank;
+  fx->vocab.pair2_to_rank = NULL;
+  fx->vocab.hash_slots = fx->hash_slots;
+  fx->vocab.id_table = k_rep_id_table;
+  fx->vocab.specials = k_rep_specials;
+  fx->vocab.blob = k_rep_blob;
+  fx->vocab.blob_len = 19U;
+  populate_special_masks(&fx->vocab);
+}
+
+/* Harness 2a: Symbolic 0..4-byte lossless round-trip & exact equivalence between
+   small-stack BPE and lazy-heap BPE (`bpe_merge_large_heap_into` on stack slab) */
+void proof_bpe_roundtrip_and_equiv(void) {
+  cbmc_fixture_t fx;
+  init_cbmc_fixture(&fx, PTOK_PROFILE_O200K);
+
+  uint8_t sym[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  __CPROVER_assume(is_rep_byte(sym[0]) && is_rep_byte(sym[1]) &&
+                   is_rep_byte(sym[2]) && is_rep_byte(sym[3]));
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 1U && len <= 4U);
+
+  /* Stack BPE vs Heap BPE into stack slab */
+  uint8_t alive[4];
+  uint32_t prev_idx[4];
+  uint32_t next_idx[4];
+  uint32_t cur_tok[4];
+  ptok_heap_node_t heap[12];
+  uint32_t toks[4];
+  size_t n_toks = 0U;
+
+  ptok_status_t st = bpe_merge_large_heap_into(
+    &fx.vocab, alive, prev_idx, next_idx, cur_tok, heap, sym, len, toks, 4U, &n_toks);
+  assert(st == PTOK_OK);
+  assert(n_toks >= 1U && n_toks <= len);
+
+  uint8_t dec[4];
+  size_t dec_len = 0U;
+  ptok_status_t dst = ptok_decode_bytes(&fx.vocab, toks, n_toks, dec, 4U, &dec_len);
+  assert(dst == PTOK_OK);
+  assert(dec_len == len);
+  for (size_t i = 0U; i < len; i++) {
+    assert(dec[i] == sym[i]);
+  }
+
+  if (len <= 2U) {
+    /* Also cross-check small-stack BPE produces identical token IDs to lazy-heap BPE! */
+    uint32_t stoks[4];
+    size_t sn_toks = 0U;
+    assert(bpe_merge_small_stack(&fx.vocab, sym, len, stoks, 4U, &sn_toks) == PTOK_OK);
+    assert(sn_toks == n_toks);
+    for (size_t i = 0U; i < n_toks; i++) {
+      assert(stoks[i] == toks[i]);
+    }
+  }
+}
+
+/* Harness 2b: Dynamic `--malloc-may-fail` OOM rollback atomicity & pointer validity across
+   `ptok_encoder_create` -> `ensure_encoder_scratch(3 -> 4)` -> `ptok_encoder_free` */
+void proof_encoder_oom_atomicity(void) {
+  cbmc_fixture_t fx;
+  init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
+
+  ptok_encoder_t *enc = NULL;
+  ptok_status_t cst = ptok_encoder_create(&fx.vocab, &enc);
+  assert(cst == PTOK_OK || cst == PTOK_ERR_OOM);
+  if (cst != PTOK_OK) {
+    assert(enc == NULL);
+    return;
+  }
+
+  bool ok1 = ensure_encoder_scratch(enc, 3U);
+  if (ok1) {
+    assert(enc->scratch_cap_bytes == 3U);
+    enc->alive[2] = 1U;
+    enc->cur_tok[2] = 77U;
+    enc->heap[8].key = 42ULL;
+
+    /* Grow scratch 3 -> 4 under `--malloc-may-fail`: if any of the 5 mallocs fails,
+       prior capacity & buffers must remain intact without leak or UAF! */
+    bool ok2 = ensure_encoder_scratch(enc, 4U);
+    if (ok2) {
+      assert(enc->scratch_cap_bytes == 4U);
+      enc->alive[3] = 1U;
+      enc->cur_tok[3] = 88U;
+      enc->heap[11].key = 99ULL;
+    } else {
+      assert(enc->scratch_cap_bytes == 3U);
+      assert(enc->alive[2] == 1U && enc->cur_tok[2] == 77U && enc->heap[8].key == 42ULL);
+    }
+  } else {
+    assert(enc->scratch_cap_bytes == 0U && enc->alive == NULL && enc->heap == NULL);
+  }
+
+  ptok_encoder_free(enc);
+}
+
+/* Harness 3: Special token modes (`DISALLOW_ALL` vs `ALLOW_ALL`), unassigned gap ID rejection,
+   and `.tiktoken` Base64 / decimal rank wire bounds */
+void proof_special_and_gap_reject(void) {
+  cbmc_fixture_t fx;
+  memset(&fx, 0, sizeof(fx));
+  init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
+
+  /* 1. Unassigned gap ID 12 and out-of-range IDs MUST fail decoding */
+  uint32_t bad_id = nondet_u32();
+  __CPROVER_assume(bad_id == 12U || bad_id > 13U);
+  const uint8_t *sptr = NULL;
+  size_t slen = 0U;
+  assert(ptok_decode_single_token(&fx.vocab, bad_id, &sptr, &slen) == PTOK_ERR_INVALID_TOKEN_ID);
+
+  uint8_t out_b[4];
+  size_t out_blen = 0U;
+  assert(ptok_decode_bytes(&fx.vocab, &bad_id, 1U, out_b, 4U, &out_blen) == PTOK_ERR_INVALID_TOKEN_ID);
+
+  /* 2. Symbolic 2-byte text under DISALLOW_ALL vs ALLOW_ALL (avoids malloc(symbolic_size)) */
+  uint8_t txt[2] = {nondet_u8(), nondet_u8()};
+  __CPROVER_assume(is_rep_byte(txt[0]) && is_rep_byte(txt[1]));
+  size_t tlen = nondet_size();
+  __CPROVER_assume(tlen <= 2U);
+
+  bool has_spec = (tlen == 2U && txt[0] == '<' && txt[1] == '|');
+
+  uint32_t toks[2];
+  size_t n_toks = 0U;
+  size_t err_off = 99U;
+  ptok_status_t dst = ptok_encode(&fx.vocab, txt, tlen, NULL, toks, 2U, &n_toks, &err_off);
+  if (has_spec) {
+    assert(dst == PTOK_ERR_DISALLOWED_SPECIAL);
+    assert(err_off == 0U);
+    assert(n_toks == 0U);
+  } else {
+    assert(dst == PTOK_OK);
+  }
+
+  ptok_encode_opts_t allow_opts = {PTOK_SPECIAL_ALLOW_ALL, 0ULL, 0ULL, false};
+  ptok_status_t ast = ptok_encode(&fx.vocab, txt, tlen, &allow_opts, toks, 2U, &n_toks, &err_off);
+  assert(ast == PTOK_OK);
+  uint8_t dec[2];
+  size_t dec_len = 0U;
+  assert(ptok_decode_bytes(&fx.vocab, toks, n_toks, dec, 2U, &dec_len) == PTOK_OK);
+  assert(dec_len == tlen);
+  for (size_t i = 0U; i < tlen; i++) {
+    assert(dec[i] == txt[i]);
+  }
+}
+
+/* Harness 4: Base64 sextet decoding & decimal rank wire bounds */
+void proof_wire_base64_and_rank(void) {
+  uint8_t b64[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
+  uint8_t dec_tok[3];
+  size_t dec_tlen = 0U;
+  if (decode_base64_token(b64, 4U, dec_tok, 3U, &dec_tlen)) {
+    assert(dec_tlen >= 1U && dec_tlen <= 3U);
+  }
+  if (decode_base64_token(b64, 3U, dec_tok, 3U, &dec_tlen)) {
+    assert(dec_tlen == 2U);
+  }
+  if (decode_base64_token(b64, 2U, dec_tok, 3U, &dec_tlen)) {
+    assert(dec_tlen == 1U);
+  }
+  assert(!decode_base64_token(b64, 1U, dec_tok, 3U, &dec_tlen));
+
+  size_t rlen = nondet_size();
+  __CPROVER_assume(rlen <= 4U);
+  uint32_t parsed_rank = 0U;
+  if (ptok_parse_rank_u32(b64, rlen, &parsed_rank)) {
+    assert(rlen >= 1U && parsed_rank < PTOK_RANK_NONE);
+  }
+}

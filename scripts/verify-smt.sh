@@ -23,4 +23,4 @@ check_smt() {
   echo "[smt] $file ... OK ($unsat_count/$expected unsat)"
 }
 
-check_smt "verification/smt/verify_simd_equiv.smt2" 5
+check_smt "verification/smt/verify_simd_equiv.smt2" 7

@@ -1323,11 +1323,46 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
       assert(ptok_encode_ordinary(v_uf, (const uint8_t *)"xy", 2U, toks, 8U, &nt) == PTOK_OK &&
              nt == 2U && toks[0] == 1U && toks[1] == 2U);
       ptok_vocab_free(v_uf);
+
+      /* Unigram fused `"xx"` re-lookup in `vocab` (`[["x",-1.0],["xx",-5.0],["<0x78>",-6.0]]`, `unk_id=0` -> `"xx" -> [1]`) */
+      const char *uf3 =
+        "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":true,"
+        "\"vocab\":[[\"x\",-1.0],[\"xx\",-5.0],[\"<0x78>\",-6.0]]}}";
+      assert(ptok_vocab_load_hf_json_mem((const uint8_t *)uf3, strlen(uf3), &v_uf) == PTOK_OK);
+      assert(ptok_encode_ordinary(v_uf, (const uint8_t *)"xx", 2U, toks, 8U, &nt) == PTOK_OK &&
+             nt == 1U && toks[0] == 1U);
+      ptok_vocab_free(v_uf);
+
+      /* Sparse ByteLevel + `fuse_unk=true` (`{"a":0,"<unk>":1}` on `"bb" -> [1]`) */
+      const char *sbl_fuse =
+        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},"
+        "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"fuse_unk\":true,\"vocab\":{\"a\":0,\"<unk>\":1},\"merges\":[]}}";
+      assert(ptok_vocab_load_hf_json_mem((const uint8_t *)sbl_fuse, strlen(sbl_fuse), &v_uf) == PTOK_OK);
+      assert(ptok_encode_ordinary(v_uf, (const uint8_t *)"bb", 2U, toks, 8U, &nt) == PTOK_OK &&
+             nt == 1U && toks[0] == 1U);
+      ptok_vocab_free(v_uf);
+
+      /* Invalid UTF-8 `<0xFF>, <0xE2>, <0x96>, <0x81>` run in `ByteFallback + Metaspace`:
+         each byte becomes `U+FFFD` (`0xEF 0xBF 0xBD`, 12 bytes total), NOT `' '`! */
+      const char *inv_bf =
+        "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"ByteFallback\"},{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"always\"}]},"
+        "\"model\":{\"type\":\"BPE\",\"vocab\":{\"<0xFF>\":0,\"<0xE2>\":1,\"<0x96>\":2,\"<0x81>\":3},\"merges\":[]}}";
+      assert(ptok_vocab_load_hf_json_mem((const uint8_t *)inv_bf, strlen(inv_bf), &v_uf) == PTOK_OK);
+      const uint32_t bad_run[4] = {0U, 1U, 2U, 3U};
+      uint8_t ufffd_out[16];
+      size_t ufffd_len = 0U;
+      assert(ptok_decode_text(v_uf, bad_run, 4U, ufffd_out, sizeof(ufffd_out), &ufffd_len) == PTOK_OK);
+      assert(ufffd_len == 12U);
+      for (size_t q = 0U; q < 4U; q++) {
+        assert(ufffd_out[q * 3U] == 0xEFU && ufffd_out[q * 3U + 1U] == 0xBFU && ufffd_out[q * 3U + 2U] == 0xBDU);
+      }
+      ptok_vocab_free(v_uf);
     }
 
     /* Fail-close loader rejection on unsupported normalizer, Metaspace replacement!="▁",
        partial/custom Split regex (`\p{N}` alone), duplicate Prepend, inverted `[Metaspace, ByteFallback]`
-       decoder sequence, non-RFC-8259 numbers, and non-null dropout/subword prefix */
+       or `[Fuse, Metaspace]` decoder sequences, non-special `added_tokens`, Split+ByteLevel(aps=true|urx=true),
+       ByteLevel+byte_fallback=true, non-RFC-8259 numbers, and non-null dropout/subword prefix */
     const char *bad_cases[] = {
       "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"_\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"X\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
@@ -1336,6 +1371,11 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
       "{\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\s+\"}},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\p{N}\"},\"behavior\":\"Isolated\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\"},{\"type\":\"ByteFallback\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Fuse\"},{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"added_tokens\":[{\"id\":0,\"content\":\"a\",\"special\":false}],\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]}}",
+      "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"'s|'t|'re|'ve|'m|'ll|'d| ?\\\\p{L}+| ?\\\\p{N}+| ?[^\\\\s\\\\p{L}\\\\p{N}]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\"},{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":false}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"'s|'t|'re|'ve|'m|'ll|'d| ?\\\\p{L}+| ?\\\\p{N}+| ?[^\\\\s\\\\p{L}\\\\p{N}]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\"},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},\"model\":{\"type\":\"BPE\",\"byte_fallback\":true,\"vocab\":{\"<0x41>\":0},\"merges\":[]}}",
       "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",+1.0],[\"a\",-1.0]]}}",
       "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",.5],[\"a\",-1.0]]}}",
       "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",1.],[\"a\",-1.0]]}}",

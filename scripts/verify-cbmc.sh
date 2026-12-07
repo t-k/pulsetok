@@ -77,7 +77,7 @@ echo "[cbmc] verify_bpe_codec.c (proof_wire_base64_and_rank) ..."
 echo "[cbmc] verify_bpe_codec.c (proof_bpe_pairs_and_metaspace_roundtrip) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 -DPTOK_SMALL_BPE_MAX=8U \
-  --unwindset proof_bpe_pairs_and_metaspace_roundtrip.0:9,proof_bpe_pairs_and_metaspace_roundtrip.1:5,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,pair_merge_lookup_slot.0:5,ptok_hash_bytes32.0:7,slice_eq_fast.0:7,pretok_metaspace_split.0:7,bpe_pairs_init_symbols.1:7,bpe_pairs_init_symbols.2:5,bpe_pairs_init_symbols.3:5,ptok_decode_text.0:7,ptok_decode_text.1:7 \
+  --unwindset proof_bpe_pairs_and_metaspace_roundtrip.0:9,proof_bpe_pairs_and_metaspace_roundtrip.1:5,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,pair_merge_lookup_slot.0:5,ptok_hash_bytes32.0:7,slice_eq_fast.0:7,pretok_metaspace_split.0:7,bpe_pairs_init_symbols.1:7,bpe_pairs_init_symbols.2:5,bpe_pairs_init_symbols.3:5,ptok_decode_text.0:7,ptok_decode_text.1:7,ptok_decode_text.2:7,ptok_decode_text.3:7,ptok_decode_text.4:5,ptok_decode_text.5:7,ptok_decode_text.6:7 \
   --unwind 4 \
   --function proof_bpe_pairs_and_metaspace_roundtrip verification/cbmc/verify_bpe_codec.c
 

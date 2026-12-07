@@ -356,7 +356,14 @@ static size_t pretok_r50k(const uint8_t *text, size_t len, size_t pos, uint8_t s
   return scan_ws_tail(text, len, pos, st0, false, true);
 }
 
-static size_t pretok_cl100k(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint8_t cat0) {
+static size_t pretok_cl100k_impl(
+  const uint8_t *text,
+  size_t len,
+  size_t pos,
+  uint8_t st0,
+  uint8_t cat0,
+  bool eof_before_crlf
+) {
   /* Hot ASCII fast path: space + ASCII word or standalone ASCII word */
   if (st0 == 1U) {
     uint8_t b0 = text[pos];
@@ -430,7 +437,7 @@ static size_t pretok_cl100k(const uint8_t *text, size_t len, size_t pos, uint8_t
     }
   }
 
-  return scan_ws_tail(text, len, pos, st0, true, true);
+  return scan_ws_tail(text, len, pos, st0, true, eof_before_crlf);
 }
 
 static size_t pretok_o200k(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint8_t cat0) {
@@ -714,7 +721,9 @@ size_t ptok_pretok_next_piece(
     case PTOK_PROFILE_R50K:
       return pretok_r50k(text, len, pos, st0, cat0);
     case PTOK_PROFILE_CL100K:
-      return pretok_cl100k(text, len, pos, st0, cat0);
+      return pretok_cl100k_impl(text, len, pos, st0, cat0, true);
+    case PTOK_PROFILE_LLAMA3:
+      return pretok_cl100k_impl(text, len, pos, st0, cat0, false);
     case PTOK_PROFILE_QWEN2:
       return pretok_qwen2(text, len, pos, st0, cat0);
     case PTOK_PROFILE_METASPACE_SPLIT:

@@ -545,14 +545,18 @@ void proof_bpe_pairs_and_metaspace_roundtrip(void) {
     assert(n_toks == 1U && toks[0] == 6U);
   }
 
-  uint8_t dec[6];
+  uint8_t dec[10];
   size_t dec_len = 0U;
-  assert(ptok_decode_text(&v, toks, n_toks, dec, 6U, &dec_len) == PTOK_OK);
-  if (sym[0] != ' ') {
+  assert(ptok_decode_text(&v, toks, n_toks, dec, sizeof(dec), &dec_len) == PTOK_OK);
+  bool has_ff = (sym[0] == 0xFFU) || (len == 2U && sym[1] == 0xFFU);
+  if (!has_ff && sym[0] != ' ') {
     assert(dec_len == len);
     for (size_t i = 0U; i < len; i++) {
       assert(dec[i] == sym[i]);
     }
+  } else if (len == 1U && sym[0] == 0xFFU) {
+    /* Invalid UTF-8 `<0xFF>` run emits `U+FFFD` (`0xEF 0xBF 0xBD`) in `ptok_decode_text` */
+    assert(dec_len == 3U && dec[0] == 0xEFU && dec[1] == 0xBFU && dec[2] == 0xBDU);
   }
 }
 

@@ -780,12 +780,17 @@ static size_t bpe_pairs_init_symbols(
 ) {
   if (vocab->is_byte_level) {
     size_t out_n = 0U;
+    bool prev_unk = false;
     for (size_t i = 0U; i < piece_len; i++) {
       uint32_t tid = vocab->byte_to_rank[piece[i]];
       if (tid != PTOK_RANK_NONE) {
         out_syms[out_n++] = tid;
+        prev_unk = false;
       } else if (vocab->unk_id != PTOK_RANK_NONE) {
-        out_syms[out_n++] = vocab->unk_id;
+        if (!prev_unk || !vocab->fuse_unk) {
+          out_syms[out_n++] = vocab->unk_id;
+        }
+        prev_unk = true;
       }
     }
     return out_n;
@@ -1591,7 +1596,8 @@ static size_t find_safe_parallel_split(
     return 0U;
   }
   if (prof == PTOK_PROFILE_R50K || prof == PTOK_PROFILE_CL100K ||
-      prof == PTOK_PROFILE_O200K || prof == PTOK_PROFILE_QWEN2) {
+      prof == PTOK_PROFILE_LLAMA3 || prof == PTOK_PROFILE_O200K ||
+      prof == PTOK_PROFILE_QWEN2) {
     size_t p = min_pos < 2U ? 2U : min_pos;
     while (p < max_pos) {
 #ifndef PTOK_CBMC

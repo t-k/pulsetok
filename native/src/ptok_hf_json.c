@@ -479,6 +479,7 @@ typedef struct hf_parse_state {
   bool saw_byte_level_decoder;
   bool saw_byte_fallback_decoder;
   bool saw_metaspace_decoder;
+  bool saw_fuse_decoder;
   bool decoder_strip_meta;
   bool saw_individual_digits;
   bool saw_norm_prepend_meta;
@@ -516,10 +517,16 @@ static bool classify_exact_split_regex(
     "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
     "'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
   };
-  static const char *const k_cl100k_pats[] = {
+  /* Note: HuggingFace Llama-3 regexes use `\s*[\r\n]+|\s+(?!\S)|\s+` (no `\s+$` before `[\r\n]`),
+     which maps to `PTOK_PROFILE_LLAMA3` (`eof_before_crlf = false`), whereas OpenAI `cl100k_base`
+     places `\s+$` before `\s*[\r\n]+` (`PTOK_PROFILE_CL100K`, `eof_before_crlf = true`). */
+  static const char *const k_llama3_pats[] = {
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
     "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  };
+  static const char *const k_cl100k_pats[] = {
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s+$|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s+$|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
   };
   static const char *const k_qwen2_pats[] = {
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
@@ -527,7 +534,6 @@ static bool classify_exact_split_regex(
   };
   static const char *const k_qwen2_nodigit_pats[] = {
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
     "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
   };
   static const char *const k_o200k_pats[] = {
@@ -536,6 +542,12 @@ static bool classify_exact_split_regex(
   for (size_t i = 0U; i < sizeof(k_r50k_pats) / sizeof(k_r50k_pats[0]); i++) {
     if (slice_eq_cstr(rx, rx_len, k_r50k_pats[i])) {
       *out_prof = PTOK_PROFILE_R50K;
+      return true;
+    }
+  }
+  for (size_t i = 0U; i < sizeof(k_llama3_pats) / sizeof(k_llama3_pats[0]); i++) {
+    if (slice_eq_cstr(rx, rx_len, k_llama3_pats[i])) {
+      *out_prof = PTOK_PROFILE_LLAMA3;
       return true;
     }
   }
@@ -833,10 +845,13 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
           (!individual_digits_set || individual_digits) &&
           !st->saw_byte_level_pretok && !st->saw_metaspace) {
         st->saw_individual_digits = true;
-        if (st->profile_set && st->profile == PTOK_PROFILE_CL100K) {
+        if (st->profile_set && st->profile == PTOK_PROFILE_LLAMA3) {
           st->profile = PTOK_PROFILE_QWEN2;
+        } else if (st->profile_set && st->profile != PTOK_PROFILE_QWEN2) {
+          node_ok = false;
+        } else {
+          node_ok = true;
         }
-        node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Split") && has_regex) {
       if (!st->saw_split_pretok && !st->saw_byte_level_pretok && !st->saw_metaspace &&
@@ -846,7 +861,7 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
         ptok_profile_t matched_prof = PTOK_PROFILE_RAW;
         bool needs_digits = false;
         if (classify_exact_split_regex(rx, regex_len, &matched_prof, &needs_digits)) {
-          if (matched_prof == PTOK_PROFILE_CL100K && st->saw_individual_digits) {
+          if (matched_prof == PTOK_PROFILE_LLAMA3 && st->saw_individual_digits) {
             matched_prof = PTOK_PROFILE_QWEN2;
           }
           if (!st->saw_individual_digits || matched_prof == PTOK_PROFILE_QWEN2) {
@@ -887,22 +902,26 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
     }
   } else if (section_kind == 2) { /* decoder */
     if (key_eq(node_type, node_type_len, "ByteLevel")) {
-      if (!st->saw_byte_level_decoder && !st->saw_byte_fallback_decoder && !st->saw_metaspace_decoder) {
+      if (!st->saw_byte_level_decoder && !st->saw_byte_fallback_decoder &&
+          !st->saw_metaspace_decoder && !st->saw_fuse_decoder) {
         st->saw_byte_level_decoder = true;
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "ByteFallback")) {
-      /* `ByteFallback` must precede `Metaspace` (`[Metaspace, ByteFallback]` has different semantics and is rejected) */
-      if (!st->saw_byte_fallback_decoder && !st->saw_metaspace_decoder && !st->saw_byte_level_decoder) {
+      /* `ByteFallback` must precede `Metaspace` and `Fuse` */
+      if (!st->saw_byte_fallback_decoder && !st->saw_metaspace_decoder &&
+          !st->saw_byte_level_decoder && !st->saw_fuse_decoder) {
         st->saw_byte_fallback_decoder = true;
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Fuse")) {
+      /* `Fuse` is only a no-op at the tail of the decoder pipeline (reject `[Fuse, Metaspace]` etc.) */
       if (!st->saw_byte_level_decoder) {
+        st->saw_fuse_decoder = true;
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Metaspace")) {
-      if (!st->saw_metaspace_decoder && !st->saw_byte_level_decoder &&
+      if (!st->saw_metaspace_decoder && !st->saw_byte_level_decoder && !st->saw_fuse_decoder &&
           (!replacement_set || has_meta_replacement)) {
         bool scheme_ok = true;
         bool strip_m = true;
@@ -1206,6 +1225,9 @@ static bool parse_added_tokens_array(
     size_t coff = 0U, clen = 0U;
     bool has_content = false;
     bool is_special = false;
+    bool single_word = false;
+    bool lstrip = false;
+    bool rstrip = false;
 
     if (!json_consume_char(c, '}')) {
       for (;;) {
@@ -1220,6 +1242,12 @@ static bool parse_added_tokens_array(
           has_content = true;
         } else if (key_eq(key, klen, "special")) {
           if (!json_parse_bool(c, &is_special)) return false;
+        } else if (key_eq(key, klen, "single_word")) {
+          if (!json_parse_bool(c, &single_word)) return false;
+        } else if (key_eq(key, klen, "lstrip")) {
+          if (!json_parse_bool(c, &lstrip)) return false;
+        } else if (key_eq(key, klen, "rstrip")) {
+          if (!json_parse_bool(c, &rstrip)) return false;
         } else {
           if (!json_skip_value(c)) return false;
         }
@@ -1228,7 +1256,10 @@ static bool parse_added_tokens_array(
         return false;
       }
     }
-    if (!has_id || !has_content || clen == 0U || clen > PTOK_MAX_TOKEN_BYTES) {
+    /* Fail-close on non-special `AddedToken` entries (`special: false`, which require pre-model
+       `AddedVocabulary` splitting) and boundary-modifying flags (`single_word`, `lstrip`, `rstrip`). */
+    if (!has_id || !has_content || !is_special || single_word || lstrip || rstrip ||
+        clen == 0U || clen > PTOK_MAX_TOKEN_BYTES) {
       return false;
     }
     for (size_t z = 0U; z < clen; z++) {
@@ -1546,7 +1577,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   ptok_metaspace_prepend_t final_prepend = PTOK_METASPACE_NONE;
 
   if ((st.saw_individual_digits && st.profile != PTOK_PROFILE_QWEN2) ||
-      (st.saw_qwen2_nodigit_split && !st.saw_individual_digits)) {
+      (st.saw_qwen2_nodigit_split && !st.saw_individual_digits) ||
+      (is_byte_level && (st.model_byte_fallback || st.saw_byte_fallback_decoder))) {
     free(raw_str_arena.data);
     free(added);
     free(raw_vocab);

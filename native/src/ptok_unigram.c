@@ -206,10 +206,15 @@ static ptok_status_t unigram_viterbi_into(
         }
       }
       /* In HF `models.Unigram`, a fused unknown span checks `token_to_ids.get(&unk)` first
-         (which succeeds iff the span is a single trie-matched `unk_id` step!), and otherwise
-         attempts all-bytes-present `<0xXX>` byte fallback before emitting `unk_id`. */
-      if (n_unk_steps == 1U && t != PTOK_UNIGRAM_UNK_STEP) {
-        rev_toks[rev_count++] = t;
+         (handling both a single trie-matched `unk_id` and multi-step fused strings like `"xx"`
+         that exist in `vocab` with lower direct score!), before `<0xXX>` byte fallback. */
+      uint32_t fused_id = (n_unk_steps == 1U && t != PTOK_UNIGRAM_UNK_STEP)
+        ? t
+        : (n_unk_steps > 1U
+             ? ptok_vocab_lookup_bytes(vocab, piece + start_unk, end_unk - start_unk)
+             : PTOK_RANK_NONE);
+      if (fused_id != PTOK_RANK_NONE) {
+        rev_toks[rev_count++] = fused_id;
         cur = start_unk;
         continue;
       }

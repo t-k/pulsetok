@@ -511,13 +511,25 @@ def main() -> int:
             hf_cell = f"{hf_mbs:5.1f}{' ' if hf_exact else '*'}"
             is_single_chunk = True
             if n_bytes >= 65536:
-                pos_nl = raw_bytes.find(b"\n", max(2, n_bytes // 8), n_bytes - 4096)
+                import unicodedata
+
+                start_scan = max(2, n_bytes // 8)
+                pos_nl = raw_bytes.find(b"\n", start_scan - 1, n_bytes - 4096)
                 while pos_nl != -1 and pos_nl + 1 < n_bytes - 4096:
-                    prev_b = raw_bytes[pos_nl - 1]
-                    nxt_b = raw_bytes[pos_nl + 1]
-                    if 33 <= prev_b <= 126 and (97 <= (nxt_b | 0x20) <= 122 or nxt_b >= 0x80):
-                        is_single_chunk = False
-                        break
+                    cand = pos_nl + 1
+                    if cand >= start_scan and 33 <= raw_bytes[cand - 2] <= 126:
+                        nxt_b = raw_bytes[cand]
+                        if 97 <= (nxt_b | 0x20) <= 122:
+                            is_single_chunk = False
+                            break
+                        if nxt_b >= 0x80:
+                            try:
+                                ch = raw_bytes[cand : cand + 4].decode("utf-8", errors="ignore")
+                                if ch and unicodedata.category(ch[0]).startswith("L"):
+                                    is_single_chunk = False
+                                    break
+                            except Exception:
+                                pass
                     pos_nl = raw_bytes.find(b"\n", pos_nl + 1, n_bytes - 4096)
             par_tag = "†" if is_single_chunk else " "
             print(

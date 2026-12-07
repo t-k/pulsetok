@@ -36,7 +36,8 @@ typedef enum ptok_profile {
   PTOK_PROFILE_QWEN2 = 4,
   PTOK_PROFILE_METASPACE_SPLIT = 5,
   PTOK_PROFILE_METASPACE_NOSPLIT = 6,
-  PTOK_PROFILE_RAW = 7
+  PTOK_PROFILE_RAW = 7,
+  PTOK_PROFILE_LLAMA3 = 8
 } ptok_profile_t;
 
 typedef enum ptok_model_kind {

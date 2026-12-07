@@ -608,7 +608,35 @@ def build_hf_edge_models(bl_str) -> list[tuple[str, str]]:
                         "type": "Unigram",
                         "unk_id": 0,
                         "byte_fallback": True,
-                        "vocab": [["x", -1.0], ["<0x78>", -5.0], ["<0x79>", -5.0], ["a", -1.0], ["b", -1.0]],
+                        "vocab": [["x", -1.0], ["xx", -5.0], ["<0x78>", -6.0], ["<0x79>", -5.0], ["a", -1.0], ["b", -1.0]],
+                    },
+                }
+            ),
+        ),
+        (
+            "hf_llama3_trailing_nl_space",
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "pre_tokenizer": {
+                        "type": "Sequence",
+                        "pretokenizers": [
+                            {
+                                "type": "Split",
+                                "pattern": {
+                                    "Regex": r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                                },
+                                "behavior": "Isolated",
+                                "invert": False,
+                            },
+                            {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+                        ],
+                    },
+                    "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+                    "model": {
+                        "type": "BPE",
+                        "vocab": {**base_bl_vocab, bl_str(b"\n "): 300},
+                        "merges": [[bl_str(b"\n"), bl_str(b" ")]],
                     },
                 }
             ),
@@ -629,7 +657,7 @@ def verify_hf_models() -> int:
     ]
     base_strings = [
         "", "a", "ab", "abc", "ababab", "hello world", "  hello   world  ",
-        " a", "  a", "a b", " a b", "é", "aéa", "aéxa", "\na", "\n\na",
+        " a", "  a", "a b", " a b", "é", "aéa", "aéxa", "\na", "\n\na", "\n ", "  \n  ", "xx", "xy", "bb",
         "unmerged", " unmerged", "12345", "Hello's 'LL\nNextLine alpha\n",
         "漢あ🚀😀!", "<0x61>", "a" * 80, "ab" * 50,
         ("hello world 12345\nNextLine alpha beta\n" * 2400),  # >80 KiB multi-thread parallel trigger!

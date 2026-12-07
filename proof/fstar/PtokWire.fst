@@ -527,7 +527,7 @@ let spec_valid_ptok_header8 (s:Seq.seq U8.t{Seq.length s >= 8}) : bool =
     U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 3 &&
     U8.v (Seq.index s 7) = 0) ||
    (U8.v (Seq.index s 4) = 2 &&
-    U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 7 &&
+    U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 8 &&
     spec_valid_v2_flags (U8.v (Seq.index s 7))))
 
 fn ptok_check_magic8
@@ -562,7 +562,7 @@ fn ptok_check_magic8
     } else if (ver = 2uy) {
       let mkind = U8.rem (U8.div flg 2uy) 4uy;
       let mprep = U8.div flg 8uy;
-      (U8.gte prof 1uy && U8.lte prof 7uy &&
+      (U8.gte prof 1uy && U8.lte prof 8uy &&
        U8.lte mkind 2uy &&
        U8.lte mprep 3uy)
     } else {

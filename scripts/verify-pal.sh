@@ -70,9 +70,10 @@ verify_kernel() {
 verify_kernel "ptok_utf8_ucat" "native/src/ptok_utf8_ucat.c" \
   ptok_ucat_is_letter ptok_ucat_is_word_o200k ptok_ucat_is_ws ptok_ucat_is_non_ws_l_n ptok_ascii_lower_byte
 
-# 2. ptok_pretok.c (4 kernels)
+# 2. ptok_pretok.c (6 kernels)
 verify_kernel "ptok_pretok" "native/src/ptok_pretok.c" \
-  ptok_match_contraction ptok_scan_crlf_run ptok_scan_crlf_or_slash_run ptok_ws_resolve_tail
+  ptok_match_contraction ptok_scan_crlf_run ptok_scan_crlf_or_slash_run ptok_ws_resolve_tail \
+  ptok_is_safe_newline_split ptok_metaspace_expanded_len
 
 # 3. ptok_vocab.c (6 kernels)
 verify_kernel "ptok_vocab" "native/src/ptok_vocab.c" \
@@ -82,4 +83,8 @@ verify_kernel "ptok_vocab" "native/src/ptok_vocab.c" \
 verify_kernel "ptok_bpe" "native/src/ptok_bpe.c" \
   ptok_bpe_heap_less ptok_bpe_find_min_small ptok_bpe_compact_left ptok_bpe_heap_entry_is_valid
 
-echo "All 19 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+# 5. ptok_unigram.c (2 kernels)
+verify_kernel "ptok_unigram" "native/src/ptok_unigram.c" \
+  ptok_json_hex_nibble ptok_viterbi_score_better
+
+echo "All 23 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

@@ -740,6 +740,215 @@ static void test_small_thread_stack_safety(void) {
   ptok_vocab_free(v);
 }
 
+static void test_hf_json_v2_unigram_and_parallel(void) {
+  /* 1. Metaspace + `<0xXX>` byte_fallback BPE (`rank != merged_id`) + streaming `ptok_decode_text` */
+  const char *meta_bpe_json =
+    "{"
+    "  \"version\": \"1.0\","
+    "  \"added_tokens\": [{\"id\": 0, \"content\": \"<unk>\", \"special\": true}],"
+    "  \"pre_tokenizer\": {\"type\": \"Metaspace\", \"replacement\": \"\\u2581\", \"prepend_scheme\": \"always\", \"split\": true},"
+    "  \"decoder\": {\"type\": \"Sequence\", \"decoders\": [{\"type\": \"ByteFallback\"}, {\"type\": \"Metaspace\", \"replacement\": \"\\u2581\", \"prepend_scheme\": \"always\", \"split\": true}]},"
+    "  \"model\": {"
+    "    \"type\": \"BPE\","
+    "    \"unk_token\": \"<unk>\","
+    "    \"byte_fallback\": true,"
+    "    \"ignore_merges\": false,"
+    "    \"vocab\": {"
+    "      \"<unk>\": 0,"
+    "      \"<0x61>\": 1, \"<0x62>\": 2, \"<0xF0>\": 3, \"<0x9F>\": 4, \"<0x98>\": 5, \"<0x80>\": 6,"
+    "      \"\\u2581\": 7, \"a\": 8, \"b\": 9, \"\\u2581a\": 20, \"\\u2581ab\": 15,"
+    "      \"<0xE2>\": 21, \"<0x96>\": 22, \"<0x81>\": 23"
+    "    },"
+    "    \"merges\": [\"\\u2581 a\", [\"\\u2581a\", \"b\"]]"
+    "  }"
+    "}";
+  ptok_vocab_t *v_mb = NULL;
+  assert(ptok_vocab_load_hf_json_mem(
+           (const uint8_t *)meta_bpe_json, strlen(meta_bpe_json), &v_mb) == PTOK_OK);
+  assert(ptok_vocab_model_kind(v_mb) == PTOK_MODEL_BPE_PAIRS);
+  assert(ptok_vocab_profile(v_mb) == PTOK_PROFILE_METASPACE_SPLIT);
+
+  uint32_t toks[32];
+  size_t nt = 0U;
+  assert(ptok_encode_ordinary(v_mb, (const uint8_t *)"ab", 2U, toks, 32U, &nt) == PTOK_OK);
+  assert(nt == 1U && toks[0] == 15U);
+
+  const char *emoji_in = "ab \xF0\x9F\x98\x80";
+  assert(ptok_encode_ordinary(v_mb, (const uint8_t *)emoji_in, strlen(emoji_in), toks, 32U, &nt) == PTOK_OK);
+  assert(nt == 6U && toks[0] == 15U && toks[1] == 7U &&
+         toks[2] == 3U && toks[3] == 4U && toks[4] == 5U && toks[5] == 6U);
+
+  /* Exact `ptok_decode_text` length query (`NULL, 0`), `exact - 1`, and `exact` (smaller than raw `▁` bytes!) */
+  size_t exact_tlen = 0U;
+  assert(ptok_decode_text(v_mb, toks, nt, NULL, 0U, &exact_tlen) == PTOK_ERR_BUFFER_TOO_SMALL);
+  assert(exact_tlen == strlen(emoji_in));
+  uint8_t tdec[16];
+  assert(ptok_decode_text(v_mb, toks, nt, tdec, exact_tlen - 1U, &exact_tlen) == PTOK_ERR_BUFFER_TOO_SMALL);
+  assert(ptok_decode_text(v_mb, toks, nt, tdec, exact_tlen, &exact_tlen) == PTOK_OK);
+  assert(exact_tlen == strlen(emoji_in) && memcmp(tdec, emoji_in, exact_tlen) == 0);
+
+  /* Streaming `▁` split across 3 `<0xE2>, <0x96>, <0x81>` byte-fallback tokens:
+     first `▁` at start is stripped (`prepend_scheme=always`), second `▁` becomes `' '`! */
+  const uint32_t split_meta_toks[7] = {21U, 22U, 23U, 8U, 21U, 22U, 23U};
+  assert(ptok_decode_text(v_mb, split_meta_toks, 7U, tdec, sizeof(tdec), &exact_tlen) == PTOK_OK);
+  assert(exact_tlen == 2U && tdec[0] == 'a' && tdec[1] == ' ');
+
+  /* PTOK v2 image round-trip & pair_merges tamper rejection */
+  uint8_t *v2_img = NULL;
+  size_t v2_len = 0U;
+  assert(ptok_vocab_save_image_mem(v_mb, &v2_img, &v2_len) == PTOK_OK);
+  assert(v2_img[4] == 2U);
+  ptok_vocab_t *v_mb2 = NULL;
+  assert(ptok_vocab_from_image_borrowed(v2_img, v2_len, true, &v_mb2) == PTOK_OK);
+  ptok_vocab_free(v_mb2);
+
+  /* Corrupt `v2_ext_flags` (> 7) and recompute CRC32C -> must reject with CORRUPT_VOCAB */
+  ptok_v2_ext_hdr_t *ext_hdr = (ptok_v2_ext_hdr_t *)(void *)(v2_img + 64U);
+  ext_hdr->v2_ext_flags = 0xFFU;
+  {
+    uint32_t c = 0xFFFFFFFFU;
+    for (size_t i = 0U; i < 36U; i++) c = ptok_crc32c_byte_sw(c, v2_img[i]);
+    for (size_t i = 64U; i < v2_len; i++) c = ptok_crc32c_byte_sw(c, v2_img[i]);
+    ptok_write_le32(v2_img, v2_len, 36U, ~c);
+  }
+  assert(ptok_vocab_from_image_borrowed(v2_img, v2_len, true, &v_mb2) == PTOK_ERR_CORRUPT_VOCAB);
+  free(v2_img);
+  ptok_vocab_free(v_mb);
+
+  /* 2. >64 special tokens (`300` special tokens, Llama-3 scale) + Unigram Viterbi (>64B & <=64B) */
+  size_t jcap = 65536U;
+  char *uni_json = (char *)malloc(jcap);
+  assert(uni_json != NULL);
+  size_t jp = (size_t)snprintf(uni_json, jcap, "{\"version\":\"1.0\",\"added_tokens\":[");
+  for (uint32_t s = 0U; s < 300U; s++) {
+    jp += (size_t)snprintf(
+      uni_json + jp, jcap - jp,
+      "%s{\"id\":%u,\"content\":\"<|sp_%03u|>\",\"special\":true}",
+      s == 0U ? "" : ",", 100U + s, s);
+  }
+  jp += (size_t)snprintf(
+    uni_json + jp, jcap - jp,
+    "],\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"always\",\"split\":true},"
+    "\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"always\",\"split\":true},"
+    "\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":false,\"vocab\":["
+    "[\"<unk>\",0.0],[\"\\u2581\",-1.0],[\"a\",-2.0],[\"b\",-2.0],[\"ab\",-1.5],[\"\\u2581ab\",-1.2]]}}");
+
+  ptok_vocab_t *v_uni = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)uni_json, jp, &v_uni) == PTOK_OK);
+  free(uni_json);
+  assert(ptok_vocab_model_kind(v_uni) == PTOK_MODEL_UNIGRAM);
+  assert(ptok_vocab_special_count(v_uni) == 300U);
+
+  /* Test special token #250 (`<|sp_250|>`, ID 350, well past 64-bit mask index!) */
+  const char *sp250_txt = "ab<|sp_250|>ab";
+  size_t err_off = 0U;
+  assert(ptok_encode(v_uni, (const uint8_t *)sp250_txt, strlen(sp250_txt), NULL, toks, 32U, &nt, &err_off) ==
+         PTOK_ERR_DISALLOWED_SPECIAL);
+  assert(err_off == 2U);
+  ptok_encode_opts_t allow_all = {PTOK_SPECIAL_ALLOW_ALL, 0ULL, 0ULL, false};
+  assert(ptok_encode(v_uni, (const uint8_t *)sp250_txt, strlen(sp250_txt), &allow_all, toks, 32U, &nt, &err_off) ==
+         PTOK_OK);
+  assert(nt == 3U && toks[0] == 5U && toks[1] == 350U && toks[2] == 5U);
+
+  /* Unigram `fuse_unk=true` on unknown run + >64B piece heap Viterbi scratch reuse */
+  assert(ptok_encode_ordinary(v_uni, (const uint8_t *)"axyzb", 5U, toks, 32U, &nt) == PTOK_OK);
+  /* "▁axyzb" -> "▁" (1), "a" (2), "xyz" fused `<unk>` (0), "b" (3) */
+  assert(nt == 4U && toks[0] == 1U && toks[1] == 2U && toks[2] == 0U && toks[3] == 3U);
+
+  char long_ab[310];
+  for (size_t i = 0U; i < 300U; i++) long_ab[i] = (i & 1U) ? 'b' : 'a';
+  ptok_encoder_t *uenc = NULL;
+  assert(ptok_encoder_create(v_uni, &uenc) == PTOK_OK);
+  uint32_t utoks[310];
+  assert(ptok_encode_ordinary_reuse(uenc, (const uint8_t *)long_ab, 300U, utoks, 310U, &nt) == PTOK_OK);
+  /* "▁ab" (1 token) + 149 * "ab" (149 tokens) = 150 tokens! */
+  assert(nt == 150U && utoks[0] == 5U && utoks[1] == 4U && utoks[149] == 4U);
+  /* Exact `out_cap` boundary (`150` succeeds, `149` returns `BUFFER_TOO_SMALL`) */
+  assert(ptok_encode_ordinary_reuse(uenc, (const uint8_t *)long_ab, 300U, utoks, 150U, &nt) == PTOK_OK && nt == 150U);
+  assert(ptok_encode_ordinary_reuse(uenc, (const uint8_t *)long_ab, 300U, utoks, 149U, &nt) ==
+         PTOK_ERR_BUFFER_TOO_SMALL && nt == 150U);
+  ptok_encoder_free(uenc);
+
+  /* Unigram equal-score tie-breaking (`prepend_scheme="never"` -> `cur` steps down to `1 -> 0`):
+     At `end_pos = 3`, `start_pos = 1` (`"a" + "bc"` = `[1, 5]`, score `-3.5`) is evaluated BEFORE
+     `start_pos = 2` (`"ab" + "c"` = `[4, 3]`, score `-3.5`); strict `cand > score[end_pos]` keeps
+     earliest `start_pos = 1` (`[1, 5]`, matching HuggingFace `models.Unigram`)! */
+  const char *tie_uni_json =
+    "{\"version\":\"1.0\","
+    "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"never\",\"split\":true},"
+    "\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":false,\"vocab\":["
+    "[\"<unk>\",0.0],[\"a\",-2.0],[\"b\",-2.0],[\"c\",-2.0],[\"ab\",-1.5],[\"bc\",-1.5]]}}";
+  ptok_vocab_t *v_tie = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)tie_uni_json, strlen(tie_uni_json), &v_tie) == PTOK_OK);
+  assert(ptok_encode_ordinary(v_tie, (const uint8_t *)"abc", 3U, toks, 2U, &nt) == PTOK_OK);
+  assert(nt == 2U && toks[0] == 1U && toks[1] == 5U);
+  assert(ptok_encode_ordinary(v_tie, (const uint8_t *)"abc", 3U, toks, 1U, &nt) == PTOK_ERR_BUFFER_TOO_SMALL && nt == 2U);
+  ptok_vocab_free(v_tie);
+
+  /* Corrupt Unigram trie edge (`child_node = 0` cycle!) -> rejected by v2 DAG audit */
+  uint8_t *u_img = NULL;
+  size_t u_len = 0U;
+  assert(ptok_vocab_save_image_mem(v_uni, &u_img, &u_len) == PTOK_OK);
+  size_t edge0_off = (size_t)((const uint8_t *)v_uni->unigram_edges - v_uni->image_base);
+  ptok_unigram_edge_t *edge0 = (ptok_unigram_edge_t *)(void *)(u_img + edge0_off);
+  assert(edge0->child_node == 1U);
+  edge0->child_node = 0U;
+  {
+    uint32_t c = 0xFFFFFFFFU;
+    for (size_t i = 0U; i < 36U; i++) c = ptok_crc32c_byte_sw(c, u_img[i]);
+    for (size_t i = 64U; i < u_len; i++) c = ptok_crc32c_byte_sw(c, u_img[i]);
+    ptok_write_le32(u_img, u_len, 36U, ~c);
+  }
+  ptok_vocab_t *v_bad_uni = NULL;
+  assert(ptok_vocab_from_image_borrowed(u_img, u_len, true, &v_bad_uni) == PTOK_ERR_CORRUPT_VOCAB);
+  free(u_img);
+
+  /* 3. Malformed JSON rejection (excessive depth > 64, unpaired surrogate, trailing garbage) */
+  char deep_json[200];
+  size_t dp = (size_t)snprintf(deep_json, sizeof(deep_json), "{\"x\":");
+  for (int d = 0; d < 70; d++) deep_json[dp++] = '[';
+  for (int d = 0; d < 70; d++) deep_json[dp++] = ']';
+  deep_json[dp++] = '}';
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)deep_json, dp, &v_bad_uni) == PTOK_ERR_CORRUPT_VOCAB);
+  const char *bad_surr = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"\\uD800\":0},\"merges\":[]}}";
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)bad_surr, strlen(bad_surr), &v_bad_uni) == PTOK_ERR_CORRUPT_VOCAB);
+
+  /* 4. Multi-threaded `ptok_encode_ordinary_parallel` bit-exactness across 1, 2, 4, 8, 16 threads
+     on both `CL100K` (`\n` + ASCII-alpha boundaries) and `METASPACE_SPLIT` (`' '` boundaries)! */
+  size_t big_len = 180000U;
+  uint8_t *big_txt = (uint8_t *)malloc(big_len);
+  assert(big_txt != NULL);
+  const char *sample_line = "Hello world 12345! Function test_parallel_bpe(x) { return x + 1; }\nNextLine alpha beta gamma\n";
+  size_t sl = strlen(sample_line);
+  for (size_t i = 0U; i < big_len; i++) {
+    big_txt[i] = (uint8_t)sample_line[i % sl];
+  }
+
+  ptok_vocab_t *v_cl = build_synthetic_vocab(PTOK_PROFILE_CL100K);
+  uint32_t *ref_toks = (uint32_t *)malloc((big_len + 64U) * sizeof(uint32_t));
+  uint32_t *par_toks = (uint32_t *)malloc((big_len + 64U) * sizeof(uint32_t));
+  assert(ref_toks != NULL && par_toks != NULL);
+  size_t ref_n = 0U, par_n = 0U;
+  assert(ptok_encode_ordinary(v_cl, big_txt, big_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+  const size_t thread_counts[5] = {1U, 2U, 4U, 8U, 16U};
+  for (size_t ti = 0U; ti < 5U; ti++) {
+    assert(ptok_encode_ordinary_parallel(
+             v_cl, big_txt, big_len, thread_counts[ti], par_toks, big_len + 64U, &par_n) == PTOK_OK);
+    assert(par_n == ref_n);
+    assert(memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+  }
+  /* Also verify Metaspace parallel chunking bit-exactness on `v_uni`! */
+  assert(ptok_encode_ordinary(v_uni, big_txt, big_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+  assert(ptok_encode_ordinary_parallel(v_uni, big_txt, big_len, 8U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
+  assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+
+  free(par_toks);
+  free(ref_toks);
+  free(big_txt);
+  ptok_vocab_free(v_cl);
+  ptok_vocab_free(v_uni);
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -747,6 +956,7 @@ int main(void) {
   test_pretok_profiles_and_simd_boundaries();
   test_bpe_small_vs_heap_and_specials();
   test_small_thread_stack_safety();
+  test_hf_json_v2_unigram_and_parallel();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

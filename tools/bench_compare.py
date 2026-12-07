@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Multi-engine head-to-head BPE benchmark:
-Compares pulsetok (formally verified C11) against OpenAI tiktoken (Rust), GitHub rs-bpe (Rust),
-splintr-rs (Rust), Quicktok (C++), TokenDagger (C++17 + PCRE2 JIT), and HuggingFace tokenizers (Rust).
+"""8-engine head-to-head tokenizer benchmark (Phase 1 + Phase 2 + Phase 3):
+Compares pulsetok (formally verified C11) against:
+  - Gigatoken 0.11.0 (Rust, multi-threaded + 512 MiB persistent worker cache)
+  - Quicktok 0.4.0 (C++)
+  - splintr-rs 0.22.2 (Rust)
+  - rs-bpe / bpe-openai 0.1.0 (Rust)
+  - TokenDagger 0.1.1 (C++17 + PCRE2 JIT)
+  - OpenAI tiktoken 0.14.0 (Rust CoreBPE)
+  - HuggingFace tokenizers 0.23.3 (Rust, BPE & SentencePiece Unigram)
 """
 
 from __future__ import annotations
@@ -15,6 +21,7 @@ import sys
 import tempfile
 import time
 
+import gigatoken as gt
 import quicktok
 import rs_bpe
 import splintr
@@ -29,8 +36,10 @@ CLI = BUILD_DIR / "ptok_cli"
 DYLIB = BUILD_DIR / "libpulsetok.dylib"
 VOCAB_DIR = BUILD_DIR / "vocab"
 
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(BUILD_DIR))
 import _pulsetok_pyext  # type: ignore[import-not-found]
+from tools.diff_oracle import build_hf_test_models  # noqa: E402
 
 TD_DIR = BUILD_DIR / "tokendagger_ext" / "tokendagger-0.1.1"
 HAS_TOKENDAGGER = False
@@ -44,18 +53,9 @@ if TD_DIR.exists():
         HAS_TOKENDAGGER = False
 
 TIKTOKEN_URLS = {
-    "cl100k_base": "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
-    "o200k_base": "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken",
+    "cl100k_base": ("https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken", "gpt4"),
+    "o200k_base": ("https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken", "o200k"),
 }
-
-
-class PtokEncodeOpts(ctypes.Structure):
-    _fields_ = [
-        ("special_mode", ctypes.c_int),
-        ("allowed_mask", ctypes.c_uint64),
-        ("disallowed_mask", ctypes.c_uint64),
-        ("use_custom_disallowed_mask", ctypes.c_bool),
-    ]
 
 
 def load_pulsetok_ctypes() -> ctypes.CDLL:
@@ -68,6 +68,11 @@ def load_pulsetok_ctypes() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.ptok_vocab_load_tiktoken_file.restype = ctypes.c_int
+    lib.ptok_vocab_load_hf_json_file.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.ptok_vocab_load_hf_json_file.restype = ctypes.c_int
     lib.ptok_preset_lookup.argtypes = [
         ctypes.c_char_p,
         ctypes.POINTER(ctypes.c_int),
@@ -96,6 +101,17 @@ def load_pulsetok_ctypes() -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.ptok_encode_ordinary_reuse.restype = ctypes.c_int
+
+    lib.ptok_encode_ordinary_parallel.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ptok_encode_ordinary_parallel.restype = ctypes.c_int
 
     lib.ptok_decode_bytes.argtypes = [
         ctypes.c_void_p,
@@ -156,7 +172,7 @@ def build_corpora() -> list[tuple[str, str, int]]:
         "Formal verification locks down the mathematical specification of a system—such as "
         "lossless round-trip tokenization, UTF-8 boundary soundness, and OOM rollback atomicity—"
         "so engineers and AI agents aren't afraid to aggressively optimize SIMD kernels! "
-        "In 2026, we've verified 19 C-with-PAL kernels, 204 F*/Pulse mutants, and 20,080 TLA+ states.\n"
+        "In 2026, we've verified 23 C-with-PAL kernels, 393 F*/Pulse mutants, and 20,080 TLA+ states.\n"
     )
     prose = prose_unit * (1048576 // len(prose_unit.encode("utf-8")))
 
@@ -215,6 +231,7 @@ def module_native_bytes(mod: object) -> int:
 
 
 def main() -> int:
+    sys.path.insert(0, str(ROOT))
     VOCAB_DIR.mkdir(parents=True, exist_ok=True)
     cache_dir = pathlib.Path(tempfile.gettempdir()) / "data-gym-cache"
     lib = load_pulsetok_ctypes()
@@ -225,6 +242,7 @@ def main() -> int:
         "pulsetok_cpython_so": ptok_pyext_so.stat().st_size,
         "quicktok_cpp_so": module_native_bytes(quicktok),
         "tiktoken_rust_so": module_native_bytes(tiktoken._tiktoken),
+        "gigatoken_rust_so": module_native_bytes(gt),
         "hf_tokenizers_rust_so": module_native_bytes(tokenizers),
         "splintr_rs_rust_so": module_native_bytes(splintr),
         "rs_bpe_rust_so": module_native_bytes(rs_bpe),
@@ -232,16 +250,22 @@ def main() -> int:
     if HAS_TOKENDAGGER:
         sizes["tokendagger_cpp_so"] = module_native_bytes(tokendagger)  # type: ignore[name-defined]
 
-    print("=== 1. Native Compiled Binary Size Comparison (macOS ARM64) ===")
+    print("=== 1. Native Compiled Binary Size Comparison (8 Engines, macOS ARM64) ===")
     for k, sz in sorted(sizes.items(), key=lambda kv: kv[1]):
         ratio = sz / sizes["pulsetok_c11_dylib"]
         print(f"  {k:24s}: {sz:11,d} bytes ({sz / 1024:8.1f} KiB)  [{ratio:5.1f}x vs libpulsetok.dylib]")
     print()
 
     corpora = build_corpora()
-    report: dict[str, object] = {"binary_sizes_bytes": sizes, "init_latency_ms": {}, "workloads": []}
+    report: dict[str, object] = {
+        "binary_sizes_bytes": sizes,
+        "init_latency_ms": {},
+        "workloads": [],
+        "phase2_phase3_hf_workloads": [],
+    }
+    default_gt_cache = gt.get_max_cache_bytes()
 
-    for enc_name, url in TIKTOKEN_URLS.items():
+    for enc_name, (url, gt_pretok) in TIKTOKEN_URLS.items():
         enc = tiktoken.get_encoding(enc_name)
         raw_tiktoken = cache_dir / hashlib.sha1(url.encode("utf-8")).hexdigest()
         ptok_path = VOCAB_DIR / f"{enc_name}.ptok"
@@ -260,12 +284,26 @@ def main() -> int:
         tik_init_times.sort()
         tiktoken_init_ms = tik_init_times[2]
 
+        gt_init_times: list[float] = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            g_tmp = gt.Tokenizer.from_tiktoken(
+                str(raw_tiktoken), pretokenizer=gt_pretok, special_tokens=enc._special_tokens
+            )
+            gt_init_times.append((time.perf_counter() - t0) * 1000.0)
+            del g_tmp
+        gt_init_times.sort()
+        gigatoken_init_ms = gt_init_times[2]
+
         prof_c = ctypes.c_int()
         specs_c = ctypes.c_void_p()
         nspecs_c = ctypes.c_size_t()
-        assert lib.ptok_preset_lookup(
-            enc_name.encode(), ctypes.byref(prof_c), ctypes.byref(specs_c), ctypes.byref(nspecs_c)
-        ) == 0
+        assert (
+            lib.ptok_preset_lookup(
+                enc_name.encode(), ctypes.byref(prof_c), ctypes.byref(specs_c), ctypes.byref(nspecs_c)
+            )
+            == 0
+        )
 
         vocab_ptr = ctypes.c_void_p()
         raw_times: list[float] = []
@@ -302,22 +340,27 @@ def main() -> int:
 
         report["init_latency_ms"][enc_name] = {  # type: ignore[index]
             "tiktoken_parse_build_ms": round(tiktoken_init_ms, 3),
+            "gigatoken_parse_build_ms": round(gigatoken_init_ms, 3),
             "pulsetok_parse_build_ms": round(ptok_raw_ms, 3),
             "pulsetok_mmap_audited_ms": round(ptok_mmap_audit_ms, 3),
             "pulsetok_mmap_trusted_ms": round(ptok_mmap_fast_ms, 4),
         }
 
         print(f"=== 2. {enc_name} Warm-Cache Init Latency ===")
-        print(f"  tiktoken (.tiktoken parse + CoreBPE):      {tiktoken_init_ms:8.2f} ms")
-        print(f"  pulsetok (.tiktoken parse + table build):  {ptok_raw_ms:8.2f} ms ({tiktoken_init_ms / ptok_raw_ms:.2f}x)")
-        print(f"  pulsetok (.ptok mmap + bijective audit):   {ptok_mmap_audit_ms:8.3f} ms ({tiktoken_init_ms / ptok_mmap_audit_ms:.1f}x)")
-        print(f"  pulsetok (trusted .ptok mmap, zero-copy):  {ptok_mmap_fast_ms:8.4f} ms ({tiktoken_init_ms / ptok_mmap_fast_ms:.0f}x)\n")
+        print(f"  tiktoken  (.tiktoken parse + CoreBPE):     {tiktoken_init_ms:8.2f} ms")
+        print(f"  gigatoken (.tiktoken parse + build):       {gigatoken_init_ms:8.2f} ms")
+        print(f"  pulsetok  (.tiktoken parse + table build): {ptok_raw_ms:8.2f} ms ({tiktoken_init_ms / ptok_raw_ms:.2f}x)")
+        print(f"  pulsetok  (.ptok mmap + bijective audit):  {ptok_mmap_audit_ms:8.3f} ms ({tiktoken_init_ms / ptok_mmap_audit_ms:.1f}x)")
+        print(f"  pulsetok  (trusted .ptok mmap, zero-copy): {ptok_mmap_fast_ms:8.4f} ms ({tiktoken_init_ms / ptok_mmap_fast_ms:.0f}x)\n")
 
-        # Instantiate all 7 engines
+        # Instantiate all 8 engines
         hf_tok = build_hf_from_tiktoken(enc)
         t_rs = getattr(rs_bpe.bpe.openai, enc_name)()
         t_sp = splintr.Tokenizer.from_pretrained(enc_name)
         t_qt = quicktok.get_encoding(enc_name)
+        t_gt = gt.Tokenizer.from_tiktoken(
+            str(raw_tiktoken), pretokenizer=gt_pretok, special_tokens=enc._special_tokens
+        )
         t_pt = _pulsetok_pyext.Encoder(str(ptok_path), True)
         t_td = (
             tokendagger.Encoding(  # type: ignore[name-defined]
@@ -334,21 +377,22 @@ def main() -> int:
         enc_ptr = ctypes.c_void_p()
         assert lib.ptok_encoder_create(vocab_ptr, ctypes.byref(enc_ptr)) == 0
 
-        print(f"=== 3. {enc_name} Multi-Engine Single-Thread Throughput (MiB/s) ===")
+        print(f"=== 3A. {enc_name} 8-Engine Cold-Cache / Per-Call Throughput (MiB/s) ===")
         hdr = (
             f"{'Workload':35} | {'HF':>5} | {'tiktoken':>8} | {'TDagger':>7} | {'rs-bpe':>7} | "
-            f"{'splintr':>7} | {'quicktok':>8} | {'ptok Py':>8} | {'ptok Buf(C)':>11}"
+            f"{'splintr':>7} | {'quicktok':>8} | {'giga(c=0)':>9} | {'ptok Py':>8} | {'ptok 1T(C)':>10}"
         )
         print(hdr)
         print("-" * len(hdr))
 
         core = enc._core_bpe
         empty_special: set[str] = set()
+        warm_mt_rows: list[str] = []
 
         for label, text, iters in corpora:
             raw_bytes = text.encode("utf-8")
             n_bytes = len(raw_bytes)
-            out_cap = n_bytes + 16
+            out_cap = n_bytes + 64
             tok_arr = (ctypes.c_uint32 * out_cap)()
             dec_arr = (ctypes.c_uint8 * out_cap)()
             out_len = ctypes.c_size_t()
@@ -356,19 +400,29 @@ def main() -> int:
             exp_ids = enc.encode_ordinary(text)
             n_toks = len(exp_ids)
 
-            # Verify exact token-for-token equivalence on all tiktoken-exact engines!
+            # Verify exact token-for-token equivalence across all tiktoken-exact engines!
             assert t_rs.encode(text) == exp_ids, f"rs-bpe mismatch on {label}"
             assert t_sp.encode_ordinary(text) == exp_ids, f"splintr mismatch on {label}"
             assert t_qt.encode_ordinary(text) == exp_ids, f"quicktok mismatch on {label}"
+            assert t_gt.encode(text).tolist() == exp_ids, f"gigatoken mismatch on {label}"
             assert t_pt.encode_ordinary_cold(text) == exp_ids, f"pulsetok cold mismatch on {label}"
             assert t_pt.encode_ordinary(text) == exp_ids, f"pulsetok warm mismatch on {label}"
+            assert t_pt.encode_ordinary_parallel(text, 8) == exp_ids, f"pulsetok parallel mismatch on {label}"
             assert t_pt.decode_bytes(exp_ids) == raw_bytes, f"pulsetok py decode mismatch on {label}"
             if t_td is not None:
                 assert t_td.encode_ordinary(text) == exp_ids, f"tokendagger mismatch on {label}"
 
             lib.ptok_encoder_clear_cache(enc_ptr)
             assert (
-                lib.ptok_encode_ordinary_reuse(enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)) == 0
+                lib.ptok_encode_ordinary_reuse(enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len))
+                == 0
+                and list(tok_arr[: out_len.value]) == exp_ids
+            )
+            assert (
+                lib.ptok_encode_ordinary_parallel(
+                    vocab_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
+                )
+                == 0
                 and list(tok_arr[: out_len.value]) == exp_ids
             )
             assert (
@@ -379,7 +433,7 @@ def main() -> int:
             hf_ids = hf_tok.encode(text, add_special_tokens=False).ids
             hf_exact = hf_ids == exp_ids
 
-            # Measure Python str -> list[int] across all engines (clearing BPE word caches per call!)
+            # 1. Cold-cache measurements
             hf_mbs = median_mbs(
                 n_bytes,
                 max(2, iters // 3),
@@ -401,8 +455,21 @@ def main() -> int:
 
             qt_py_mbs = median_mbs(n_bytes, iters, lambda: t_qt.encode_ordinary(text))
 
+            # Gigatoken cold (fresh Tokenizer with max_cache_bytes=0) & warm (512 MiB persistent worker cache)
+            gt.set_max_cache_bytes(0)
+            t_gt_cold = gt.Tokenizer.from_tiktoken(
+                str(raw_tiktoken), pretokenizer=gt_pretok, special_tokens=enc._special_tokens
+            )
+            gt_nocache_u32_mbs = median_mbs(n_bytes, max(3, iters // 2), lambda: t_gt_cold.encode(text))
+            del t_gt_cold
+            gt.set_max_cache_bytes(default_gt_cache)
+            _ = t_gt.encode(text)  # populate Gigatoken persistent worker-local cache
+            gt_warm_u32_mbs = median_mbs(n_bytes, iters, lambda: t_gt.encode(text))
+            gt_warm_list_mbs = median_mbs(n_bytes, iters, lambda: t_gt.encode(text).tolist())
+
             pt_py_cold_mbs = median_mbs(n_bytes, iters, lambda: t_pt.encode_ordinary_cold(text))
             pt_py_warm_mbs = median_mbs(n_bytes, iters, lambda: t_pt.encode_ordinary(text))
+            pt_py_par_mbs = median_mbs(n_bytes, iters, lambda: t_pt.encode_ordinary_parallel(text, 8))
 
             def c_buf_cold() -> int:
                 lib.ptok_encoder_clear_cache(enc_ptr)
@@ -418,11 +485,20 @@ def main() -> int:
                     enc_ptr, raw_bytes, n_bytes, tok_arr, out_cap, ctypes.byref(out_len)
                 ),
             )
+            pt_buf_par_mbs = median_mbs(
+                n_bytes,
+                iters,
+                lambda: lib.ptok_encode_ordinary_parallel(
+                    vocab_ptr, raw_bytes, n_bytes, 8, tok_arr, out_cap, ctypes.byref(out_len)
+                ),
+            )
 
-            # Decode throughput (Python list[int] -> bytes & C buffer -> bytes)
+            # Decode throughput
+            gt_arr = t_gt.encode(text)
             tik_dec_mbs = median_mbs(n_bytes, iters, lambda: core.decode_bytes(exp_ids))
             qt_dec_mbs = median_mbs(n_bytes, iters, lambda: t_qt.decode_bytes(exp_ids))
             sp_dec_mbs = median_mbs(n_bytes, iters, lambda: t_sp.decode_bytes(exp_ids))
+            gt_dec_mbs = median_mbs(n_bytes, iters, lambda: t_gt.decode(gt_arr))
             pt_py_dec_mbs = median_mbs(n_bytes, iters, lambda: t_pt.decode_bytes(exp_ids))
             pt_buf_dec_mbs = median_mbs(
                 n_bytes,
@@ -433,7 +509,12 @@ def main() -> int:
             td_cell = f"{td_py_mbs:7.1f}" if td_py_mbs is not None else f"{'N/A':>7}"
             print(
                 f"{label:35} | {hf_mbs:5.1f} | {tik_py_mbs:8.1f} | {td_cell} | {rs_py_mbs:7.1f} | "
-                f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | {pt_py_cold_mbs:8.1f} | {pt_buf_cold_mbs:11.1f}"
+                f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | {gt_nocache_u32_mbs:9.1f} | "
+                f"{pt_py_cold_mbs:8.1f} | {pt_buf_cold_mbs:10.1f}"
+            )
+            warm_mt_rows.append(
+                f"{label:35} | {tik_buf_mbs:8.1f} | {sp_warm_mbs:8.1f} | {gt_warm_list_mbs:9.1f} | "
+                f"{gt_warm_u32_mbs:10.1f} | {pt_buf_warm_mbs:10.1f} | {pt_py_par_mbs:9.1f} | {pt_buf_par_mbs:10.1f}"
             )
 
             report["workloads"].append(  # type: ignore[attr-defined]
@@ -452,22 +533,119 @@ def main() -> int:
                     "splintr_py_warm_mbs": round(sp_warm_mbs, 2),
                     "splintr_raw_warm_mbs": round(sp_raw_mbs, 2),
                     "quicktok_py_mbs": round(qt_py_mbs, 2),
+                    "gigatoken_nocache_u32_mbs": round(gt_nocache_u32_mbs, 2),
+                    "gigatoken_warm_u32_mbs": round(gt_warm_u32_mbs, 2),
+                    "gigatoken_warm_list_mbs": round(gt_warm_list_mbs, 2),
                     "pulsetok_py_cold_mbs": round(pt_py_cold_mbs, 2),
                     "pulsetok_py_warm_mbs": round(pt_py_warm_mbs, 2),
+                    "pulsetok_py_parallel_8t_mbs": round(pt_py_par_mbs, 2),
                     "pulsetok_c_buf_cold_mbs": round(pt_buf_cold_mbs, 2),
                     "pulsetok_c_buf_warm_mbs": round(pt_buf_warm_mbs, 2),
+                    "pulsetok_c_buf_parallel_8t_mbs": round(pt_buf_par_mbs, 2),
                     "decode_tiktoken_py_mbs": round(tik_dec_mbs, 2),
                     "decode_quicktok_py_mbs": round(qt_dec_mbs, 2),
                     "decode_splintr_py_mbs": round(sp_dec_mbs, 2),
+                    "decode_gigatoken_u32_mbs": round(gt_dec_mbs, 2),
                     "decode_pulsetok_py_mbs": round(pt_py_dec_mbs, 2),
                     "decode_pulsetok_c_buf_mbs": round(pt_buf_dec_mbs, 2),
                 }
             )
         print()
+        print(f"=== 3B. {enc_name} Warm-Cache & Multi-Thread Peak Throughput (MiB/s) ===")
+        whdr = (
+            f"{'Workload':35} | {'tik(buf)':>8} | {'spl(wrm)':>8} | {'giga(lst)':>9} | "
+            f"{'giga(u32)':>10} | {'ptok 1T(w)':>10} | {'ptok 8TPy':>9} | {'ptok 8T(C)':>10}"
+        )
+        print(whdr)
+        print("-" * len(whdr))
+        for r in warm_mt_rows:
+            print(r)
+        print()
+
         lib.ptok_encoder_free(enc_ptr)
         lib.ptok_vocab_free(vocab_ptr)
 
-    n_engines = 7 if HAS_TOKENDAGGER else 6
+    # Section 4: Phase 2 (`tokenizer.json` BPE) & Phase 3 (`SentencePiece Unigram`) throughput
+    print("=== 4. Phase 2 (HF tokenizer.json BPE) & Phase 3 (SentencePiece Unigram) Throughput (MiB/s) ===")
+    phdr = (
+        f"{'HF Model / Workload':42} | {'HF(cold)':>8} | {'HF(warm)':>8} | "
+        f"{'ptok Py':>8} | {'ptok 1T(C)':>10} | {'ptok 8T(C)':>10}"
+    )
+    print(phdr)
+    print("-" * len(phdr))
+
+    hf_models_dict = dict(build_hf_test_models())
+    hf_bench_targets = [
+        ("Qwen2 ByteLevel BPE", "hf_qwen2_bpe"),
+        ("Metaspace + <0xXX> BPE", "hf_metaspace_bytefallback_bpe"),
+        ("Unigram Viterbi + <0xXX>", "hf_unigram_bytefallback"),
+    ]
+    prose_1m = corpora[0][1]
+    ja_1m = corpora[2][1]
+
+    for mlabel, mkey in hf_bench_targets:
+        jstr = hf_models_dict[mkey]
+        jpath = VOCAB_DIR / f"{mkey}.json"
+        ppath = VOCAB_DIR / f"{mkey}.ptok"
+        jpath.write_text(jstr, encoding="utf-8")
+        subprocess.run([str(CLI), "compile-hf", str(jpath), str(ppath)], check=True)
+
+        hf_t = HFTokenizer.from_str(jstr)
+        pt_t = _pulsetok_pyext.Encoder(str(ppath), True)
+        v_ptr = ctypes.c_void_p()
+        e_ptr = ctypes.c_void_p()
+        assert lib.ptok_vocab_mmap_image_file(str(ppath).encode(), True, ctypes.byref(v_ptr)) == 0
+        assert lib.ptok_encoder_create(v_ptr, ctypes.byref(e_ptr)) == 0
+
+        for wshort, text in [("Prose 1MiB", prose_1m), ("JA+Emoji 1MiB", ja_1m)]:
+            raw_b = text.encode("utf-8")
+            nb = len(raw_b)
+            ocap = nb * 3 + 64
+            t_arr = (ctypes.c_uint32 * ocap)()
+            o_len = ctypes.c_size_t()
+
+            exp_hf = hf_t.encode(text, add_special_tokens=False).ids
+            assert pt_t.encode_ordinary_cold(text) == exp_hf, f"{mkey} cold mismatch"
+            assert pt_t.encode_ordinary_parallel(text, 8) == exp_hf, f"{mkey} parallel mismatch"
+
+            def hf_cold_call():
+                if hasattr(hf_t.model, "_clear_cache"):
+                    hf_t.model._clear_cache()
+                return hf_t.encode(text, add_special_tokens=False).ids
+
+            hf_cold = median_mbs(nb, 4, hf_cold_call)
+            hf_warm = median_mbs(nb, 6, lambda: hf_t.encode(text, add_special_tokens=False).ids)
+            pt_py = median_mbs(nb, 8, lambda: pt_t.encode_ordinary(text))
+            pt_1t = median_mbs(
+                nb,
+                10,
+                lambda: lib.ptok_encode_ordinary_reuse(e_ptr, raw_b, nb, t_arr, ocap, ctypes.byref(o_len)),
+            )
+            pt_8t = median_mbs(
+                nb,
+                10,
+                lambda: lib.ptok_encode_ordinary_parallel(v_ptr, raw_b, nb, 8, t_arr, ocap, ctypes.byref(o_len)),
+            )
+            row_name = f"{mlabel} / {wshort}"
+            print(f"{row_name:42} | {hf_cold:8.1f} | {hf_warm:8.1f} | {pt_py:8.1f} | {pt_1t:10.1f} | {pt_8t:10.1f}")
+            report["phase2_phase3_hf_workloads"].append(  # type: ignore[attr-defined]
+                {
+                    "model": mlabel,
+                    "workload": wshort,
+                    "bytes": nb,
+                    "tokens": len(exp_hf),
+                    "hf_cold_py_mbs": round(hf_cold, 2),
+                    "hf_warm_py_mbs": round(hf_warm, 2),
+                    "pulsetok_py_warm_mbs": round(pt_py, 2),
+                    "pulsetok_c_1t_warm_mbs": round(pt_1t, 2),
+                    "pulsetok_c_8t_parallel_mbs": round(pt_8t, 2),
+                }
+            )
+        lib.ptok_encoder_free(e_ptr)
+        lib.ptok_vocab_free(v_ptr)
+    print()
+
+    n_engines = 8 if HAS_TOKENDAGGER else 7
     out_json = BUILD_DIR / "bench_results.json"
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Saved full {n_engines}-engine benchmark JSON to {out_json}")

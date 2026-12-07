@@ -16,6 +16,8 @@ mkdir -p build
   native/src/ptok_utf8_ucat.c \
   native/src/ptok_pretok.c \
   native/src/ptok_vocab.c \
+  native/src/ptok_unigram.c \
+  native/src/ptok_hf_json.c \
   native/src/ptok_bpe.c \
   tools/pulsetok_pyext.c \
   -o "build/_pulsetok_pyext${EXTSUF}"
@@ -46,8 +48,10 @@ fi
 
 uv run --python "$PY_VER" --no-build \
   --with tiktoken==0.14.0 \
+  --with gigatoken==0.11.0 \
   --with rs-bpe==0.1.0 \
   --with splintr-rs==0.22.2 \
   --with quicktok-v1==0.4.0 \
   --with tokenizers==0.23.3 \
+  --with regex \
   python3 tools/bench_compare.py

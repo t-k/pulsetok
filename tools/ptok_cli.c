@@ -61,6 +61,22 @@ static int cmd_compile(const char *preset, const char *tiktoken_path, const char
   return 0;
 }
 
+static int cmd_compile_hf(const char *hf_json_path, const char *out_ptok_path) {
+  ptok_vocab_t *v = NULL;
+  ptok_status_t st = ptok_vocab_load_hf_json_file(hf_json_path, &v);
+  if (st != PTOK_OK) {
+    fprintf(stderr, "Failed to load HF JSON %s (status=%d)\n", hf_json_path, (int)st);
+    return 1;
+  }
+  st = ptok_vocab_save_image_file(v, out_ptok_path);
+  ptok_vocab_free(v);
+  if (st != PTOK_OK) {
+    fprintf(stderr, "Failed to write %s (status=%d)\n", out_ptok_path, (int)st);
+    return 1;
+  }
+  return 0;
+}
+
 /* Batch differential driver: reads `<mode>\t<hex_bytes>\n` from stdin and writes:
    - `OK\t<id0,id1,...>\n` (after also checking byte-exact decode roundtrip!)
    - `PRETOK\t<len0,len1,...>\n`
@@ -126,6 +142,8 @@ static int cmd_diff_batch(const char *ptok_path) {
     ptok_status_t st = PTOK_OK;
     if (strcmp(mode, "ordinary") == 0) {
       st = ptok_encode_ordinary_reuse(enc, in_bytes, in_len, tok_buf, 262144U, &n_toks);
+    } else if (strcmp(mode, "parallel") == 0) {
+      st = ptok_encode_ordinary_parallel(v, in_bytes, in_len, 4U, tok_buf, 262144U, &n_toks);
     } else if (strcmp(mode, "single_piece") == 0) {
       st = ptok_encode_single_piece(v, in_bytes, in_len, tok_buf, 262144U, &n_toks);
     } else if (strcmp(mode, "disallow_all") == 0) {
@@ -147,8 +165,13 @@ static int cmd_diff_batch(const char *ptok_path) {
       printf("ERR\t%d\t%zu\n", (int)st, err_off);
     } else {
       size_t dec_len = 0U;
-      ptok_status_t dst = ptok_decode_bytes(v, tok_buf, n_toks, dec_buf, 262144U, &dec_len);
-      if (dst != PTOK_OK || dec_len != in_len || (in_len > 0U && memcmp(dec_buf, in_bytes, in_len) != 0)) {
+      ptok_profile_t prof = ptok_vocab_profile(v);
+      bool check_exact_rt = (ptok_vocab_model_kind(v) == PTOK_MODEL_BPE_BYTES);
+      ptok_status_t dst = (prof == PTOK_PROFILE_METASPACE_SPLIT || prof == PTOK_PROFILE_METASPACE_NOSPLIT)
+        ? ptok_decode_text(v, tok_buf, n_toks, dec_buf, 262144U, &dec_len)
+        : ptok_decode_bytes(v, tok_buf, n_toks, dec_buf, 262144U, &dec_len);
+      if (dst != PTOK_OK ||
+          (check_exact_rt && (dec_len != in_len || (in_len > 0U && memcmp(dec_buf, in_bytes, in_len) != 0)))) {
         fprintf(stderr, "ROUNDTRIP FAILURE on len=%zu\n", in_len);
         return 2;
       }
@@ -230,18 +253,27 @@ static int cmd_bench(const char *ptok_path, const char *corpus_path, int iters) 
   }
   uint64_t dec_ns = monotonic_ns() - t2;
 
+  size_t par_toks = 0U;
+  uint64_t t3 = monotonic_ns();
+  for (int i = 0; i < iters; i++) {
+    if (ptok_encode_ordinary_parallel(v, corpus, clen, 0U, toks, clen + 16U, &par_toks) != PTOK_OK) return 1;
+  }
+  uint64_t enc_par_ns = monotonic_ns() - t3;
+
   double total_mb = ((double)clen * (double)iters) / (1024.0 * 1024.0);
   printf("{\"bytes\":%zu,\"tokens\":%zu,\"iters\":%d,"
          "\"mmap_us\":%.2f,\"mmap_crc_us\":%.2f,"
-         "\"encode_ordinary_mbs\":%.2f,\"encode_safe_mbs\":%.2f,\"decode_mbs\":%.2f,"
-         "\"encode_ordinary_ms\":%.3f,\"encode_safe_ms\":%.3f,\"decode_ms\":%.3f}\n",
+         "\"encode_ordinary_mbs\":%.2f,\"encode_parallel_mbs\":%.2f,\"encode_safe_mbs\":%.2f,\"decode_mbs\":%.2f,"
+         "\"encode_ordinary_ms\":%.3f,\"encode_parallel_ms\":%.3f,\"encode_safe_ms\":%.3f,\"decode_ms\":%.3f}\n",
          clen, n_toks, iters,
          (double)mmap_ns / 1000.0,
          (double)mmap_crc_ns / 1000.0,
          total_mb / ((double)enc_ord_ns / 1e9),
+         total_mb / ((double)enc_par_ns / 1e9),
          total_mb / ((double)enc_safe_ns / 1e9),
          total_mb / ((double)dec_ns / 1e9),
          (double)enc_ord_ns / (1e6 * (double)iters),
+         (double)enc_par_ns / (1e6 * (double)iters),
          (double)enc_safe_ns / (1e6 * (double)iters),
          (double)dec_ns / (1e6 * (double)iters));
 
@@ -257,6 +289,9 @@ int main(int argc, char **argv) {
   if (argc == 5 && strcmp(argv[1], "compile") == 0) {
     return cmd_compile(argv[2], argv[3], argv[4]);
   }
+  if (argc == 4 && strcmp(argv[1], "compile-hf") == 0) {
+    return cmd_compile_hf(argv[2], argv[3]);
+  }
   if (argc == 3 && strcmp(argv[1], "diff-batch") == 0) {
     return cmd_diff_batch(argv[2]);
   }
@@ -266,8 +301,9 @@ int main(int argc, char **argv) {
   fprintf(stderr,
           "Usage:\n"
           "  %s compile <preset> <in.tiktoken> <out.ptok>\n"
+          "  %s compile-hf <in.tokenizer.json> <out.ptok>\n"
           "  %s diff-batch <vocab.ptok>\n"
           "  %s bench <vocab.ptok> <corpus_file> <iters>\n",
-          argv[0], argv[0], argv[0]);
+          argv[0], argv[0], argv[0], argv[0]);
   return 1;
 }

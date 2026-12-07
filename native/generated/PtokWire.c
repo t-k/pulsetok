@@ -19,13 +19,80 @@ bool PtokWire_ptok_check_magic8(uint8_t *hdr, uint32_t size)
     uint8_t ver = hdr[4U];
     uint8_t prof = hdr[5U];
     uint8_t hexp = hdr[6U];
-    uint8_t rsv = hdr[7U];
-    return
-      b0 == 80U && b1 == 84U && b2 == 79U && b3 == 75U && ver == 1U && prof >= 1U && prof <= 3U &&
-        hexp >= 9U
-      && hexp <= 22U
-      && rsv == 0U;
+    uint8_t flg = hdr[7U];
+    bool magic_ok = b0 == 80U && b1 == 84U && b2 == 79U && b3 == 75U && hexp >= 9U && hexp <= 22U;
+    if (!magic_ok)
+      return false;
+    else if (ver == 1U)
+      return prof >= 1U && prof <= 3U && flg == 0U;
+    else if (ver == 2U)
+    {
+      uint8_t mkind = ((uint32_t)flg / 2U & 0xFFU) % 4U;
+      uint8_t mprep = (uint32_t)flg / 8U;
+      return prof >= 1U && prof <= 7U && mkind <= 2U && mprep <= 2U;
+    }
+    else
+      return false;
   }
+}
+
+uint8_t PtokWire_hex_upper_decode_byte(uint8_t c)
+{
+  return
+    c >= 48U && c <= 57U ? (uint32_t)c - 48U
+                         : c >= 65U && c <= 70U ? (uint32_t)c - 55U : 255U;
+}
+
+bool PtokWire_parse_hex_byte_token(uint8_t *buf, uint32_t size, uint8_t *out_byte)
+{
+  if (!(size == 6U))
+  {
+    *out_byte = 0U;
+    return false;
+  }
+  else
+  {
+    uint8_t c0 = buf[0U];
+    uint8_t c1 = buf[1U];
+    uint8_t c2 = buf[2U];
+    uint8_t __anf0 = buf[3U];
+    uint8_t hi = PtokWire_hex_upper_decode_byte(__anf0);
+    uint8_t __anf01 = buf[4U];
+    uint8_t lo = PtokWire_hex_upper_decode_byte(__anf01);
+    uint8_t c5 = buf[5U];
+    if (c0 == 60U && c1 == 48U && c2 == 120U && c5 == 62U && !(hi == 255U) && !(lo == 255U))
+    {
+      *out_byte = (uint32_t)hi * 16U + (uint32_t)lo;
+      return true;
+    }
+    else
+    {
+      *out_byte = 0U;
+      return false;
+    }
+  }
+}
+
+uint32_t PtokWire_gpt2_cp_to_byte(uint32_t cp)
+{
+  return
+    cp < 33U ? 256U
+             : cp <= 126U ? cp
+                          : cp < 161U ? 256U
+                                      : cp == 173U ? 256U
+                                                   : cp <= 255U ? cp
+                                                                : cp <= 288U ? cp - 256U
+                                                                             : cp <= 322U ? cp -
+                                                                                            162U
+                                                                                          : cp ==
+                                                                                            323U ? 173U
+                                                                                                 : 256U;
+}
+
+uint32_t PtokWire_gpt2_byte_to_cp(uint8_t b)
+{
+  uint32_t w = (uint32_t)b;
+  return b <= 32U ? 256U + w : b <= 126U ? w : b <= 160U ? 162U + w : b == 173U ? 323U : w;
 }
 
 bool

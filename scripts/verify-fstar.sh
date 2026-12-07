@@ -25,7 +25,7 @@ mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-for module in PtokBpeSpec PtokWire; do
+for module in PtokBpeSpec PtokHfUnigramSpec PtokWire; do
   echo "[fstar] Verifying proof/fstar/$module.fst ..."
   # shellcheck disable=SC2086
   "$fstar" --report_assumes error --z3rlimit 30 --warn_error -288 \
@@ -79,4 +79,4 @@ extract_bundle() {
 }
 
 extract_bundle "PtokWire" "proof/fstar/PtokWire.fst" "native/generated" \
-  utf8_decode_step b64std_decode_byte slice_memeq ptok_check_magic8
+  utf8_decode_step b64std_decode_byte slice_memeq gpt2_byte_to_cp gpt2_cp_to_byte parse_hex_byte_token ptok_check_magic8

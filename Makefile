@@ -5,7 +5,7 @@ CFLAGS ?= -std=c11 -O3 -flto -Wall -Wextra -Werror
 CPPFLAGS ?= -Inative/runtime -Inative/include -Inative/generated -Inative/src
 
 GEN_SRCS := native/generated/PtokWire.c
-CORE_SRCS := native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_vocab.c native/src/ptok_bpe.c
+CORE_SRCS := native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c
 LIB_SRCS := $(GEN_SRCS) $(CORE_SRCS)
 
 .PHONY: all build test diff-test bench verify-ucat verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean

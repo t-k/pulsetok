@@ -11,6 +11,14 @@
 
 bool PtokWire_ptok_check_magic8(uint8_t *hdr, uint32_t size);
 
+uint8_t PtokWire_hex_upper_decode_byte(uint8_t c);
+
+bool PtokWire_parse_hex_byte_token(uint8_t *buf, uint32_t size, uint8_t *out_byte);
+
+uint32_t PtokWire_gpt2_cp_to_byte(uint32_t cp);
+
+uint32_t PtokWire_gpt2_byte_to_cp(uint8_t b);
+
 bool
 PtokWire_slice_memeq_step(
   uint8_t *a0,

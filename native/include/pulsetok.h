@@ -13,8 +13,8 @@ extern "C" {
 #define PTOK_MAX_INPUT_BYTES (268435456U)
 /* Maximum byte length of a single vocabulary token */
 #define PTOK_MAX_TOKEN_BYTES (4096U)
-/* Maximum special tokens per vocabulary handle */
-#define PTOK_MAX_SPECIAL_TOKENS (64U)
+/* Maximum special tokens per vocabulary handle (covers Llama-3 256+ and Qwen 150+ specials) */
+#define PTOK_MAX_SPECIAL_TOKENS (1024U)
 /* Sentinel rank representing an unmergeable/absent token */
 #define PTOK_RANK_NONE (0xFFFFFFFFU)
 
@@ -32,8 +32,24 @@ typedef enum ptok_status {
 typedef enum ptok_profile {
   PTOK_PROFILE_R50K = 1,
   PTOK_PROFILE_CL100K = 2,
-  PTOK_PROFILE_O200K = 3
+  PTOK_PROFILE_O200K = 3,
+  PTOK_PROFILE_QWEN2 = 4,
+  PTOK_PROFILE_METASPACE_SPLIT = 5,
+  PTOK_PROFILE_METASPACE_NOSPLIT = 6,
+  PTOK_PROFILE_RAW = 7
 } ptok_profile_t;
+
+typedef enum ptok_model_kind {
+  PTOK_MODEL_BPE_BYTES = 0, /* tiktoken-style Byte-Level BPE (`merge_rank == token_id`) */
+  PTOK_MODEL_BPE_PAIRS = 1, /* HuggingFace `tokenizer.json` BPE with explicit `(left_id, right_id)` merges */
+  PTOK_MODEL_UNIGRAM = 2    /* SentencePiece / HuggingFace `tokenizer.json` Unigram Viterbi DP */
+} ptok_model_kind_t;
+
+typedef enum ptok_metaspace_prepend {
+  PTOK_METASPACE_NONE = 0,
+  PTOK_METASPACE_ALWAYS = 1,
+  PTOK_METASPACE_FIRST = 2
+} ptok_metaspace_prepend_t;
 
 typedef enum ptok_special_mode {
   PTOK_SPECIAL_DISALLOW_ALL = 0,
@@ -61,8 +77,8 @@ typedef struct ptok_special_def {
 
 typedef struct ptok_encode_opts {
   ptok_special_mode_t special_mode;
-  uint64_t allowed_mask;     /* Bit i enables specials[i] when special_mode == ALLOW_MASK */
-  uint64_t disallowed_mask;  /* Bit i rejects specials[i] (0 means complement of allowed_mask) */
+  uint64_t allowed_mask;     /* Bit i enables specials[i] (i < 64) when special_mode == ALLOW_MASK */
+  uint64_t disallowed_mask;  /* Bit i rejects specials[i] (i < 64) when use_custom_disallowed_mask */
   bool use_custom_disallowed_mask;
 } ptok_encode_opts_t;
 
@@ -98,7 +114,21 @@ ptok_status_t ptok_vocab_load_tiktoken_file(
   ptok_vocab_t **out_vocab
 );
 
-/* Zero-copy precompiled `PTOK` v1 binary image serialization & mmap loading */
+/* Phase 2 & 3: Load HuggingFace `tokenizer.json` directly in pure C11 (supports `ByteLevel` BPE
+   for GPT-2 / Llama 3 / Qwen 2.5–3 / DeepSeek, `Metaspace` + `<0xXX>` `byte_fallback` BPE for
+   Llama 2 / Mistral / Gemma, and `Unigram` Viterbi DP models). */
+ptok_status_t ptok_vocab_load_hf_json_mem(
+  const uint8_t *json_bytes,
+  size_t json_len,
+  ptok_vocab_t **out_vocab
+);
+
+ptok_status_t ptok_vocab_load_hf_json_file(
+  const char *path,
+  ptok_vocab_t **out_vocab
+);
+
+/* Zero-copy precompiled `PTOK` v1/v2 binary image serialization & mmap loading */
 ptok_status_t ptok_vocab_save_image_mem(
   const ptok_vocab_t *vocab,
   uint8_t **out_buf,
@@ -129,6 +159,7 @@ uint32_t ptok_vocab_max_token_id(const ptok_vocab_t *vocab);
 size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab);
 size_t ptok_vocab_special_count(const ptok_vocab_t *vocab);
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
+ptok_model_kind_t ptok_vocab_model_kind(const ptok_vocab_t *vocab);
 
 /* Reusable zero-allocation scratch & direct-mapped piece-cache encoder context */
 ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **out_enc);
@@ -149,6 +180,18 @@ ptok_status_t ptok_encode_ordinary_reuse(
   ptok_encoder_t *enc,
   const uint8_t *text,
   size_t text_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len
+);
+
+/* Phase 3: Multi-threaded ordinary encoding using verified independent `\n` + ASCII-alpha split
+   points (produces bit-for-bit identical token IDs to single-thread `ptok_encode_ordinary`). */
+ptok_status_t ptok_encode_ordinary_parallel(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  size_t n_threads,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *out_len
@@ -207,6 +250,17 @@ ptok_status_t ptok_decode_single_token(
 );
 
 ptok_status_t ptok_decode_bytes(
+  const ptok_vocab_t *vocab,
+  const uint32_t *tokens,
+  size_t n_tokens,
+  uint8_t *out_bytes,
+  size_t out_cap,
+  size_t *out_len
+);
+
+/* Decode tokens including Metaspace (`▁` -> `' '` and leading space strip when configured);
+   identical to `ptok_decode_bytes` for non-Metaspace vocabularies. */
+ptok_status_t ptok_decode_text(
   const ptok_vocab_t *vocab,
   const uint32_t *tokens,
   size_t n_tokens,

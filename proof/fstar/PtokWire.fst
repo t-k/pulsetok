@@ -344,17 +344,191 @@ fn slice_memeq
   slice_memeq_step a b off_a off_b len 0ul
 }
 
-(* --- 4. Zero-Copy `PTOK` v1 Binary Header Magic & Parameter Validator --- *)
+(* --- 4. Phase 2: GPT-2 `ByteLevel` 256-Byte <-> Unicode Bijection & `<0xXX>` Token Codec --- *)
+
+let spec_gpt2_byte_to_cp (b:nat{b < 256}) : cp:nat{cp >= 33 /\ cp <= 323} =
+  if b <= 32 then 256 + b
+  else if b <= 126 then b
+  else if b <= 160 then 162 + b
+  else if b = 173 then 323
+  else b
+
+let spec_gpt2_cp_to_byte (cp:nat) : v:nat{v <= 256} =
+  if cp < 33 then 256
+  else if cp <= 126 then cp
+  else if cp < 161 then 256
+  else if cp = 173 then 256
+  else if cp <= 255 then cp
+  else if cp <= 288 then cp - 256
+  else if cp <= 322 then cp - 162
+  else if cp = 323 then 173
+  else 256
+
+let lemma_gpt2_wire_bijection (b:nat{b < 256})
+  : Lemma (ensures spec_gpt2_cp_to_byte (spec_gpt2_byte_to_cp b) == b)
+  = ()
+
+let lemma_gpt2_wire_canonical (cp:nat)
+  : Lemma (ensures (
+      let b = spec_gpt2_cp_to_byte cp in
+      b < 256 ==> spec_gpt2_byte_to_cp b == cp))
+  = ()
+
+fn gpt2_byte_to_cp
+  (b:U8.t)
+  requires emp
+  returns out:U32.t
+  ensures pure (U32.v out == spec_gpt2_byte_to_cp (U8.v b))
+{
+  let w = FStar.Int.Cast.uint8_to_uint32 b;
+  if (U8.lte b 32uy) {
+    U32.add 256ul w
+  } else if (U8.lte b 126uy) {
+    w
+  } else if (U8.lte b 160uy) {
+    U32.add 162ul w
+  } else if (b = 173uy) {
+    323ul
+  } else {
+    w
+  }
+}
+
+fn gpt2_cp_to_byte
+  (cp:U32.t)
+  requires emp
+  returns out:U32.t
+  ensures pure (U32.v out == spec_gpt2_cp_to_byte (U32.v cp))
+{
+  if (U32.lt cp 33ul) {
+    256ul
+  } else if (U32.lte cp 126ul) {
+    cp
+  } else if (U32.lt cp 161ul) {
+    256ul
+  } else if (cp = 173ul) {
+    256ul
+  } else if (U32.lte cp 255ul) {
+    cp
+  } else if (U32.lte cp 288ul) {
+    U32.sub cp 256ul
+  } else if (U32.lte cp 322ul) {
+    U32.sub cp 162ul
+  } else if (cp = 323ul) {
+    173ul
+  } else {
+    256ul
+  }
+}
+
+let spec_hex_upper_enc (v:nat{v < 16}) : c:nat{c < 128} =
+  if v < 10 then 48 + v else 55 + v
+
+let spec_hex_upper_dec (c:nat{c < 256}) : v:nat{v < 16 \/ v == 255} =
+  if c >= 48 && c <= 57 then c - 48
+  else if c >= 65 && c <= 70 then c - 55
+  else 255
+
+let lemma_hex_upper_bijection (v:nat{v < 16})
+  : Lemma (ensures spec_hex_upper_dec (spec_hex_upper_enc v) == v)
+  = ()
+
+let lemma_hex_upper_canonical (c:nat{c < 256})
+  : Lemma (ensures (
+      let v = spec_hex_upper_dec c in
+      v < 16 ==> spec_hex_upper_enc v == c))
+  = ()
+
+fn hex_upper_decode_byte
+  (c:U8.t)
+  requires emp
+  returns out:U8.t
+  ensures pure (U8.v out == spec_hex_upper_dec (U8.v c))
+{
+  if (U8.gte c 48uy && U8.lte c 57uy) {
+    U8.sub c 48uy
+  } else if (U8.gte c 65uy && U8.lte c 70uy) {
+    U8.sub c 55uy
+  } else {
+    255uy
+  }
+}
+
+let spec_parse_hex_byte_tok (s:Seq.seq U8.t) : option (b:nat{b < 256}) =
+  if Seq.length s <> 6 then None
+  else
+    let c0 = U8.v (Seq.index s 0) in
+    let c1 = U8.v (Seq.index s 1) in
+    let c2 = U8.v (Seq.index s 2) in
+    let hi = spec_hex_upper_dec (U8.v (Seq.index s 3)) in
+    let lo = spec_hex_upper_dec (U8.v (Seq.index s 4)) in
+    let c5 = U8.v (Seq.index s 5) in
+    if c0 = 60 && c1 = 48 && c2 = 120 && c5 = 62 && hi <> 255 && lo <> 255 then
+      Some (hi * 16 + lo)
+    else
+      None
+
+fn parse_hex_byte_token
+  (buf:array U8.t)
+  (#s:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length s})
+  (out_byte:ref U8.t)
+  (#p:perm)
+  (#old_b:FStar.Ghost.erased U8.t)
+  requires
+    pts_to buf #p s **
+    pts_to out_byte old_b
+  returns ok:bool
+  ensures exists* (bv:U8.t).
+    pts_to buf #p s **
+    pts_to out_byte bv **
+    pure (
+      (ok == false <==> (spec_parse_hex_byte_tok s == None /\ bv == 0uy)) /\
+      (ok == true <==> spec_parse_hex_byte_tok s == Some (U8.v bv)))
+{
+  pts_to_len buf #p #s;
+  if (not (size = 6ul)) {
+    out_byte := 0uy;
+    false
+  } else {
+    let c0 = buf.(0sz);
+    let c1 = buf.(1sz);
+    let c2 = buf.(2sz);
+    let hi = hex_upper_decode_byte (buf.(3sz));
+    let lo = hex_upper_decode_byte (buf.(4sz));
+    let c5 = buf.(5sz);
+    if (c0 = 60uy && c1 = 48uy && c2 = 120uy && c5 = 62uy && not (hi = 255uy) && not (lo = 255uy)) {
+      out_byte := U8.add (U8.mul hi 16uy) lo;
+      true
+    } else {
+      out_byte := 0uy;
+      false
+    }
+  }
+}
+
+(* --- 5. Zero-Copy `PTOK` v1 & v2 Binary Header Magic & Parameter Validator --- *)
+
+(* v2 `flags` byte layout:
+     bit 0     (`f % 2`)       : `has_byte_fallback` (0..1)
+     bits 1..2 (`(f / 2) % 4`) : `model_kind` (0 = BPE_BYTES, 1 = BPE_PAIRS, 2 = UNIGRAM)
+     bits 3..7 (`f / 8`)       : `metaspace_prepend` (0 = NONE, 1 = ALWAYS, 2 = FIRST; forces `f < 24`) *)
+let spec_valid_v2_flags (f:nat{f < 256}) : bool =
+  ((f / 2) % 4) <= 2 &&
+  (f / 8) <= 2
 
 let spec_valid_ptok_header8 (s:Seq.seq U8.t{Seq.length s >= 8}) : bool =
   U8.v (Seq.index s 0) = 80 &&  (* 'P' *)
   U8.v (Seq.index s 1) = 84 &&  (* 'T' *)
   U8.v (Seq.index s 2) = 79 &&  (* 'O' *)
   U8.v (Seq.index s 3) = 75 &&  (* 'K' *)
-  U8.v (Seq.index s 4) = 1 &&   (* format version 1 *)
-  U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 3 && (* profile: 1=r50k, 2=cl100k, 3=o200k *)
-  U8.v (Seq.index s 6) >= 9 && U8.v (Seq.index s 6) <= 22 && (* hash_exp: 512 .. 4,194,304 slots *)
-  U8.v (Seq.index s 7) = 0      (* reserved flags == 0 *)
+  U8.v (Seq.index s 6) >= 9 && U8.v (Seq.index s 6) <= 22 &&
+  ((U8.v (Seq.index s 4) = 1 &&
+    U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 3 &&
+    U8.v (Seq.index s 7) = 0) ||
+   (U8.v (Seq.index s 4) = 2 &&
+    U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 7 &&
+    spec_valid_v2_flags (U8.v (Seq.index s 7))))
 
 fn ptok_check_magic8
   (hdr:array U8.t)
@@ -378,11 +552,21 @@ fn ptok_check_magic8
     let ver = hdr.(4sz);
     let prof = hdr.(5sz);
     let hexp = hdr.(6sz);
-    let rsv = hdr.(7sz);
-    (b0 = 80uy && b1 = 84uy && b2 = 79uy && b3 = 75uy &&
-     ver = 1uy &&
-     U8.gte prof 1uy && U8.lte prof 3uy &&
-     U8.gte hexp 9uy && U8.lte hexp 22uy &&
-     rsv = 0uy)
+    let flg = hdr.(7sz);
+    let magic_ok = (b0 = 80uy && b1 = 84uy && b2 = 79uy && b3 = 75uy &&
+                    U8.gte hexp 9uy && U8.lte hexp 22uy);
+    if (not magic_ok) {
+      false
+    } else if (ver = 1uy) {
+      (U8.gte prof 1uy && U8.lte prof 3uy && flg = 0uy)
+    } else if (ver = 2uy) {
+      let mkind = U8.rem (U8.div flg 2uy) 4uy;
+      let mprep = U8.div flg 8uy;
+      (U8.gte prof 1uy && U8.lte prof 7uy &&
+       U8.lte mkind 2uy &&
+       U8.lte mprep 2uy)
+    } else {
+      false
+    }
   }
 }

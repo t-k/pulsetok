@@ -52,6 +52,26 @@ size_t ptok_ws_resolve_tail(
   _requires(last_crlf_end == 0U || (last_crlf_end > pos && last_crlf_end <= ws_end))
   _ensures(return >= 1U && pos + return <= len);
 
+bool ptok_is_safe_newline_split(_array const uint8_t *text, size_t len, size_t pos)
+  _requires(text._length == len)
+  _ensures(return ==> (pos >= 1U && pos < len));
+
+bool ptok_metaspace_expanded_len(
+  _array const uint8_t *text,
+  size_t len,
+  bool prepend_meta,
+  size_t limit,
+  _out size_t *out_len
+)
+  _requires(text._length == len)
+  _ensures(return ==> (*out_len >= len && *out_len <= limit));
+
+uint8_t ptok_json_hex_nibble(uint8_t c)
+  _ensures(return < 16U || return == 255U);
+
+bool ptok_viterbi_score_better(int64_t cand_micro, int64_t cur_best_micro)
+  _ensures(return <==> (cand_micro > cur_best_micro));
+
 bool ptok_checked_add_bounded(size_t a, size_t b, size_t limit, _out size_t *out)
   _requires(a <= limit)
   _ensures(return ==> (*out == a + b && *out <= limit));
@@ -128,8 +148,55 @@ typedef struct ptok_special_entry {
   uint8_t pad[3];
 } ptok_special_entry_t;
 
+/* Explicit 64-bit `(left_id << 32) | right_id` BPE pair merge hash slot (16 bytes)
+   for HuggingFace `tokenizer.json` BPE (`PTOK_MODEL_BPE_PAIRS`, where `rank != merged_id`) */
+#define PTOK_PAIR_KEY_EMPTY (0xFFFFFFFFFFFFFFFFULL)
+typedef struct ptok_pair_merge_slot {
+  uint64_t pair_key;  /* `((uint64_t)left_id << 32) | right_id`, or `PTOK_PAIR_KEY_EMPTY` */
+  uint32_t rank;      /* Merge priority (`0 .. n_merges - 1`) */
+  uint32_t merged_id; /* Resulting vocabulary token ID */
+} ptok_pair_merge_slot_t;
+
+/* Compact flat array trie node & edge for Phase 3 SentencePiece / HuggingFace Unigram Viterbi DP */
+typedef struct ptok_unigram_node {
+  uint32_t first_edge;
+  uint16_t n_edges;
+  uint16_t has_tok;
+  uint32_t tok_id;
+  uint32_t pad;
+  int64_t score_micro; /* Fixed-point round(log_score * 1e9) + exact double for tie-exactness */
+  double log_score;
+} ptok_unigram_node_t;
+
+typedef struct ptok_unigram_edge {
+  uint32_t child_node;
+  uint8_t byte_val;
+  uint8_t pad[3];
+} ptok_unigram_edge_t;
+
+/* 32-byte v2 extended descriptor placed at offset 64 (inside CRC32C-protected payload) */
+#define PTOK_V2_EXT_HDR_BYTES 32U
+#define PTOK_V2_EXT_FLAG_FUSE_UNK      (1U << 0U)
+#define PTOK_V2_EXT_FLAG_IGNORE_MERGES (1U << 1U)
+#define PTOK_V2_EXT_FLAG_BYTE_LEVEL    (1U << 2U)
+
+typedef struct ptok_v2_ext_hdr {
+  uint32_t pair_merge_exp;
+  uint32_t n_pair_merges;
+  uint32_t unk_id;
+  uint32_t v2_ext_flags;
+  uint32_t n_unigram_nodes;
+  uint32_t n_unigram_edges;
+  uint64_t unk_log_score_bits;
+} ptok_v2_ext_hdr_t;
+
 struct ptok_vocab {
   ptok_profile_t profile;
+  ptok_model_kind_t model_kind;
+  ptok_metaspace_prepend_t metaspace_prepend;
+  bool has_byte_fallback;
+  bool ignore_merges;
+  bool is_byte_level;
   uint32_t n_mergeable;
   uint32_t n_specials;
   uint32_t max_token_id;
@@ -137,13 +204,16 @@ struct ptok_vocab {
   uint32_t hash_cap;
   uint32_t hash_mask;
   uint8_t hash_exp;
+  uint8_t pair_merge_exp;
   bool owns_buffers;
   bool is_mmapped;
   size_t mmap_len;
   void *mmap_addr;
+  const uint8_t *image_base;
+  size_t image_size;
 
-  const uint32_t *byte_to_rank;           /* [256] */
-  const uint32_t *pair2_to_rank;          /* [65536] or NULL under tiny CBMC mode */
+  const uint32_t *byte_to_rank;           /* [256] (`PTOK_RANK_NONE` allowed for non-byte Unigram tokens) */
+  const uint32_t *pair2_to_rank;          /* [65536] or NULL */
   const ptok_hash_slot_t *hash_slots;     /* [hash_cap] */
   const ptok_id_entry_t *id_table;        /* [max_token_id + 1] */
   const ptok_special_entry_t *specials;   /* [n_specials] */
@@ -153,7 +223,26 @@ struct ptok_vocab {
   uint64_t special_first_mask_hi;
   bool has_high_byte_special;
 
-  /* Owned backing allocations when loaded from `.tiktoken` rather than borrowed/mmapped image */
+  /* Phase 2: Explicit `(left_id, right_id) -> (rank, merged_id)` pair merge table (`BPE_PAIRS`) */
+  uint32_t pair_merge_cap;
+  uint32_t pair_merge_mask;
+  uint32_t n_pair_merges;
+  ptok_pair_merge_slot_t *owned_pair_merges;
+  const ptok_pair_merge_slot_t *pair_merges;
+
+  /* Phase 3: Unigram Viterbi DP trie & `<unk>` configuration (`PTOK_MODEL_UNIGRAM`) */
+  uint32_t unk_id;
+  bool fuse_unk;
+  double unk_log_score;
+  int64_t unk_score_micro;
+  uint32_t n_unigram_nodes;
+  uint32_t n_unigram_edges;
+  ptok_unigram_node_t *owned_unigram_nodes;
+  ptok_unigram_edge_t *owned_unigram_edges;
+  const ptok_unigram_node_t *unigram_nodes;
+  const ptok_unigram_edge_t *unigram_edges;
+
+  /* Owned backing allocations when loaded from `.tiktoken` / `tokenizer.json` */
   uint8_t *owned_slab;
 };
 
@@ -185,6 +274,21 @@ typedef struct ptok_piece_cache_slot {
   uint32_t toks[PTOK_PIECE_CACHE_MAX_TOKS];
 } ptok_piece_cache_slot_t;
 
+#ifdef PTOK_CBMC
+#define PTOK_DYN_PAIR_CACHE_CAP 4U
+#else
+#define PTOK_DYN_PAIR_CACHE_CAP 2048U
+#endif
+#define PTOK_DYN_PAIR_CACHE_MASK (PTOK_DYN_PAIR_CACHE_CAP - 1U)
+
+/* Phase 3: L1-resident 32 KiB `(left_id, right_id) -> merged_rank` memoization slot
+   accelerating `bpe_merge_large_heap_into` on heterogeneous >64B pieces without byte re-hashing */
+typedef struct ptok_dyn_pair_cache_slot {
+  uint64_t pair_key;
+  uint32_t rank;
+  uint32_t gen;
+} ptok_dyn_pair_cache_slot_t;
+
 struct ptok_encoder {
   const ptok_vocab_t *vocab;
   size_t scratch_cap_bytes;
@@ -195,13 +299,22 @@ struct ptok_encoder {
   ptok_heap_node_t *heap;
   uint32_t cache_gen;
   ptok_piece_cache_slot_t *piece_cache;
+  uint32_t pair_cache_gen;
+  ptok_dyn_pair_cache_slot_t *pair_cache;
+  /* Phase 3: Reusable Viterbi DP & Metaspace scratch buffers */
+  size_t meta_cap;
+  uint8_t *meta_buf;
+  size_t viterbi_cap;
+  double *viterbi_score;
+  uint32_t *viterbi_prev;
+  uint32_t *viterbi_tok;
 };
 
 /* Fast inline UTF-8 + Unicode category step (ASCII 1-byte fast path + Pulse RFC 3629 fallback) */
 uint8_t ptok_ucat_lookup_scalar(uint32_t cp);
 uint8_t ptok_utf8_cat_step(const uint8_t *buf, size_t len, size_t pos, uint32_t *out_cp, uint8_t *out_cat);
 
-/* Vocabulary lookup helpers */
+/* Vocabulary & pair-merge lookup helpers */
 uint32_t ptok_hash_bytes32(const uint8_t *bytes, size_t len);
 uint32_t ptok_vocab_lookup_bytes(const ptok_vocab_t *vocab, const uint8_t *bytes, size_t len);
 uint32_t ptok_vocab_lookup_bytes_prehashed(
@@ -210,7 +323,85 @@ uint32_t ptok_vocab_lookup_bytes_prehashed(
   size_t len,
   uint32_t h32
 );
+uint32_t ptok_vocab_lookup_surface_prehashed(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t h32
+);
+bool ptok_vocab_lookup_pair_merge(
+  const ptok_vocab_t *vocab,
+  uint32_t left_id,
+  uint32_t right_id,
+  uint32_t *out_rank,
+  uint32_t *out_merged_id
+);
 uint32_t ptok_crc32c_compute(const uint8_t *data, size_t len);
+void populate_special_masks(ptok_vocab_t *v);
+
+/* Raw builder item types shared between `.tiktoken` and HuggingFace `tokenizer.json` loaders */
+typedef struct ptok_build_tok {
+  uint32_t surface_off;
+  uint32_t surface_len;
+  uint32_t decoded_off;
+  uint32_t decoded_len;
+  uint32_t token_id;
+  bool is_byte_fallback_tok;
+  uint8_t fallback_byte;
+} ptok_build_tok_t;
+
+typedef struct ptok_build_spec {
+  uint32_t off;
+  uint32_t len;
+  uint32_t token_id;
+} ptok_build_spec_t;
+
+typedef struct ptok_build_merge {
+  uint32_t left_id;
+  uint32_t right_id;
+  uint32_t rank;
+  uint32_t merged_id;
+} ptok_build_merge_t;
+
+typedef struct ptok_vocab_build_desc {
+  ptok_profile_t profile;
+  ptok_model_kind_t model_kind;
+  ptok_metaspace_prepend_t metaspace_prepend;
+  bool has_byte_fallback;
+  bool ignore_merges;
+  bool is_byte_level;
+  bool fuse_unk;
+  uint32_t unk_id;
+  double unk_log_score;
+  const uint8_t *blob;
+  size_t blob_len;
+  const ptok_build_tok_t *mergeables;
+  size_t n_mergeables;
+  const ptok_build_spec_t *specials;
+  size_t n_specials;
+  const ptok_build_merge_t *merges;
+  size_t n_merges;
+  const ptok_unigram_node_t *unigram_nodes;
+  uint32_t n_unigram_nodes;
+  const ptok_unigram_edge_t *unigram_edges;
+  uint32_t n_unigram_edges;
+} ptok_vocab_build_desc_t;
+
+ptok_status_t ptok_vocab_build_from_desc(
+  const ptok_vocab_build_desc_t *desc,
+  ptok_vocab_t **out_vocab
+);
+
+/* Phase 3: Unigram Viterbi DP encoder entry point */
+ptok_status_t ptok_unigram_encode_piece(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+);
 
 #endif /* !C2PULSE */
 

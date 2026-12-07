@@ -102,6 +102,57 @@ size_t ptok_ws_resolve_tail(
   return ws_end - pos;
 }
 
+bool ptok_is_safe_newline_split(_array const uint8_t *text, size_t len, size_t pos)
+  _requires(text._length == len)
+  _ensures(return ==> (pos >= 1U && pos < len))
+{
+  if (pos == 0U || pos >= len) {
+    return false;
+  }
+  uint8_t prev = text[pos - 1U];
+  uint8_t cur = text[pos];
+  if (prev != 10U) {
+    return false;
+  }
+  return (cur >= 65U && cur <= 90U) || (cur >= 97U && cur <= 122U);
+}
+
+bool ptok_metaspace_expanded_len(
+  _array const uint8_t *text,
+  size_t len,
+  bool prepend_meta,
+  size_t limit,
+  _out size_t *out_len
+)
+  _requires(text._length == len)
+  _ensures(return ==> (*out_len >= len && *out_len <= limit))
+{
+  size_t acc = 0U;
+  if (prepend_meta) {
+    if (limit < 3U) {
+      *out_len = 0U;
+      return false;
+    }
+    acc = 3U;
+  }
+  size_t i = 0U;
+  while (i < len)
+    _invariant(text._length == len && i <= len && acc >= i && acc <= limit)
+    _decreases(len - i)
+  {
+    uint8_t b = text[i];
+    size_t step = (b == 32U) ? 3U : 1U;
+    if (limit - acc < step) {
+      *out_len = 0U;
+      return false;
+    }
+    acc = acc + step;
+    i = i + 1U;
+  }
+  *out_len = acc;
+  return true;
+}
+
 #ifndef C2PULSE
 
 #include "ptok_simd.h"
@@ -518,6 +569,119 @@ static size_t pretok_o200k(const uint8_t *text, size_t len, size_t pos, uint8_t 
   return scan_ws_tail(text, len, pos, st0, true, false);
 }
 
+/* Phase 2: Qwen 2 / Qwen 2.5 / Qwen 3 / DeepSeek ByteLevel BPE pre-tokenizer:
+   `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+` */
+static size_t pretok_qwen2(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint8_t cat0) {
+  if (st0 == 1U) {
+    uint8_t b0 = text[pos];
+    if (((uint8_t)((b0 | 0x20U) - 97U)) < 26U) {
+      return skip_letters_fast(text, len, pos + 1U) - pos;
+    }
+    if (b0 == 0x20U && pos + 1U < len) {
+      uint8_t b1 = text[pos + 1U];
+      if (((uint8_t)((b1 | 0x20U) - 97U)) < 26U) {
+        return skip_letters_fast(text, len, pos + 2U) - pos;
+      }
+    }
+  }
+
+  size_t c_len = ptok_match_contraction(text, len, pos, true);
+  if (c_len > 0U) {
+    return c_len;
+  }
+
+  if (ptok_ucat_is_letter(cat0)) {
+    return skip_letters_fast(text, len, pos + (size_t)st0) - pos;
+  }
+
+  bool is_crlf0 = (st0 == 1U && (text[pos] == 10U || text[pos] == 13U));
+  if (!is_crlf0 && cat0 != PTOK_UCAT_N && pos + (size_t)st0 < len) {
+    uint32_t cp1 = 0U;
+    uint8_t cat1 = 0U;
+    uint8_t st1 = ptok_utf8_cat_step(text, len, pos + (size_t)st0, &cp1, &cat1);
+    if (st1 > 0U && ptok_ucat_is_letter(cat1)) {
+      return skip_letters_fast(text, len, pos + (size_t)st0 + (size_t)st1) - pos;
+    }
+  }
+
+  if (cat0 == PTOK_UCAT_N) {
+    /* Single digit `\p{N}` */
+    return (size_t)st0;
+  }
+
+  size_t pstart = (st0 == 1U && text[pos] == 0x20U) ? (pos + 1U) : pos;
+  if (pstart < len) {
+    uint32_t cp_p = 0U;
+    uint8_t cat_p = 0U;
+    uint8_t st_p = (pstart == pos) ? st0 : ptok_utf8_cat_step(text, len, pstart, &cp_p, &cat_p);
+    if (pstart == pos) {
+      cat_p = cat0;
+    }
+    if (st_p > 0U && ptok_ucat_is_non_ws_l_n(cat_p)) {
+      size_t cur = pstart + (size_t)st_p;
+      while (cur < len) {
+        uint32_t cp = 0U;
+        uint8_t cat = 0U;
+        uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+        if (st == 0U || !ptok_ucat_is_non_ws_l_n(cat)) {
+          break;
+        }
+        cur += (size_t)st;
+      }
+      cur = ptok_scan_crlf_run(text, len, cur);
+      return cur - pos;
+    }
+  }
+
+  /* `\s*[\r\n]+` precedes `\s+(?!\S)` (same `eof_before_crlf = false` priority as o200k) */
+  return scan_ws_tail(text, len, pos, st0, true, false);
+}
+
+/* Phase 2: HuggingFace `Metaspace(replacement="▁", split=True)` piece scanner on
+   already-space-replaced UTF-8 input (`' '` -> `0xE2 0x96 0x81`). Consumes optional leading
+   `▁` at `pos` and stops right before the next `▁` or invalid UTF-8 byte. */
+static size_t pretok_metaspace_split(const uint8_t *text, size_t len, size_t pos, uint8_t st0) {
+  size_t cur = pos + (size_t)st0;
+  while (cur < len) {
+    if (len - cur >= 3U && text[cur] == 0xE2U && text[cur + 1U] == 0x96U && text[cur + 2U] == 0x81U) {
+      break;
+    }
+    uint8_t b = text[cur];
+    if (b < 0x80U) {
+      cur++;
+    } else {
+      uint32_t cp = 0U;
+      uint8_t cat = 0U;
+      uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+      if (st == 0U) {
+        break;
+      }
+      cur += (size_t)st;
+    }
+  }
+  return cur - pos;
+}
+
+/* Maximal valid UTF-8 span for `METASPACE_NOSPLIT` and `RAW` profiles */
+static size_t pretok_valid_utf8_span(const uint8_t *text, size_t len, size_t pos, uint8_t st0) {
+  size_t cur = pos + (size_t)st0;
+  while (cur < len) {
+    uint8_t b = text[cur];
+    if (b < 0x80U) {
+      cur++;
+    } else {
+      uint32_t cp = 0U;
+      uint8_t cat = 0U;
+      uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+      if (st == 0U) {
+        break;
+      }
+      cur += (size_t)st;
+    }
+  }
+  return cur - pos;
+}
+
 size_t ptok_pretok_next_piece(
   ptok_profile_t profile,
   const uint8_t *text,
@@ -548,6 +712,13 @@ size_t ptok_pretok_next_piece(
       return pretok_r50k(text, len, pos, st0, cat0);
     case PTOK_PROFILE_CL100K:
       return pretok_cl100k(text, len, pos, st0, cat0);
+    case PTOK_PROFILE_QWEN2:
+      return pretok_qwen2(text, len, pos, st0, cat0);
+    case PTOK_PROFILE_METASPACE_SPLIT:
+      return pretok_metaspace_split(text, len, pos, st0);
+    case PTOK_PROFILE_METASPACE_NOSPLIT:
+    case PTOK_PROFILE_RAW:
+      return pretok_valid_utf8_span(text, len, pos, st0);
     case PTOK_PROFILE_O200K:
     default:
       return pretok_o200k(text, len, pos, st0, cat0);

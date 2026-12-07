@@ -1,0 +1,228 @@
+#ifndef PULSETOK_H
+#define PULSETOK_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Maximum input length accepted per call (256 MiB) to prevent integer overflow & DoS */
+#define PTOK_MAX_INPUT_BYTES (268435456U)
+/* Maximum byte length of a single vocabulary token */
+#define PTOK_MAX_TOKEN_BYTES (4096U)
+/* Maximum special tokens per vocabulary handle */
+#define PTOK_MAX_SPECIAL_TOKENS (64U)
+/* Sentinel rank representing an unmergeable/absent token */
+#define PTOK_RANK_NONE (0xFFFFFFFFU)
+
+typedef enum ptok_status {
+  PTOK_OK = 0,
+  PTOK_ERR_INVALID_ARG = 1,
+  PTOK_ERR_OOM = 2,
+  PTOK_ERR_CORRUPT_VOCAB = 3,
+  PTOK_ERR_DISALLOWED_SPECIAL = 4,
+  PTOK_ERR_INVALID_TOKEN_ID = 5,
+  PTOK_ERR_BUFFER_TOO_SMALL = 6,
+  PTOK_ERR_IO = 7
+} ptok_status_t;
+
+typedef enum ptok_profile {
+  PTOK_PROFILE_R50K = 1,
+  PTOK_PROFILE_CL100K = 2,
+  PTOK_PROFILE_O200K = 3
+} ptok_profile_t;
+
+typedef enum ptok_special_mode {
+  PTOK_SPECIAL_DISALLOW_ALL = 0,
+  PTOK_SPECIAL_ALLOW_ALL = 1,
+  PTOK_SPECIAL_ALLOW_MASK = 2,
+  PTOK_SPECIAL_IGNORE_ALL = 3
+} ptok_special_mode_t;
+
+/* Unicode 8-class partition matching tiktoken 0.14.0 CoreBPE across all 1,112,064 scalar values */
+enum {
+  PTOK_UCAT_OTHER = 0,
+  PTOK_UCAT_LU_LT = 1,
+  PTOK_UCAT_LL = 2,
+  PTOK_UCAT_LM_LO = 3,
+  PTOK_UCAT_M = 4,
+  PTOK_UCAT_N = 5,
+  PTOK_UCAT_WS_OTHER = 6,
+  PTOK_UCAT_ASCII_WS = 7
+};
+
+typedef struct ptok_special_def {
+  const char *token_str;
+  uint32_t token_id;
+} ptok_special_def_t;
+
+typedef struct ptok_encode_opts {
+  ptok_special_mode_t special_mode;
+  uint64_t allowed_mask;     /* Bit i enables specials[i] when special_mode == ALLOW_MASK */
+  uint64_t disallowed_mask;  /* Bit i rejects specials[i] (0 means complement of allowed_mask) */
+  bool use_custom_disallowed_mask;
+} ptok_encode_opts_t;
+
+typedef struct ptok_vocab ptok_vocab_t;
+typedef struct ptok_encoder ptok_encoder_t;
+
+#ifndef C2PULSE
+
+/* Built-in OpenAI / tiktoken encoding presets ("r50k_base", "p50k_base", "p50k_edit",
+   "cl100k_base", "o200k_base") */
+ptok_status_t ptok_preset_lookup(
+  const char *encoding_name,
+  ptok_profile_t *out_profile,
+  const ptok_special_def_t **out_specials,
+  size_t *out_n_specials
+);
+
+/* Load vocabulary from `.tiktoken` text format (`<base64> <rank>\n`) */
+ptok_status_t ptok_vocab_load_tiktoken_mem(
+  const uint8_t *data,
+  size_t len,
+  ptok_profile_t profile,
+  const ptok_special_def_t *specials,
+  size_t n_specials,
+  ptok_vocab_t **out_vocab
+);
+
+ptok_status_t ptok_vocab_load_tiktoken_file(
+  const char *path,
+  ptok_profile_t profile,
+  const ptok_special_def_t *specials,
+  size_t n_specials,
+  ptok_vocab_t **out_vocab
+);
+
+/* Zero-copy precompiled `PTOK` v1 binary image serialization & mmap loading */
+ptok_status_t ptok_vocab_save_image_mem(
+  const ptok_vocab_t *vocab,
+  uint8_t **out_buf,
+  size_t *out_len
+);
+
+ptok_status_t ptok_vocab_save_image_file(
+  const ptok_vocab_t *vocab,
+  const char *path
+);
+
+ptok_status_t ptok_vocab_from_image_borrowed(
+  const uint8_t *image,
+  size_t image_len,
+  bool verify_crc,
+  ptok_vocab_t **out_vocab
+);
+
+ptok_status_t ptok_vocab_mmap_image_file(
+  const char *path,
+  bool verify_crc,
+  ptok_vocab_t **out_vocab
+);
+
+void ptok_vocab_free(ptok_vocab_t *vocab);
+
+uint32_t ptok_vocab_max_token_id(const ptok_vocab_t *vocab);
+size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab);
+size_t ptok_vocab_special_count(const ptok_vocab_t *vocab);
+ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
+
+/* Reusable zero-allocation scratch encoder context */
+ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **out_enc);
+void ptok_encoder_free(ptok_encoder_t *enc);
+
+/* Encode ordinary text/bytes (ignores special tokens; lossless for all byte slices) */
+ptok_status_t ptok_encode_ordinary(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len
+);
+
+ptok_status_t ptok_encode_ordinary_reuse(
+  ptok_encoder_t *enc,
+  const uint8_t *text,
+  size_t text_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len
+);
+
+/* Full encode with special token enforcement/splitting matching tiktoken.Encoding.encode */
+ptok_status_t ptok_encode(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_encode_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+);
+
+ptok_status_t ptok_encode_reuse(
+  ptok_encoder_t *enc,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_encode_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+);
+
+/* Single-piece BPE without pre-tokenization */
+ptok_status_t ptok_encode_single_piece(
+  const ptok_vocab_t *vocab,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len
+);
+
+ptok_status_t ptok_encode_single_token(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t *out_token
+);
+
+/* Exact byte decoding (rejects unassigned gap IDs and out-of-range IDs) */
+ptok_status_t ptok_decode_single_token(
+  const ptok_vocab_t *vocab,
+  uint32_t token_id,
+  const uint8_t **out_bytes,
+  size_t *out_len
+);
+
+ptok_status_t ptok_decode_bytes(
+  const ptok_vocab_t *vocab,
+  const uint32_t *tokens,
+  size_t n_tokens,
+  uint8_t *out_bytes,
+  size_t out_cap,
+  size_t *out_len
+);
+
+/* Deterministic pre-tokenizer single-piece step exposed for testing & inspection */
+size_t ptok_pretok_next_piece(
+  ptok_profile_t profile,
+  const uint8_t *text,
+  size_t len,
+  size_t pos,
+  bool *out_valid_utf8
+);
+
+#endif /* !C2PULSE */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

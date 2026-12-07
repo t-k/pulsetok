@@ -779,16 +779,21 @@ static size_t bpe_pairs_init_symbols(
   uint32_t *out_syms
 ) {
   if (vocab->is_byte_level) {
+    size_t out_n = 0U;
     for (size_t i = 0U; i < piece_len; i++) {
       uint32_t tid = vocab->byte_to_rank[piece[i]];
-      out_syms[i] = (tid != PTOK_RANK_NONE) ? tid : vocab->unk_id;
+      if (tid != PTOK_RANK_NONE) {
+        out_syms[out_n++] = tid;
+      } else if (vocab->unk_id != PTOK_RANK_NONE) {
+        out_syms[out_n++] = vocab->unk_id;
+      }
     }
-    return piece_len;
+    return out_n;
   }
 
   size_t count = 0U;
   size_t pos = 0U;
-  bool prev_was_unk = false;
+  bool has_pending_unk = false;
   while (pos < piece_len) {
     uint32_t cp = 0U;
     uint8_t cat = 0U;
@@ -796,37 +801,51 @@ static size_t bpe_pairs_init_symbols(
     if (st > 0U) {
       uint32_t cid = ptok_vocab_lookup_bytes(vocab, piece + pos, (size_t)st);
       if (cid != PTOK_RANK_NONE) {
+        if (has_pending_unk) {
+          out_syms[count++] = vocab->unk_id;
+          has_pending_unk = false;
+        }
         out_syms[count++] = cid;
-        prev_was_unk = false;
         pos += (size_t)st;
         continue;
       }
       if (vocab->has_byte_fallback) {
+        bool all_bf = true;
         for (uint8_t k = 0U; k < st; k++) {
-          uint32_t bid = vocab->byte_to_rank[piece[pos + (size_t)k]];
-          out_syms[count++] = (bid != PTOK_RANK_NONE) ? bid : vocab->unk_id;
+          if (vocab->byte_to_rank[piece[pos + (size_t)k]] == PTOK_RANK_NONE) {
+            all_bf = false;
+            break;
+          }
         }
-        prev_was_unk = false;
-        pos += (size_t)st;
-        continue;
+        if (all_bf) {
+          for (uint8_t k = 0U; k < st; k++) {
+            out_syms[count++] = vocab->byte_to_rank[piece[pos + (size_t)k]];
+          }
+          pos += (size_t)st;
+          continue;
+        }
       }
-      if (!prev_was_unk || !vocab->fuse_unk) {
-        out_syms[count++] = vocab->unk_id;
+      if (vocab->unk_id != PTOK_RANK_NONE) {
+        if (has_pending_unk && !vocab->fuse_unk) {
+          out_syms[count++] = vocab->unk_id;
+        }
+        has_pending_unk = true;
       }
-      prev_was_unk = true;
       pos += (size_t)st;
     } else {
       if (vocab->has_byte_fallback && vocab->byte_to_rank[piece[pos]] != PTOK_RANK_NONE) {
         out_syms[count++] = vocab->byte_to_rank[piece[pos]];
-        prev_was_unk = false;
-      } else {
-        if (!prev_was_unk || !vocab->fuse_unk) {
+      } else if (vocab->unk_id != PTOK_RANK_NONE) {
+        if (has_pending_unk && !vocab->fuse_unk) {
           out_syms[count++] = vocab->unk_id;
         }
-        prev_was_unk = true;
+        has_pending_unk = true;
       }
       pos += 1U;
     }
+  }
+  if (has_pending_unk) {
+    out_syms[count++] = vocab->unk_id;
   }
   return count;
 }
@@ -1375,11 +1394,16 @@ static ptok_status_t encode_span_ordinary_ex(
   }
   ptok_profile_t prof = vocab->profile;
   if (prof == PTOK_PROFILE_METASPACE_SPLIT || prof == PTOK_PROFILE_METASPACE_NOSPLIT) {
-    bool want_prepend = (vocab->metaspace_prepend == PTOK_METASPACE_ALWAYS) ||
-                        (vocab->metaspace_prepend == PTOK_METASPACE_FIRST && is_first_span);
-    bool already_meta = (text[0] == 0x20U) ||
-                        (text_len >= 3U && text[0] == 0xE2U && text[1] == 0x96U && text[2] == 0x81U);
-    bool prepend_meta = want_prepend && !already_meta;
+    bool prepend_meta = false;
+    if (vocab->metaspace_prepend == PTOK_METASPACE_UNCONDITIONAL) {
+      prepend_meta = is_first_span;
+    } else {
+      bool want_prepend = (vocab->metaspace_prepend == PTOK_METASPACE_ALWAYS) ||
+                          (vocab->metaspace_prepend == PTOK_METASPACE_FIRST && is_first_span);
+      bool already_meta = (text[0] == 0x20U) ||
+                          (text_len >= 3U && text[0] == 0xE2U && text[1] == 0x96U && text[2] == 0x81U);
+      prepend_meta = want_prepend && !already_meta;
+    }
     size_t exp_len = 0U;
     const size_t max_exp = (size_t)PTOK_MAX_INPUT_BYTES * 3U + 3U;
     if (!ptok_metaspace_expanded_len(text, text_len, prepend_meta, max_exp, &exp_len)) {
@@ -1414,6 +1438,40 @@ static ptok_status_t encode_span_ordinary_ex(
       vocab, NULL, prof, tmp_meta, exp_len, out_tokens, out_cap, io_pos);
     free(tmp_meta);
     return mst;
+#endif
+  }
+
+  if (vocab->byte_level_prefix_space && is_first_span && text[0] != 0x20U) {
+    size_t exp_len = 0U;
+    if (!checked_add_sz(text_len, 1U, &exp_len)) {
+      return PTOK_ERR_INVALID_ARG;
+    }
+#ifndef PTOK_CBMC
+    uint8_t s_bl[256];
+    if (exp_len <= sizeof(s_bl)) {
+      s_bl[0] = 0x20U;
+      memcpy(s_bl + 1U, text, text_len);
+      return encode_pretok_loop(vocab, opt_enc, prof, s_bl, exp_len, out_tokens, out_cap, io_pos);
+    }
+    if (opt_enc != NULL) {
+      if (!ensure_meta_scratch(opt_enc, exp_len)) {
+        return PTOK_ERR_OOM;
+      }
+      opt_enc->meta_buf[0] = 0x20U;
+      memcpy(opt_enc->meta_buf + 1U, text, text_len);
+      return encode_pretok_loop(
+        vocab, opt_enc, prof, opt_enc->meta_buf, exp_len, out_tokens, out_cap, io_pos);
+    }
+    uint8_t *tmp_bl = (uint8_t *)malloc(exp_len);
+    if (tmp_bl == NULL) {
+      return PTOK_ERR_OOM;
+    }
+    tmp_bl[0] = 0x20U;
+    memcpy(tmp_bl + 1U, text, text_len);
+    ptok_status_t blst = encode_pretok_loop(
+      vocab, NULL, prof, tmp_bl, exp_len, out_tokens, out_cap, io_pos);
+    free(tmp_bl);
+    return blst;
 #endif
   }
 
@@ -1527,7 +1585,7 @@ static size_t find_safe_parallel_split(
   }
   if (prof == PTOK_PROFILE_R50K || prof == PTOK_PROFILE_CL100K ||
       prof == PTOK_PROFILE_O200K || prof == PTOK_PROFILE_QWEN2) {
-    size_t p = min_pos;
+    size_t p = min_pos < 2U ? 2U : min_pos;
     while (p < max_pos) {
 #ifndef PTOK_CBMC
       const void *nl = memchr(text + (p - 1U), 10, (max_pos - p) + 1U);
@@ -1541,7 +1599,7 @@ static size_t find_safe_parallel_split(
       if (ptok_is_safe_newline_split(text, text_len, cand)) {
         return cand;
       }
-      if (text[cand] >= 0x80U) {
+      if (cand >= 2U && text[cand - 2U] >= 33U && text[cand - 2U] <= 126U && text[cand] >= 0x80U) {
         uint32_t cp = 0U;
         uint8_t cat = 0U;
         if (ptok_utf8_cat_step(text, text_len, cand, &cp, &cat) > 0U &&
@@ -1554,7 +1612,8 @@ static size_t find_safe_parallel_split(
       if (ptok_is_safe_newline_split(text, text_len, p)) {
         return p;
       }
-      if (p >= 1U && text[p - 1U] == 10U && text[p] >= 0x80U) {
+      if (p >= 2U && text[p - 2U] >= 33U && text[p - 2U] <= 126U &&
+          text[p - 1U] == 10U && text[p] >= 0x80U) {
         uint32_t cp = 0U;
         uint8_t cat = 0U;
         if (ptok_utf8_cat_step(text, text_len, p, &cp, &cat) > 0U &&

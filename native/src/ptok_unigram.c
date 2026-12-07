@@ -130,7 +130,9 @@ static ptok_status_t unigram_viterbi_into(
   while (pos < piece_len) {
     uint32_t cp = 0U;
     uint8_t cat = 0U;
-    uint8_t st = ptok_utf8_cat_step(piece, piece_len, pos, &cp, &cat);
+    uint8_t st = vocab->is_byte_level
+      ? 1U
+      : ptok_utf8_cat_step(piece, piece_len, pos, &cp, &cat);
     if (st == 0U) {
       /* Ill-formed UTF-8 byte: advance 1 byte via `<0xXX>` byte fallback or `<unk>` */
       size_t end_pos = pos + 1U;
@@ -182,32 +184,42 @@ static ptok_status_t unigram_viterbi_into(
     pos = single_cp_end;
   }
 
-  /* Backtrack optimal segmentation from `piece_len` down to `0` (`rev_count <= piece_len` always) */
+  /* Backtrack optimal segmentation from `piece_len` down to `0` (`rev_count <= piece_len` always).
+     Matches HuggingFace `models.Unigram`: contiguous unknown steps are fused first (when `fuse_unk`),
+     and `<0xXX>` byte fallback is emitted iff ALL bytes of that unknown span exist in `byte_to_rank`. */
   size_t rev_count = 0U;
   size_t cur = piece_len;
-  bool prev_was_fused_unk = false;
   while (cur > 0U) {
-    size_t p = (size_t)prev_pos[cur];
     uint32_t t = best_tok[cur];
     if (t == PTOK_UNIGRAM_UNK_STEP) {
-      if (vocab->has_byte_fallback) {
-        for (size_t bi = cur; bi > p; bi--) {
-          uint8_t raw_b = piece[bi - 1U];
-          uint32_t btok = vocab->byte_to_rank[raw_b];
-          rev_toks[rev_count++] = (btok != PTOK_RANK_NONE) ? btok : vocab->unk_id;
+      size_t end_unk = cur;
+      size_t start_unk = (size_t)prev_pos[cur];
+      if (vocab->fuse_unk) {
+        while (start_unk > 0U && best_tok[start_unk] == PTOK_UNIGRAM_UNK_STEP) {
+          start_unk = (size_t)prev_pos[start_unk];
         }
-        prev_was_fused_unk = false;
-      } else {
-        if (!prev_was_fused_unk || !vocab->fuse_unk) {
-          rev_toks[rev_count++] = vocab->unk_id;
-        }
-        prev_was_fused_unk = true;
       }
+      bool emit_bf = vocab->has_byte_fallback;
+      if (emit_bf) {
+        for (size_t bi = start_unk; bi < end_unk; bi++) {
+          if (vocab->byte_to_rank[piece[bi]] == PTOK_RANK_NONE) {
+            emit_bf = false;
+            break;
+          }
+        }
+      }
+      if (emit_bf) {
+        for (size_t bi = end_unk; bi > start_unk; bi--) {
+          rev_toks[rev_count++] = vocab->byte_to_rank[piece[bi - 1U]];
+        }
+      } else if (vocab->unk_id != PTOK_RANK_NONE) {
+        rev_toks[rev_count++] = vocab->unk_id;
+      }
+      cur = start_unk;
     } else {
       rev_toks[rev_count++] = t;
-      prev_was_fused_unk = false;
+      cur = (size_t)prev_pos[cur];
     }
-    cur = p;
   }
 
   size_t wp = *io_pos;
@@ -255,6 +267,9 @@ ptok_status_t ptok_unigram_encode_piece(
       vocab, s_score, s_prev, s_tok, s_rev, piece, piece_len, out_tokens, out_cap, io_pos);
   }
 
+  if (piece_len >= ((size_t)-1) / sizeof(double)) {
+    return PTOK_ERR_OOM;
+  }
   size_t need = piece_len + 1U;
   uint32_t *rev_buf = (uint32_t *)malloc(need * sizeof(uint32_t));
   if (rev_buf == NULL) {

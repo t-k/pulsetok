@@ -14,6 +14,7 @@ typedef struct {
   size_t tok_cap;
   uint8_t *byte_buf;
   size_t byte_cap;
+  size_t in_flight_parallel;
 } PyPulsetokObject;
 
 static void PyPulsetok_dealloc(PyPulsetokObject *self) {
@@ -62,6 +63,10 @@ static int PyPulsetok_init(PyPulsetokObject *self, PyObject *args, PyObject *kwd
   int verify_crc = 1;
   int hf_json = 0;
   if (!PyArg_ParseTupleAndKeywords(args, kwds, "s|pp", kwlist, &path, &verify_crc, &hf_json)) {
+    return -1;
+  }
+  if (self->in_flight_parallel > 0U) {
+    PyErr_SetString(PyExc_RuntimeError, "cannot re-initialize Encoder while parallel encode is running");
     return -1;
   }
   ptok_vocab_free(self->vocab);
@@ -189,42 +194,88 @@ static PyObject *encode_parallel_impl(PyPulsetokObject *self, PyObject *args, in
   }
   size_t n_bytes = (size_t)slen;
   size_t need_cap = n_bytes + 64U;
-  if (ptok_vocab_profile(self->vocab) == PTOK_PROFILE_METASPACE_SPLIT ||
-      ptok_vocab_profile(self->vocab) == PTOK_PROFILE_METASPACE_NOSPLIT) {
+  const ptok_vocab_t *v = self->vocab;
+  if (v == NULL) {
+    PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
+    return NULL;
+  }
+  if (ptok_vocab_profile(v) == PTOK_PROFILE_METASPACE_SPLIT ||
+      ptok_vocab_profile(v) == PTOK_PROFILE_METASPACE_NOSPLIT) {
     if (n_bytes <= (((size_t)-1) - 64U) / 3U) {
       need_cap = n_bytes * 3U + 64U;
     }
   }
-  if (ensure_tok_buf(self, need_cap) < 0) {
-    return NULL;
+  if (need_cap > ((size_t)-1) / sizeof(uint32_t)) {
+    return PyErr_NoMemory();
   }
+  /* Allocate a call-private token buffer and pin `text_obj` + `self->in_flight_parallel`
+     so concurrent Python threads calling `encode_ordinary_parallel` on the same `Encoder`
+     never race on `self->tok_buf` or `self->vocab`! */
+  uint32_t *local_buf = (uint32_t *)malloc(need_cap * sizeof(uint32_t));
+  if (local_buf == NULL) {
+    return PyErr_NoMemory();
+  }
+  Py_INCREF(text_obj);
+  self->in_flight_parallel++;
+
   size_t out_len = 0U;
   ptok_status_t st = PTOK_OK;
   Py_BEGIN_ALLOW_THREADS
   st = ptok_encode_ordinary_parallel(
-    self->vocab, (const uint8_t *)s, n_bytes, (size_t)n_threads,
-    self->tok_buf, self->tok_cap, &out_len);
+    v, (const uint8_t *)s, n_bytes, (size_t)n_threads,
+    local_buf, need_cap, &out_len);
   Py_END_ALLOW_THREADS
+
+  if (st == PTOK_ERR_BUFFER_TOO_SMALL && out_len <= ((size_t)-1) / sizeof(uint32_t)) {
+    uint32_t *grown = (uint32_t *)realloc(local_buf, out_len * sizeof(uint32_t));
+    if (grown == NULL) {
+      self->in_flight_parallel--;
+      Py_DECREF(text_obj);
+      free(local_buf);
+      return PyErr_NoMemory();
+    }
+    local_buf = grown;
+    need_cap = out_len;
+    Py_BEGIN_ALLOW_THREADS
+    st = ptok_encode_ordinary_parallel(
+      v, (const uint8_t *)s, n_bytes, (size_t)n_threads,
+      local_buf, need_cap, &out_len);
+    Py_END_ALLOW_THREADS
+  }
+
+  self->in_flight_parallel--;
+  Py_DECREF(text_obj);
+
   if (st != PTOK_OK) {
+    free(local_buf);
     PyErr_Format(PyExc_RuntimeError, "ptok_encode_ordinary_parallel failed (%d)", (int)st);
     return NULL;
   }
   if (!return_list) {
-    return PyLong_FromSize_t(out_len);
+    if (out_len > ((size_t)PY_SSIZE_T_MAX) / sizeof(uint32_t)) {
+      free(local_buf);
+      return PyErr_NoMemory();
+    }
+    PyObject *raw_u32 = PyBytes_FromStringAndSize(
+      (const char *)local_buf, (Py_ssize_t)(out_len * sizeof(uint32_t)));
+    free(local_buf);
+    return raw_u32;
   }
   PyObject *lst = PyList_New((Py_ssize_t)out_len);
   if (lst == NULL) {
+    free(local_buf);
     return NULL;
   }
-  const uint32_t *toks = self->tok_buf;
   for (size_t i = 0U; i < out_len; i++) {
-    PyObject *item = PyLong_FromUnsignedLong((unsigned long)toks[i]);
+    PyObject *item = PyLong_FromUnsignedLong((unsigned long)local_buf[i]);
     if (item == NULL) {
+      free(local_buf);
       Py_DECREF(lst);
       return NULL;
     }
     PyList_SET_ITEM(lst, (Py_ssize_t)i, item);
   }
+  free(local_buf);
   return lst;
 }
 

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef PTOK_CBMC
+#include <locale.h>
 #include <stdio.h>
 #endif
 #ifdef PTOK_CBMC
@@ -222,6 +223,22 @@ static bool json_parse_string(
   return false;
 }
 
+static inline const uint8_t *arena_slice_ptr(const byte_arena_t *a, size_t off) {
+  static const uint8_t k_empty_byte = 0U;
+  return (a->data != NULL) ? (a->data + off) : &k_empty_byte;
+}
+
+static inline void copy_arena_slice(void *dst, const byte_arena_t *a, size_t off, size_t slen) {
+  if (slen > 0U && a->data != NULL) {
+    memcpy(dst, a->data + off, slen);
+  }
+}
+
+static inline bool key_eq(const char *key, size_t klen, const char *lit) {
+  size_t n = strlen(lit);
+  return klen == n && memcmp(key, lit, n) == 0;
+}
+
 static bool json_parse_key_small(json_cursor_t *c, char *out_key, size_t key_cap, size_t *out_klen) {
   byte_arena_t tmp = {NULL, 0U, 0U};
   size_t off = 0U, slen = 0U;
@@ -233,15 +250,12 @@ static bool json_parse_key_small(json_cursor_t *c, char *out_key, size_t key_cap
     free(tmp.data);
     return false;
   }
+  *out_klen = slen;
   if (slen < key_cap) {
-    if (slen > 0U) {
-      memcpy(out_key, tmp.data, slen);
-    }
+    copy_arena_slice(out_key, &tmp, off, slen);
     out_key[slen] = '\0';
-    *out_klen = slen;
   } else {
     out_key[0] = '\0';
-    *out_klen = 0U;
   }
   free(tmp.data);
   return true;
@@ -283,6 +297,34 @@ static bool json_parse_u32(json_cursor_t *c, uint32_t *out_u32) {
   return ptok_parse_rank_u32(c->buf + start, c->pos - start, out_u32);
 }
 
+static bool validate_rfc8259_number(const uint8_t *s, size_t len) {
+  if (len == 0U) return false;
+  size_t p = 0U;
+  if (s[p] == '-') {
+    p++;
+    if (p >= len) return false;
+  }
+  if (s[p] == '0') {
+    p++;
+  } else if (s[p] >= '1' && s[p] <= '9') {
+    while (p < len && s[p] >= '0' && s[p] <= '9') p++;
+  } else {
+    return false;
+  }
+  if (p < len && s[p] == '.') {
+    p++;
+    if (p >= len || s[p] < '0' || s[p] > '9') return false;
+    while (p < len && s[p] >= '0' && s[p] <= '9') p++;
+  }
+  if (p < len && (s[p] == 'e' || s[p] == 'E')) {
+    p++;
+    if (p < len && (s[p] == '+' || s[p] == '-')) p++;
+    if (p >= len || s[p] < '0' || s[p] > '9') return false;
+    while (p < len && s[p] >= '0' && s[p] <= '9') p++;
+  }
+  return p == len;
+}
+
 static bool json_parse_double(json_cursor_t *c, double *out_d) {
   json_skip_ws(c);
   size_t start = c->pos;
@@ -295,15 +337,40 @@ static bool json_parse_double(json_cursor_t *c, double *out_d) {
     }
   }
   size_t nlen = c->pos - start;
-  if (nlen == 0U || nlen >= 64U) {
+  if (nlen == 0U || nlen >= 60U) {
     return false;
   }
-  char nbuf[64];
+  if (!validate_rfc8259_number(c->buf + start, nlen)) {
+    return false;
+  }
+  char nbuf[68];
+  size_t w = 0U;
+#ifndef PTOK_CBMC
+  const struct lconv *lc = localeconv();
+  const char *dp = (lc != NULL && lc->decimal_point != NULL && lc->decimal_point[0] != '\0')
+                     ? lc->decimal_point
+                     : ".";
+  size_t dplen = strlen(dp);
+  if (dplen > 4U) {
+    dp = ".";
+    dplen = 1U;
+  }
+  for (size_t i = 0U; i < nlen; i++) {
+    if (c->buf[start + i] == '.') {
+      memcpy(nbuf + w, dp, dplen);
+      w += dplen;
+    } else {
+      nbuf[w++] = (char)c->buf[start + i];
+    }
+  }
+#else
   memcpy(nbuf, c->buf + start, nlen);
-  nbuf[nlen] = '\0';
+  w = nlen;
+#endif
+  nbuf[w] = '\0';
   char *endp = NULL;
   double val = strtod(nbuf, &endp);
-  if (endp != nbuf + nlen) {
+  if (endp != nbuf + w) {
     return false;
   }
   uint64_t bits = 0ULL;
@@ -377,9 +444,13 @@ static bool json_skip_value(json_cursor_t *c) {
 typedef struct hf_parse_state {
   ptok_profile_t profile;
   bool profile_set;
+  bool saw_split_pretok;
   bool saw_byte_level_pretok;
+  bool pretok_bl_add_prefix_space;
   bool saw_byte_level_decoder;
   bool saw_byte_fallback_decoder;
+  bool saw_metaspace_decoder;
+  bool decoder_strip_meta;
   bool saw_individual_digits;
   bool saw_norm_prepend_meta;
   bool saw_norm_replace_space_meta;
@@ -443,29 +514,44 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
     }
   }
   if (c->buf[c->pos] != '{') {
-    return json_skip_value(c);
+    return false;
   }
 
   c->pos++;
   c->depth++;
   if (json_consume_char(c, '}')) {
     c->depth--;
-    return true;
+    return false;
   }
 
   char node_type[32] = {0};
+  size_t node_type_len = 0U;
   bool use_regex = true;
   bool use_regex_set = false;
   bool add_prefix_space = true;
   bool add_prefix_space_set = false;
   bool split_val = true;
   bool split_set = false;
+  bool individual_digits = true;
+  bool individual_digits_set = false;
+  bool invert_val = false;
+  bool invert_set = false;
+  char behavior_str[24] = {0};
+  size_t behavior_len = 0U;
+  bool behavior_set = false;
   char prepend_scheme[24] = {0};
+  size_t prepend_scheme_len = 0U;
+  bool prepend_scheme_set = false;
   byte_arena_t str_arena = {NULL, 0U, 0U};
   size_t regex_off = 0U, regex_len = 0U;
   bool has_regex = false;
+  bool replacement_set = false;
+  bool prepend_field_set = false;
+  bool content_field_set = false;
+  bool pattern_set = false;
   bool has_meta_replacement = false;
   bool has_space_pattern = false;
+  bool saw_children_array = false;
 
   for (;;) {
     char key[48];
@@ -474,54 +560,86 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
       free(str_arena.data);
       return false;
     }
-    if (strcmp(key, "type") == 0) {
+    if (key_eq(key, klen, "type")) {
       size_t off = 0U, slen = 0U;
       if (!json_parse_string(c, &str_arena, &off, &slen)) {
         free(str_arena.data);
         return false;
       }
+      node_type_len = slen;
       if (slen < sizeof(node_type)) {
-        memcpy(node_type, str_arena.data + off, slen);
+        copy_arena_slice(node_type, &str_arena, off, slen);
         node_type[slen] = '\0';
       }
-    } else if (strcmp(key, "pretokenizers") == 0 || strcmp(key, "decoders") == 0 ||
-               strcmp(key, "normalizers") == 0) {
+    } else if ((section_kind == 0 && key_eq(key, klen, "normalizers")) ||
+               (section_kind == 1 && key_eq(key, klen, "pretokenizers")) ||
+               (section_kind == 2 && key_eq(key, klen, "decoders"))) {
+      saw_children_array = true;
       if (!inspect_pipeline_node(c, st, section_kind)) {
         free(str_arena.data);
         return false;
       }
-    } else if (strcmp(key, "use_regex") == 0) {
+    } else if (key_eq(key, klen, "use_regex")) {
       if (!json_parse_bool(c, &use_regex)) {
         free(str_arena.data);
         return false;
       }
       use_regex_set = true;
-    } else if (strcmp(key, "add_prefix_space") == 0) {
+    } else if (key_eq(key, klen, "add_prefix_space")) {
       if (!json_parse_bool(c, &add_prefix_space)) {
         free(str_arena.data);
         return false;
       }
       add_prefix_space_set = true;
-    } else if (strcmp(key, "split") == 0) {
+    } else if (key_eq(key, klen, "split")) {
       if (!json_parse_bool(c, &split_val)) {
         free(str_arena.data);
         return false;
       }
       split_set = true;
-    } else if (strcmp(key, "prepend_scheme") == 0) {
+    } else if (key_eq(key, klen, "individual_digits")) {
+      if (!json_parse_bool(c, &individual_digits)) {
+        free(str_arena.data);
+        return false;
+      }
+      individual_digits_set = true;
+    } else if (key_eq(key, klen, "invert")) {
+      if (!json_parse_bool(c, &invert_val)) {
+        free(str_arena.data);
+        return false;
+      }
+      invert_set = true;
+    } else if (key_eq(key, klen, "behavior")) {
+      size_t off = 0U, slen = 0U;
+      if (!json_parse_string(c, &str_arena, &off, &slen)) {
+        free(str_arena.data);
+        return false;
+      }
+      behavior_set = true;
+      behavior_len = slen;
+      if (slen < sizeof(behavior_str)) {
+        copy_arena_slice(behavior_str, &str_arena, off, slen);
+        behavior_str[slen] = '\0';
+      }
+    } else if (key_eq(key, klen, "prepend_scheme")) {
       if (!json_try_consume_null(c)) {
         size_t off = 0U, slen = 0U;
         if (!json_parse_string(c, &str_arena, &off, &slen)) {
           free(str_arena.data);
           return false;
         }
+        prepend_scheme_set = true;
+        prepend_scheme_len = slen;
         if (slen < sizeof(prepend_scheme)) {
-          memcpy(prepend_scheme, str_arena.data + off, slen);
+          copy_arena_slice(prepend_scheme, &str_arena, off, slen);
           prepend_scheme[slen] = '\0';
         }
       }
-    } else if (strcmp(key, "replacement") == 0 || strcmp(key, "prepend") == 0 ||
-               strcmp(key, "content") == 0) {
+    } else if (key_eq(key, klen, "replacement") || key_eq(key, klen, "prepend") ||
+               key_eq(key, klen, "content")) {
+      if (key_eq(key, klen, "replacement")) replacement_set = true;
+      if (key_eq(key, klen, "prepend")) prepend_field_set = true;
+      if (key_eq(key, klen, "content")) content_field_set = true;
       json_skip_ws(c);
       if (c->pos < c->len && c->buf[c->pos] == '"') {
         size_t off = 0U, slen = 0U;
@@ -529,15 +647,16 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
           free(str_arena.data);
           return false;
         }
-        if (slen == 3U && str_arena.data[off] == 0xE2U &&
-            str_arena.data[off + 1U] == 0x96U && str_arena.data[off + 2U] == 0x81U) {
+        const uint8_t *rp = arena_slice_ptr(&str_arena, off);
+        if (slen == 3U && rp[0] == 0xE2U && rp[1] == 0x96U && rp[2] == 0x81U) {
           has_meta_replacement = true;
         }
-      } else if (!json_skip_value(c)) {
+      } else {
         free(str_arena.data);
         return false;
       }
-    } else if (strcmp(key, "pattern") == 0) {
+    } else if (key_eq(key, klen, "pattern")) {
+      pattern_set = true;
       json_skip_ws(c);
       if (c->pos < c->len && c->buf[c->pos] == '{') {
         c->pos++;
@@ -550,22 +669,23 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
               free(str_arena.data);
               return false;
             }
-            if (strcmp(pkey, "Regex") == 0) {
+            if (key_eq(pkey, pklen, "Regex")) {
               if (!json_parse_string(c, &str_arena, &regex_off, &regex_len)) {
                 free(str_arena.data);
                 return false;
               }
               has_regex = true;
-            } else if (strcmp(pkey, "String") == 0) {
+            } else if (key_eq(pkey, pklen, "String")) {
               size_t soff = 0U, slen = 0U;
               if (!json_parse_string(c, &str_arena, &soff, &slen)) {
                 free(str_arena.data);
                 return false;
               }
-              if (slen == 1U && str_arena.data[soff] == ' ') {
+              const uint8_t *sp = arena_slice_ptr(&str_arena, soff);
+              if (slen == 1U && sp[0] == ' ') {
                 has_space_pattern = true;
               }
-            } else if (!json_skip_value(c)) {
+            } else {
               free(str_arena.data);
               return false;
             }
@@ -576,7 +696,7 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
           }
         }
         c->depth--;
-      } else if (!json_skip_value(c)) {
+      } else {
         free(str_arena.data);
         return false;
       }
@@ -594,65 +714,133 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
   }
   c->depth--;
 
-  /* Classify pipeline node */
-  if (section_kind == 0) { /* normalizer */
-    if (strcmp(node_type, "Prepend") == 0 && has_meta_replacement) {
+  /* Fail-close classification of `normalizer`, `pre_tokenizer`, and `decoder` nodes */
+  bool node_ok = false;
+  if (key_eq(node_type, node_type_len, "Sequence")) {
+    node_ok = saw_children_array;
+  } else if (section_kind == 0) { /* normalizer */
+    if (key_eq(node_type, node_type_len, "Prepend") && prepend_field_set && has_meta_replacement) {
       st->saw_norm_prepend_meta = true;
-    } else if (strcmp(node_type, "Replace") == 0 && has_space_pattern && has_meta_replacement) {
+      node_ok = true;
+    } else if (key_eq(node_type, node_type_len, "Replace") &&
+               pattern_set && has_space_pattern && content_field_set && has_meta_replacement) {
       st->saw_norm_replace_space_meta = true;
+      node_ok = true;
     }
   } else if (section_kind == 1) { /* pre_tokenizer */
-    if (strcmp(node_type, "ByteLevel") == 0) {
-      st->saw_byte_level_pretok = true;
-      if ((!use_regex_set || use_regex) && !st->profile_set) {
-        st->profile = PTOK_PROFILE_R50K;
-        st->profile_set = true;
+    if (key_eq(node_type, node_type_len, "ByteLevel")) {
+      bool aps = add_prefix_space_set ? add_prefix_space : true;
+      bool urx = use_regex_set ? use_regex : true;
+      if (!st->saw_metaspace && !(aps && (st->saw_split_pretok || st->saw_individual_digits))) {
+        st->saw_byte_level_pretok = true;
+        st->pretok_bl_add_prefix_space = aps;
+        if (!st->profile_set) {
+          st->profile = urx ? PTOK_PROFILE_R50K : PTOK_PROFILE_RAW;
+          st->profile_set = true;
+        }
+        node_ok = true;
       }
-    } else if (strcmp(node_type, "Digits") == 0) {
-      st->saw_individual_digits = true;
-      if (st->profile_set && st->profile == PTOK_PROFILE_CL100K) {
-        st->profile = PTOK_PROFILE_QWEN2;
+    } else if (key_eq(node_type, node_type_len, "Digits")) {
+      if ((!individual_digits_set || individual_digits) && !st->saw_byte_level_pretok && !st->saw_metaspace) {
+        st->saw_individual_digits = true;
+        if (st->profile_set && st->profile == PTOK_PROFILE_CL100K) {
+          st->profile = PTOK_PROFILE_QWEN2;
+        }
+        node_ok = true;
       }
-    } else if (strcmp(node_type, "Split") == 0 && has_regex) {
-      const uint8_t *rx = str_arena.data + regex_off;
-      if (slice_contains_cstr(rx, regex_len, "\\p{Lu}\\p{Lt}")) {
-        st->profile = PTOK_PROFILE_O200K;
-        st->profile_set = true;
-      } else if (slice_contains_cstr(rx, regex_len, "\\p{N}{1,3}")) {
-        st->profile = st->saw_individual_digits ? PTOK_PROFILE_QWEN2 : PTOK_PROFILE_CL100K;
-        st->profile_set = true;
-      } else if (slice_contains_cstr(rx, regex_len, "\\p{N}")) {
-        st->profile = PTOK_PROFILE_QWEN2;
-        st->profile_set = true;
-      } else if (slice_contains_cstr(rx, regex_len, "'s|'t|'re")) {
-        st->profile = PTOK_PROFILE_R50K;
-        st->profile_set = true;
+    } else if (key_eq(node_type, node_type_len, "Split") && has_regex) {
+      if (!st->saw_byte_level_pretok && !st->saw_metaspace &&
+          (!invert_set || !invert_val) &&
+          (!behavior_set || key_eq(behavior_str, behavior_len, "Isolated"))) {
+        const uint8_t *rx = arena_slice_ptr(&str_arena, regex_off);
+        if (slice_contains_cstr(rx, regex_len, "\\p{Lu}\\p{Lt}")) {
+          if (!st->saw_individual_digits) {
+            st->profile = PTOK_PROFILE_O200K;
+            st->profile_set = true;
+            st->saw_split_pretok = true;
+            node_ok = true;
+          }
+        } else if (slice_contains_cstr(rx, regex_len, "\\p{N}{1,3}")) {
+          st->profile = st->saw_individual_digits ? PTOK_PROFILE_QWEN2 : PTOK_PROFILE_CL100K;
+          st->profile_set = true;
+          st->saw_split_pretok = true;
+          node_ok = true;
+        } else if (slice_contains_cstr(rx, regex_len, "\\p{N}")) {
+          st->profile = PTOK_PROFILE_QWEN2;
+          st->profile_set = true;
+          st->saw_split_pretok = true;
+          node_ok = true;
+        } else if (slice_contains_cstr(rx, regex_len, "'s|'t|'re")) {
+          if (!st->saw_individual_digits) {
+            st->profile = PTOK_PROFILE_R50K;
+            st->profile_set = true;
+            st->saw_split_pretok = true;
+            node_ok = true;
+          }
+        }
       }
-    } else if (strcmp(node_type, "Metaspace") == 0) {
-      st->saw_metaspace = true;
-      st->metaspace_split = split_set ? split_val : true;
-      if (strcmp(prepend_scheme, "never") == 0) {
-        st->metaspace_prepend = PTOK_METASPACE_NONE;
-      } else if (strcmp(prepend_scheme, "first") == 0) {
-        st->metaspace_prepend = PTOK_METASPACE_FIRST;
-      } else if (strcmp(prepend_scheme, "always") == 0) {
-        st->metaspace_prepend = PTOK_METASPACE_ALWAYS;
-      } else if (add_prefix_space_set && !add_prefix_space) {
-        st->metaspace_prepend = PTOK_METASPACE_NONE;
-      } else {
-        st->metaspace_prepend = PTOK_METASPACE_ALWAYS;
+    } else if (key_eq(node_type, node_type_len, "Metaspace")) {
+      if ((!replacement_set || has_meta_replacement) &&
+          !st->saw_split_pretok && !st->saw_byte_level_pretok && !st->saw_individual_digits) {
+        bool scheme_ok = true;
+        if (prepend_scheme_set) {
+          if (key_eq(prepend_scheme, prepend_scheme_len, "never")) {
+            st->metaspace_prepend = PTOK_METASPACE_NONE;
+          } else if (key_eq(prepend_scheme, prepend_scheme_len, "first")) {
+            st->metaspace_prepend = PTOK_METASPACE_FIRST;
+          } else if (key_eq(prepend_scheme, prepend_scheme_len, "always")) {
+            st->metaspace_prepend = PTOK_METASPACE_ALWAYS;
+          } else {
+            scheme_ok = false;
+          }
+        } else if (add_prefix_space_set && !add_prefix_space) {
+          st->metaspace_prepend = PTOK_METASPACE_NONE;
+        } else {
+          st->metaspace_prepend = PTOK_METASPACE_ALWAYS;
+        }
+        if (scheme_ok) {
+          st->saw_metaspace = true;
+          st->metaspace_split = split_set ? split_val : true;
+          node_ok = true;
+        }
       }
     }
   } else if (section_kind == 2) { /* decoder */
-    if (strcmp(node_type, "ByteLevel") == 0) {
+    if (key_eq(node_type, node_type_len, "ByteLevel")) {
       st->saw_byte_level_decoder = true;
-    } else if (strcmp(node_type, "ByteFallback") == 0) {
+      node_ok = true;
+    } else if (key_eq(node_type, node_type_len, "ByteFallback")) {
       st->saw_byte_fallback_decoder = true;
+      node_ok = true;
+    } else if (key_eq(node_type, node_type_len, "Fuse")) {
+      node_ok = true;
+    } else if (key_eq(node_type, node_type_len, "Metaspace")) {
+      if (!replacement_set || has_meta_replacement) {
+        bool scheme_ok = true;
+        bool strip_m = true;
+        if (prepend_scheme_set) {
+          if (key_eq(prepend_scheme, prepend_scheme_len, "never")) {
+            strip_m = false;
+          } else if (key_eq(prepend_scheme, prepend_scheme_len, "first") ||
+                     key_eq(prepend_scheme, prepend_scheme_len, "always")) {
+            strip_m = true;
+          } else {
+            scheme_ok = false;
+          }
+        } else if (add_prefix_space_set && !add_prefix_space) {
+          strip_m = false;
+        }
+        if (scheme_ok) {
+          st->saw_metaspace_decoder = true;
+          st->decoder_strip_meta = strip_m;
+          node_ok = true;
+        }
+      }
     }
   }
 
   free(str_arena.data);
-  return true;
+  return node_ok;
 }
 
 typedef struct raw_vocab_entry {
@@ -936,13 +1124,13 @@ static bool parse_added_tokens_array(
         char key[32];
         size_t klen = 0U;
         if (!json_parse_key_small(c, key, sizeof(key), &klen)) return false;
-        if (strcmp(key, "id") == 0) {
+        if (key_eq(key, klen, "id")) {
           if (!json_parse_u32(c, &tid)) return false;
           has_id = true;
-        } else if (strcmp(key, "content") == 0) {
+        } else if (key_eq(key, klen, "content")) {
           if (!json_parse_string(c, raw_str_arena, &coff, &clen)) return false;
           has_content = true;
-        } else if (strcmp(key, "special") == 0) {
+        } else if (key_eq(key, klen, "special")) {
           if (!json_parse_bool(c, &is_special)) return false;
         } else {
           if (!json_skip_value(c)) return false;
@@ -1000,31 +1188,44 @@ static bool parse_model_object(
     size_t klen = 0U;
     if (!json_parse_key_small(c, key, sizeof(key), &klen)) return false;
 
-    if (strcmp(key, "type") == 0) {
+    if (key_eq(key, klen, "type")) {
       size_t toff = 0U, tlen = 0U;
       if (!json_parse_string(c, raw_str_arena, &toff, &tlen)) return false;
-      if (tlen == 3U && memcmp(raw_str_arena->data + toff, "BPE", 3U) == 0) {
+      const uint8_t *tp = arena_slice_ptr(raw_str_arena, toff);
+      if (tlen == 3U && memcmp(tp, "BPE", 3U) == 0) {
         st->model_kind = PTOK_MODEL_BPE_PAIRS;
         explicit_type = true;
-      } else if (tlen == 7U && memcmp(raw_str_arena->data + toff, "Unigram", 7U) == 0) {
+      } else if (tlen == 7U && memcmp(tp, "Unigram", 7U) == 0) {
         st->model_kind = PTOK_MODEL_UNIGRAM;
         explicit_type = true;
       } else {
         return false;
       }
-    } else if (strcmp(key, "byte_fallback") == 0) {
+    } else if (key_eq(key, klen, "byte_fallback")) {
       if (!json_parse_bool(c, &st->model_byte_fallback)) return false;
-    } else if (strcmp(key, "ignore_merges") == 0) {
+    } else if (key_eq(key, klen, "ignore_merges")) {
       if (!json_parse_bool(c, &st->model_ignore_merges)) return false;
-    } else if (strcmp(key, "fuse_unk") == 0) {
+    } else if (key_eq(key, klen, "fuse_unk")) {
       if (!json_parse_bool(c, &st->model_fuse_unk)) return false;
       st->model_fuse_unk_set = true;
-    } else if (strcmp(key, "unk_id") == 0) {
+    } else if (key_eq(key, klen, "dropout")) {
+      if (!json_try_consume_null(c)) {
+        return false;
+      }
+    } else if (key_eq(key, klen, "continuing_subword_prefix") ||
+               key_eq(key, klen, "end_of_word_suffix")) {
+      if (!json_try_consume_null(c)) {
+        size_t pfx_off = 0U, pfx_len = 0U;
+        if (!json_parse_string(c, raw_str_arena, &pfx_off, &pfx_len) || pfx_len != 0U) {
+          return false;
+        }
+      }
+    } else if (key_eq(key, klen, "unk_id")) {
       if (!json_try_consume_null(c)) {
         if (!json_parse_u32(c, &st->model_unk_id)) return false;
         st->model_has_unk_id = true;
       }
-    } else if (strcmp(key, "unk_token") == 0) {
+    } else if (key_eq(key, klen, "unk_token")) {
       if (!json_try_consume_null(c)) {
         json_skip_ws(c);
         if (c->pos < c->len && c->buf[c->pos] == '"') {
@@ -1032,11 +1233,11 @@ static bool parse_model_object(
             return false;
           }
           st->has_unk_tok_str = (st->unk_tok_str_len > 0U);
-        } else if (!json_skip_value(c)) {
+        } else {
           return false;
         }
       }
-    } else if (strcmp(key, "vocab") == 0) {
+    } else if (key_eq(key, klen, "vocab")) {
       json_skip_ws(c);
       if (c->pos >= c->len) return false;
       if (c->buf[c->pos] == '{') {
@@ -1113,7 +1314,7 @@ static bool parse_model_object(
       } else {
         return false;
       }
-    } else if (strcmp(key, "merges") == 0) {
+    } else if (key_eq(key, klen, "merges")) {
       if (!json_consume_char(c, '[')) return false;
       if (!json_consume_char(c, ']')) {
         for (;;) {
@@ -1213,15 +1414,15 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         size_t klen = 0U;
         if (!json_parse_key_small(&cur, key, sizeof(key), &klen)) break;
         bool field_ok = true;
-        if (strcmp(key, "added_tokens") == 0) {
+        if (key_eq(key, klen, "added_tokens")) {
           field_ok = parse_added_tokens_array(&cur, &raw_str_arena, &added, &n_added, &cap_added);
-        } else if (strcmp(key, "normalizer") == 0) {
+        } else if (key_eq(key, klen, "normalizer")) {
           field_ok = inspect_pipeline_node(&cur, &st, 0);
-        } else if (strcmp(key, "pre_tokenizer") == 0) {
+        } else if (key_eq(key, klen, "pre_tokenizer")) {
           field_ok = inspect_pipeline_node(&cur, &st, 1);
-        } else if (strcmp(key, "decoder") == 0) {
+        } else if (key_eq(key, klen, "decoder")) {
           field_ok = inspect_pipeline_node(&cur, &st, 2);
-        } else if (strcmp(key, "model") == 0) {
+        } else if (key_eq(key, klen, "model")) {
           field_ok = parse_model_object(
             &cur, &st, &raw_str_arena,
             &raw_vocab, &n_raw_vocab, &cap_raw_vocab,
@@ -1249,20 +1450,35 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     return PTOK_ERR_CORRUPT_VOCAB;
   }
 
-  /* Finalize profile, ByteLevel, Metaspace, and byte_fallback flags */
+  /* Finalize profile, ByteLevel, Metaspace, and encoder/decoder byte_fallback flags */
   bool is_byte_level = (st.saw_byte_level_pretok || st.saw_byte_level_decoder);
-  bool has_byte_fallback = (st.model_byte_fallback || st.saw_byte_fallback_decoder);
+  bool has_byte_fallback = st.model_byte_fallback;
+  bool decode_byte_fallback = (st.model_byte_fallback || st.saw_byte_fallback_decoder);
   ptok_profile_t final_profile = st.profile;
   ptok_metaspace_prepend_t final_prepend = PTOK_METASPACE_NONE;
+
+  if (st.saw_individual_digits && st.profile != PTOK_PROFILE_QWEN2) {
+    free(raw_str_arena.data);
+    free(added);
+    free(raw_vocab);
+    free(raw_merges);
+    return PTOK_ERR_CORRUPT_VOCAB;
+  }
+  if ((st.saw_norm_prepend_meta || st.saw_norm_replace_space_meta) &&
+      (!st.saw_norm_replace_space_meta || st.saw_metaspace || st.profile_set || is_byte_level)) {
+    free(raw_str_arena.data);
+    free(added);
+    free(raw_vocab);
+    free(raw_merges);
+    return PTOK_ERR_CORRUPT_VOCAB;
+  }
 
   if (st.saw_metaspace) {
     final_profile = st.metaspace_split ? PTOK_PROFILE_METASPACE_SPLIT : PTOK_PROFILE_METASPACE_NOSPLIT;
     final_prepend = st.metaspace_prepend;
-  } else if (!st.profile_set && st.saw_norm_replace_space_meta) {
+  } else if (st.saw_norm_replace_space_meta) {
     final_profile = PTOK_PROFILE_METASPACE_NOSPLIT;
-    final_prepend = st.saw_norm_prepend_meta ? PTOK_METASPACE_ALWAYS : PTOK_METASPACE_NONE;
-  } else if (is_byte_level && !st.profile_set) {
-    final_profile = PTOK_PROFILE_R50K;
+    final_prepend = st.saw_norm_prepend_meta ? PTOK_METASPACE_UNCONDITIONAL : PTOK_METASPACE_NONE;
   }
 
   /* Collect special tokens (deduplicating identical IDs in `added_tokens`) */
@@ -1361,7 +1577,7 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         memcmp(rstr, raw_str_arena.data + st.unk_tok_str_off, rlen) == 0) {
       resolved_unk_id = tid;
     }
-    if (st.model_kind == PTOK_MODEL_UNIGRAM && (!st.model_has_unk_id || tid != st.model_unk_id)) {
+    if (st.model_kind == PTOK_MODEL_UNIGRAM) {
       if (!have_min_score || raw_vocab[i].score < min_unigram_score) {
         min_unigram_score = raw_vocab[i].score;
         have_min_score = true;
@@ -1430,7 +1646,7 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     }
 
     uint8_t fb_byte = 0U;
-    bool is_bf_tok = (!is_byte_level && has_byte_fallback && surf_len == 6U &&
+    bool is_bf_tok = (!is_byte_level && decode_byte_fallback && surf_len == 6U &&
                       PtokWire_parse_hex_byte_token(blob_arena.data + surf_off, 6U, &fb_byte));
 
     tok_items[n_mergeables].surface_off = (uint32_t)surf_off;
@@ -1610,8 +1826,12 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   desc.model_kind = st.model_kind;
   desc.metaspace_prepend = final_prepend;
   desc.has_byte_fallback = has_byte_fallback;
+  desc.decode_byte_fallback = decode_byte_fallback;
+  desc.decode_metaspace = st.saw_metaspace_decoder;
+  desc.decode_strip_metaspace = st.decoder_strip_meta;
   desc.ignore_merges = st.model_ignore_merges;
   desc.is_byte_level = is_byte_level;
+  desc.byte_level_prefix_space = st.pretok_bl_add_prefix_space;
   desc.fuse_unk = fuse_unk;
   desc.unk_id = resolved_unk_id;
   desc.unk_log_score = have_min_score ? (min_unigram_score - 10.0) : -10.0;

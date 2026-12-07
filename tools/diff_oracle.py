@@ -475,6 +475,115 @@ def build_hf_test_models() -> list[tuple[str, str]]:
         ("hf_metaspace_bytefallback_bpe", json.dumps(meta_bpe_spec)),
         ("hf_unigram_bytefallback", json.dumps(uni_bf_spec)),
         ("hf_unigram_fuse_unk", json.dumps(uni_nobf_spec)),
+        *build_hf_edge_models(bl_str),
+    ]
+
+
+def build_hf_edge_models(bl_str) -> list[tuple[str, str]]:
+    import json
+
+    base_bl_vocab = {bl_str(bytes([b_val])): b_val for b_val in range(256)}
+
+    # 6. Standalone ByteLevel(use_regex=False, add_prefix_space=False) (`"a b" -> [aĠb]`)
+    bl_raw_vocab = dict(base_bl_vocab)
+    bl_raw_vocab[bl_str(b"a ")] = 300
+    bl_raw_vocab[bl_str(b"a b")] = 301
+    bl_raw_vocab[bl_str(b" a")] = 302
+    bl_raw_spec = {
+        "version": "1.0",
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+        "model": {
+            "type": "BPE",
+            "vocab": bl_raw_vocab,
+            "merges": [[bl_str(b"a"), bl_str(b" ")], [bl_str(b"a "), bl_str(b"b")], [bl_str(b" "), bl_str(b"a")]],
+        },
+    }
+
+    # 7. Standalone ByteLevel(use_regex=True, add_prefix_space=True) (`"a" -> [Ġa]`, `" a" -> [Ġa]`)
+    bl_aps_spec = {
+        "version": "1.0",
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+        "model": {
+            "type": "BPE",
+            "vocab": bl_raw_vocab,
+            "merges": [[bl_str(b" "), bl_str(b"a")], [bl_str(b"a"), bl_str(b" ")], [bl_str(b"a "), bl_str(b"b")]],
+        },
+    }
+
+    # 8. Partial `<0xXX>` byte_fallback BPE & Unigram (`<0xC3>` & `<0x78>` present, `<0xA9>` absent)
+    part_bpe_spec = {
+        "version": "1.0",
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always", "split": True},
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always", "split": True},
+            ],
+        },
+        "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
+            "byte_fallback": True,
+            "vocab": {"<unk>": 0, "<0xC3>": 1, "<0x78>": 2, "\u2581": 3, "a": 4, "b": 5, "\u2581a": 6},
+            "merges": [["\u2581", "a"]],
+        },
+    }
+    part_uni_spec = {
+        "version": "1.0",
+        "pre_tokenizer": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always", "split": True},
+        "decoder": {
+            "type": "Sequence",
+            "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always", "split": True},
+            ],
+        },
+        "model": {
+            "type": "Unigram",
+            "unk_id": 0,
+            "byte_fallback": True,
+            "vocab": [["<unk>", -100.0], ["<0xC3>", -5.0], ["<0x78>", -5.0], ["\u2581", -1.0], ["a", 20.0], ["ab", -50.0]],
+        },
+    }
+
+    # 9. ByteLevel Unigram + SentencePiece `Sequence([Prepend("▁"), Replace(" ", "▁")])` BPE
+    bl_uni_list = [["<unk>", 0.0]] + [[bl_str(bytes([b_val])), -2.0] for b_val in range(256)]
+    bl_uni_list.append([bl_str(b"ab"), -1.0])
+    bl_uni_spec = {
+        "version": "1.0",
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True},
+        "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+        "model": {"type": "Unigram", "unk_id": 0, "byte_fallback": False, "vocab": bl_uni_list},
+    }
+    norm_sp_spec = {
+        "version": "1.0",
+        "normalizer": {
+            "type": "Sequence",
+            "normalizers": [
+                {"type": "Prepend", "prepend": "\u2581"},
+                {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+            ],
+        },
+        "decoder": {"type": "Metaspace", "replacement": "\u2581", "prepend_scheme": "always", "split": False},
+        "model": {
+            "type": "BPE",
+            "unk_token": "<unk>",
+            "byte_fallback": False,
+            "vocab": {"<unk>": 0, "\u2581": 1, "a": 2, "b": 3, "\u2581\u2581": 4, "\u2581a": 5, "\u2581b": 6},
+            "merges": [["\u2581", "\u2581"], ["\u2581", "a"], ["\u2581", "b"]],
+        },
+    }
+
+    return [
+        ("hf_bytelevel_raw_no_prefix", json.dumps(bl_raw_spec)),
+        ("hf_bytelevel_add_prefix_space", json.dumps(bl_aps_spec)),
+        ("hf_partial_bf_bpe", json.dumps(part_bpe_spec)),
+        ("hf_partial_bf_low_unk_unigram", json.dumps(part_uni_spec)),
+        ("hf_bytelevel_unigram", json.dumps(bl_uni_spec)),
+        ("hf_norm_prepend_replace_bpe", json.dumps(norm_sp_spec)),
     ]
 
 
@@ -491,6 +600,7 @@ def verify_hf_models() -> int:
     ]
     base_strings = [
         "", "a", "ab", "abc", "ababab", "hello world", "  hello   world  ",
+        " a", "  a", "a b", " a b", "é", "aéa", "aéxa", "\na", "\n\na",
         "unmerged", " unmerged", "12345", "Hello's 'LL\nNextLine alpha\n",
         "漢あ🚀😀!", "<0x61>", "a" * 80, "ab" * 50,
         ("hello world 12345\nNextLine alpha beta\n" * 2400),  # >80 KiB multi-thread parallel trigger!
@@ -575,6 +685,131 @@ def verify_real_unassigned_gaps(ptok_map: dict[str, tuple[tiktoken.Encoding, pat
         lib.ptok_vocab_free(v)
 
 
+def verify_r50k_parallel_boundaries_and_pyext_threads(
+    ptok_map: dict[str, tuple[tiktoken.Encoding, pathlib.Path]],
+) -> None:
+    import subprocess
+    import sys
+    import threading
+
+    # 1. R50K >64 KiB parallel split lookahead regressions (`"\n\nB"`, `"\n\n漢"`, `" \nB"`, `"\r\nB"`)
+    r50_enc, r50_ptok = ptok_map["r50k_base"]
+    import ctypes
+
+    lib = ctypes.CDLL(str(ROOT / "build" / "libpulsetok.dylib"))
+    lib.ptok_vocab_mmap_image_file.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)]
+    lib.ptok_vocab_mmap_image_file.restype = ctypes.c_int
+    lib.ptok_encode_ordinary_parallel.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ptok_encode_ordinary_parallel.restype = ctypes.c_int
+    lib.ptok_vocab_free.argtypes = [ctypes.c_void_p]
+
+    v = ctypes.c_void_p()
+    assert lib.ptok_vocab_mmap_image_file(str(r50_ptok).encode(), True, ctypes.byref(v)) == 0
+    for mid in ["\n\nB", "\n\n漢", " \nB", "\r\nB", "\t\nB"]:
+        txt = ("a" * 32766) + mid + ("B" * 20000) + "\nNextChunk" + ("B" * 20000)
+        raw = txt.encode("utf-8")
+        exp = r50_enc.encode_ordinary(txt)
+        arr = (ctypes.c_uint32 * (len(raw) + 16))()
+        olen = ctypes.c_size_t()
+        for nth in (1, 2, 4, 8):
+            assert lib.ptok_encode_ordinary_parallel(v, raw, len(raw), nth, arr, len(raw) + 16, ctypes.byref(olen)) == 0
+            got = list(arr[: olen.value])
+            assert got == exp, f"r50k parallel ({nth}T) mismatch on mid={mid!r}"
+    lib.ptok_vocab_free(v)
+
+    # 2. Build fresh `_pulsetok_pyext` and stress-test 8 Python threads sharing ONE `Encoder` instance
+    py_inc = subprocess.check_output(
+        [sys.executable, "-c", "import sysconfig; print(sysconfig.get_path('include'))"], text=True
+    ).strip()
+    so_ext = subprocess.check_output(
+        [sys.executable, "-c", "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"], text=True
+    ).strip()
+    build_dir = ROOT / "build"
+    so_path = build_dir / f"_pulsetok_pyext{so_ext}"
+    srcs = [
+        "native/generated/PtokWire.c",
+        "native/src/ptok_utf8_ucat.c",
+        "native/src/ptok_pretok.c",
+        "native/src/ptok_vocab.c",
+        "native/src/ptok_unigram.c",
+        "native/src/ptok_hf_json.c",
+        "native/src/ptok_bpe.c",
+        "tools/pulsetok_pyext.c",
+    ]
+    subprocess.run(
+        [
+            "/usr/bin/clang",
+            "-std=c11",
+            "-O3",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-bundle",
+            "-undefined",
+            "dynamic_lookup",
+            f"-I{py_inc}",
+            "-Inative/runtime",
+            "-Inative/include",
+            "-Inative/generated",
+            "-Inative/src",
+            *[str(ROOT / s) for s in srcs],
+            "-o",
+            str(so_path),
+        ],
+        check=True,
+    )
+    sys.path.insert(0, str(build_dir))
+    import _pulsetok_pyext  # type: ignore[import-not-found]
+
+    cl_enc, cl_ptok = ptok_map["cl100k_base"]
+    shared_py_enc = _pulsetok_pyext.Encoder(str(cl_ptok), True)
+    payloads = [
+        "short text 123",
+        ("Hello world 12345!\nNextLine alpha beta\n" * 2200),
+        ("日本語の並列Python拡張スレッド安全性テスト🚀\nLineBreak alpha\n" * 1700),
+        ("def f(x):\n    return x * 2 + 1\n" * 3500),
+    ]
+    expected = [cl_enc.encode_ordinary(p) for p in payloads]
+    errors: list[BaseException] = []
+
+    import struct
+
+    def py_worker(tid: int) -> None:
+        try:
+            for it in range(12):
+                idx = (tid + it) % len(payloads)
+                got = shared_py_enc.encode_ordinary_parallel(payloads[idx], 4)
+                if got != expected[idx]:
+                    raise AssertionError(f"thread {tid} iter {it} mismatch")
+                mv = shared_py_enc.encode_to_buffer_parallel(payloads[idx], 4)
+                if len(mv) != len(expected[idx]) * 4:
+                    raise AssertionError(f"thread {tid} buffer len mismatch")
+                if list(struct.unpack(f"<{len(expected[idx])}I", mv)) != expected[idx]:
+                    raise AssertionError(f"thread {tid} buffer content mismatch")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=py_worker, args=(t,)) for t in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    # Re-initialization after all in-flight parallel calls have finished must succeed cleanly
+    shared_py_enc.__init__(str(cl_ptok), True)
+    assert shared_py_enc.encode_ordinary_parallel(payloads[0], 2) == expected[0]
+    print("[diff-oracle] r50k parallel boundary & 8-thread shared Python Encoder stress checks passed.")
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -583,6 +818,7 @@ def main() -> int:
         print(f"[diff-oracle] {name}: {cnt} differential checks passed (0 divergences)")
         total += cnt
     verify_real_unassigned_gaps(ptok_map)
+    verify_r50k_parallel_boundaries_and_pyext_threads(ptok_map)
     hf_cnt = verify_hf_models()
     total += hf_cnt
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE + HF Unigram + parallel) + gap checks passed (0 divergences).")

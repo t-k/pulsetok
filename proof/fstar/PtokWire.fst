@@ -512,10 +512,10 @@ fn parse_hex_byte_token
 (* v2 `flags` byte layout:
      bit 0     (`f % 2`)       : `has_byte_fallback` (0..1)
      bits 1..2 (`(f / 2) % 4`) : `model_kind` (0 = BPE_BYTES, 1 = BPE_PAIRS, 2 = UNIGRAM)
-     bits 3..7 (`f / 8`)       : `metaspace_prepend` (0 = NONE, 1 = ALWAYS, 2 = FIRST; forces `f < 24`) *)
+     bits 3..7 (`f / 8`)       : `metaspace_prepend` (0 = NONE, 1 = ALWAYS, 2 = FIRST, 3 = UNCONDITIONAL; forces `f < 32`) *)
 let spec_valid_v2_flags (f:nat{f < 256}) : bool =
   ((f / 2) % 4) <= 2 &&
-  (f / 8) <= 2
+  (f / 8) <= 3
 
 let spec_valid_ptok_header8 (s:Seq.seq U8.t{Seq.length s >= 8}) : bool =
   U8.v (Seq.index s 0) = 80 &&  (* 'P' *)
@@ -564,7 +564,7 @@ fn ptok_check_magic8
       let mprep = U8.div flg 8uy;
       (U8.gte prof 1uy && U8.lte prof 7uy &&
        U8.lte mkind 2uy &&
-       U8.lte mprep 2uy)
+       U8.lte mprep 3uy)
     } else {
       false
     }

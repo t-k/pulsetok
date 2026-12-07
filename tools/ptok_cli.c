@@ -94,9 +94,11 @@ static int cmd_diff_batch(const char *ptok_path) {
   }
 
   size_t line_cap = 1048576U;
+  size_t tok_cap = 524288U;
+  size_t dec_cap = 2097152U;
   char *line = (char *)malloc(line_cap);
-  uint32_t *tok_buf = (uint32_t *)malloc(262144U * sizeof(uint32_t));
-  uint8_t *dec_buf = (uint8_t *)malloc(262144U);
+  uint32_t *tok_buf = (uint32_t *)malloc(tok_cap * sizeof(uint32_t));
+  uint8_t *dec_buf = (uint8_t *)malloc(dec_cap);
   if (line == NULL || tok_buf == NULL || dec_buf == NULL) {
     return 1;
   }
@@ -141,21 +143,21 @@ static int cmd_diff_batch(const char *ptok_path) {
     size_t err_off = 0U;
     ptok_status_t st = PTOK_OK;
     if (strcmp(mode, "ordinary") == 0) {
-      st = ptok_encode_ordinary_reuse(enc, in_bytes, in_len, tok_buf, 262144U, &n_toks);
+      st = ptok_encode_ordinary_reuse(enc, in_bytes, in_len, tok_buf, tok_cap, &n_toks);
     } else if (strcmp(mode, "parallel") == 0) {
-      st = ptok_encode_ordinary_parallel(v, in_bytes, in_len, 4U, tok_buf, 262144U, &n_toks);
+      st = ptok_encode_ordinary_parallel(v, in_bytes, in_len, 4U, tok_buf, tok_cap, &n_toks);
     } else if (strcmp(mode, "single_piece") == 0) {
-      st = ptok_encode_single_piece(v, in_bytes, in_len, tok_buf, 262144U, &n_toks);
+      st = ptok_encode_single_piece(v, in_bytes, in_len, tok_buf, tok_cap, &n_toks);
     } else if (strcmp(mode, "disallow_all") == 0) {
       ptok_encode_opts_t opts = {PTOK_SPECIAL_DISALLOW_ALL, 0ULL, 0ULL, false};
-      st = ptok_encode_reuse(enc, in_bytes, in_len, &opts, tok_buf, 262144U, &n_toks, &err_off);
+      st = ptok_encode_reuse(enc, in_bytes, in_len, &opts, tok_buf, tok_cap, &n_toks, &err_off);
     } else if (strcmp(mode, "allow_all") == 0) {
       ptok_encode_opts_t opts = {PTOK_SPECIAL_ALLOW_ALL, 0ULL, 0ULL, false};
-      st = ptok_encode_reuse(enc, in_bytes, in_len, &opts, tok_buf, 262144U, &n_toks, &err_off);
+      st = ptok_encode_reuse(enc, in_bytes, in_len, &opts, tok_buf, tok_cap, &n_toks, &err_off);
     } else if (strncmp(mode, "allow_mask:", 11U) == 0) {
       uint64_t mask = (uint64_t)strtoull(mode + 11U, NULL, 10);
       ptok_encode_opts_t opts = {PTOK_SPECIAL_ALLOW_MASK, mask, 0ULL, false};
-      st = ptok_encode_reuse(enc, in_bytes, in_len, &opts, tok_buf, 262144U, &n_toks, &err_off);
+      st = ptok_encode_reuse(enc, in_bytes, in_len, &opts, tok_buf, tok_cap, &n_toks, &err_off);
     } else {
       fprintf(stderr, "Unknown mode: %s\n", mode);
       return 1;
@@ -168,8 +170,8 @@ static int cmd_diff_batch(const char *ptok_path) {
       ptok_profile_t prof = ptok_vocab_profile(v);
       bool check_exact_rt = (ptok_vocab_model_kind(v) == PTOK_MODEL_BPE_BYTES);
       ptok_status_t dst = (prof == PTOK_PROFILE_METASPACE_SPLIT || prof == PTOK_PROFILE_METASPACE_NOSPLIT)
-        ? ptok_decode_text(v, tok_buf, n_toks, dec_buf, 262144U, &dec_len)
-        : ptok_decode_bytes(v, tok_buf, n_toks, dec_buf, 262144U, &dec_len);
+        ? ptok_decode_text(v, tok_buf, n_toks, dec_buf, dec_cap, &dec_len)
+        : ptok_decode_bytes(v, tok_buf, n_toks, dec_buf, dec_cap, &dec_len);
       if (dst != PTOK_OK ||
           (check_exact_rt && (dec_len != in_len || (in_len > 0U && memcmp(dec_buf, in_bytes, in_len) != 0)))) {
         fprintf(stderr, "ROUNDTRIP FAILURE on len=%zu\n", in_len);

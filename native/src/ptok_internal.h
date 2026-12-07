@@ -54,7 +54,7 @@ size_t ptok_ws_resolve_tail(
 
 bool ptok_is_safe_newline_split(_array const uint8_t *text, size_t len, size_t pos)
   _requires(text._length == len)
-  _ensures(return ==> (pos >= 1U && pos < len));
+  _ensures(return ==> (pos >= 2U && pos < len));
 
 bool ptok_metaspace_expanded_len(
   _array const uint8_t *text,
@@ -176,9 +176,13 @@ typedef struct ptok_unigram_edge {
 
 /* 32-byte v2 extended descriptor placed at offset 64 (inside CRC32C-protected payload) */
 #define PTOK_V2_EXT_HDR_BYTES 32U
-#define PTOK_V2_EXT_FLAG_FUSE_UNK      (1U << 0U)
-#define PTOK_V2_EXT_FLAG_IGNORE_MERGES (1U << 1U)
-#define PTOK_V2_EXT_FLAG_BYTE_LEVEL    (1U << 2U)
+#define PTOK_V2_EXT_FLAG_FUSE_UNK          (1U << 0U)
+#define PTOK_V2_EXT_FLAG_IGNORE_MERGES     (1U << 1U)
+#define PTOK_V2_EXT_FLAG_BYTE_LEVEL        (1U << 2U)
+#define PTOK_V2_EXT_FLAG_BL_PREFIX_SPACE   (1U << 3U)
+#define PTOK_V2_EXT_FLAG_DEC_BYTE_FALLBACK (1U << 4U)
+#define PTOK_V2_EXT_FLAG_DEC_METASPACE     (1U << 5U)
+#define PTOK_V2_EXT_FLAG_DEC_STRIP_META    (1U << 6U)
 
 typedef struct ptok_v2_ext_hdr {
   uint32_t pair_merge_exp;
@@ -195,8 +199,12 @@ struct ptok_vocab {
   ptok_model_kind_t model_kind;
   ptok_metaspace_prepend_t metaspace_prepend;
   bool has_byte_fallback;
+  bool decode_byte_fallback;
+  bool decode_metaspace;
+  bool decode_strip_metaspace;
   bool ignore_merges;
   bool is_byte_level;
+  bool byte_level_prefix_space;
   uint32_t n_mergeable;
   uint32_t n_specials;
   uint32_t max_token_id;
@@ -368,8 +376,12 @@ typedef struct ptok_vocab_build_desc {
   ptok_model_kind_t model_kind;
   ptok_metaspace_prepend_t metaspace_prepend;
   bool has_byte_fallback;
+  bool decode_byte_fallback;
+  bool decode_metaspace;
+  bool decode_strip_metaspace;
   bool ignore_merges;
   bool is_byte_level;
+  bool byte_level_prefix_space;
   bool fuse_unk;
   uint32_t unk_id;
   double unk_log_score;

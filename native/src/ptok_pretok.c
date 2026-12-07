@@ -104,14 +104,17 @@ size_t ptok_ws_resolve_tail(
 
 bool ptok_is_safe_newline_split(_array const uint8_t *text, size_t len, size_t pos)
   _requires(text._length == len)
-  _ensures(return ==> (pos >= 1U && pos < len))
+  _ensures(return ==> (pos >= 2U && pos < len))
 {
-  if (pos == 0U || pos >= len) {
+  if (pos < 2U || pos >= len) {
     return false;
   }
+  uint8_t before_nl = text[pos - 2U];
   uint8_t prev = text[pos - 1U];
   uint8_t cur = text[pos];
-  if (prev != 10U) {
+  /* Require printable non-whitespace ASCII (`0x21..0x7E`) immediately before `\n` (`0x0A`)
+     so `\n` is never the tail of a multi-character whitespace run (`\s+(?!\S)` vs `\s+$` in R50K). */
+  if (before_nl < 33U || before_nl > 126U || prev != 10U) {
     return false;
   }
   return (cur >= 65U && cur <= 90U) || (cur >= 97U && cur <= 122U);

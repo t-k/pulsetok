@@ -378,8 +378,9 @@ def main() -> int:
         assert lib.ptok_encoder_create(vocab_ptr, ctypes.byref(enc_ptr)) == 0
 
         print(f"=== 3A. {enc_name} 8-Engine Cold-Cache / Per-Call Throughput (MiB/s) ===")
+        print("  (* = HF tokenizers token-ID divergence from tiktoken; all other 7 engines verified 100% ID-exact)")
         hdr = (
-            f"{'Workload':35} | {'HF':>5} | {'tiktoken':>8} | {'TDagger':>7} | {'rs-bpe':>7} | "
+            f"{'Workload':35} | {'HF':>6} | {'tiktoken':>8} | {'TDagger':>7} | {'rs-bpe':>7} | "
             f"{'splintr':>7} | {'quicktok':>8} | {'giga(c=0)':>9} | {'ptok Py':>8} | {'ptok 1T(C)':>10}"
         )
         print(hdr)
@@ -507,14 +508,17 @@ def main() -> int:
             )
 
             td_cell = f"{td_py_mbs:7.1f}" if td_py_mbs is not None else f"{'N/A':>7}"
+            hf_cell = f"{hf_mbs:5.1f}{' ' if hf_exact else '*'}"
+            is_single_chunk = (n_bytes < 65536) or (b"\n" not in raw_bytes)
+            par_tag = "†" if is_single_chunk else " "
             print(
-                f"{label:35} | {hf_mbs:5.1f} | {tik_py_mbs:8.1f} | {td_cell} | {rs_py_mbs:7.1f} | "
+                f"{label:35} | {hf_cell:>6} | {tik_py_mbs:8.1f} | {td_cell} | {rs_py_mbs:7.1f} | "
                 f"{sp_cold_mbs:7.1f} | {qt_py_mbs:8.1f} | {gt_nocache_u32_mbs:9.1f} | "
                 f"{pt_py_cold_mbs:8.1f} | {pt_buf_cold_mbs:10.1f}"
             )
             warm_mt_rows.append(
                 f"{label:35} | {tik_buf_mbs:8.1f} | {sp_warm_mbs:8.1f} | {gt_warm_list_mbs:9.1f} | "
-                f"{gt_warm_u32_mbs:10.1f} | {pt_buf_warm_mbs:10.1f} | {pt_py_par_mbs:9.1f} | {pt_buf_par_mbs:10.1f}"
+                f"{gt_warm_u32_mbs:10.1f} | {pt_buf_warm_mbs:10.1f} | {pt_py_par_mbs:8.1f}{par_tag} | {pt_buf_par_mbs:9.1f}{par_tag}"
             )
 
             report["workloads"].append(  # type: ignore[attr-defined]
@@ -552,6 +556,8 @@ def main() -> int:
             )
         print()
         print(f"=== 3B. {enc_name} Warm-Cache & Multi-Thread Peak Throughput (MiB/s) ===")
+        print("  (Contracts: giga(lst)/ptok 8TPy -> Python list[int]; giga(u32) -> fresh NumPy u32[] via Rayon default pool;")
+        print("   ptok 1T(w)/8T(C) -> caller-supplied C uint32_t[]; † = newline-free 64 KiB single-chunk fallback)")
         whdr = (
             f"{'Workload':35} | {'tik(buf)':>8} | {'spl(wrm)':>8} | {'giga(lst)':>9} | "
             f"{'giga(u32)':>10} | {'ptok 1T(w)':>10} | {'ptok 8TPy':>9} | {'ptok 8T(C)':>10}"
@@ -606,7 +612,31 @@ def main() -> int:
 
             exp_hf = hf_t.encode(text, add_special_tokens=False).ids
             assert pt_t.encode_ordinary_cold(text) == exp_hf, f"{mkey} cold mismatch"
+            assert pt_t.encode_ordinary(text) == exp_hf, f"{mkey} warm mismatch"
             assert pt_t.encode_ordinary_parallel(text, 8) == exp_hf, f"{mkey} parallel mismatch"
+            assert (
+                lib.ptok_encode_ordinary_reuse(e_ptr, raw_b, nb, t_arr, ocap, ctypes.byref(o_len)) == 0
+                and list(t_arr[: o_len.value]) == exp_hf
+            ), f"{mkey} C 1T mismatch"
+            assert (
+                lib.ptok_encode_ordinary_parallel(v_ptr, raw_b, nb, 8, t_arr, ocap, ctypes.byref(o_len)) == 0
+                and list(t_arr[: o_len.value]) == exp_hf
+            ), f"{mkey} C 8T mismatch"
+            d_arr = (ctypes.c_uint8 * (nb + 64))()
+            d_len = ctypes.c_size_t()
+            lib.ptok_decode_text.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            lib.ptok_decode_text.restype = ctypes.c_int
+            assert (
+                lib.ptok_decode_text(v_ptr, t_arr, len(exp_hf), d_arr, nb + 64, ctypes.byref(d_len)) == 0
+                and bytes(d_arr[: d_len.value]) == raw_b
+            ), f"{mkey} C decode_text round-trip mismatch"
 
             def hf_cold_call():
                 if hasattr(hf_t.model, "_clear_cache"):

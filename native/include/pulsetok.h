@@ -48,7 +48,8 @@ typedef enum ptok_model_kind {
 typedef enum ptok_metaspace_prepend {
   PTOK_METASPACE_NONE = 0,
   PTOK_METASPACE_ALWAYS = 1,
-  PTOK_METASPACE_FIRST = 2
+  PTOK_METASPACE_FIRST = 2,
+  PTOK_METASPACE_UNCONDITIONAL = 3
 } ptok_metaspace_prepend_t;
 
 typedef enum ptok_special_mode {

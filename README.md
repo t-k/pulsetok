@@ -10,7 +10,7 @@ Engineered with a **layered formal verification stack**:
 - **Pulse + Unpatched KaRaMeL C11 Extraction** (`PtokWire.fst` → `native/generated/PtokWire.{c,h}`) — RFC 3629 UTF-8 decoder, RFC 4648 Base64 decoder, GPT-2 ByteLevel codec, `<0xXX>` parser, subslice equality, and `PTOK` v1/v2 first-8-byte header validator (**114/114 v2 header mutants killed, 0 `SPEC GAP`s**).
 - **23 C-with-PAL (`c2pulse --portable`) Separation-Logic Kernels** — verified with `--report_assumes error` (zero assumes).
 - **16 CBMC Bounded Model-Checking Harnesses** — `--bounds-check --pointer-check --memory-leak-check --malloc-may-fail --unwinding-assertions`.
-- **Z3 `QF_BV` SIMD / CRC32C / Heap-Key Equivalence Proofs** (`7/7 unsat`), **TLA+ / TLC** (`20,080` reachable states), **PICT** (`101` rows), **Exhaustive 1,112,064-Scalar Unicode Audit**, **ASan / UBSan / TSan**, and **14,842 Differential Oracle Checks** against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (**0 divergences**).
+- **Z3 `QF_BV` SIMD / CRC32C / Heap-Key Equivalence Proofs** (`7/7 unsat`), **TLA+ / TLC** (`20,080` reachable states), **PICT** (`101` rows), **Exhaustive 1,112,064-Scalar Unicode Audit**, **ASan / UBSan / TSan**, and **15,746 Differential Oracle Checks** against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (**0 divergences**).
 
 ## Head-to-Head Comparison Across 8 Tokenizer Engines (Apple Silicon ARM64)
 
@@ -27,7 +27,7 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust a
 
 | Engine | Language | Native Binary Size | Relative Size | `tiktoken` Exact? | HF `tokenizer.json` BPE & Unigram? |
 | --- | --- | ---: | ---: | --- | --- |
-| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **153.1 KiB** (`156,800` B) | **1.0x** | **Yes (14,842/14,842 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
+| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **153.1 KiB** (`156,800` B) | **1.0x** | **Yes (15,746/15,746 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
 | **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **172.3 KiB** (`176,392` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
 | `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 2.1x | Yes | `.tiktoken` only |
 | `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 2.3x+ | Yes | `.tiktoken` only |
@@ -66,7 +66,7 @@ Before timing every row, `tools/bench_compare.py` asserts exact token-for-token 
 Output & concurrency contracts:
 - **`Gigatoken` (`list[int]`)** and **`pulsetok` 8T Py (`list[int]`)**: both return a newly allocated Python `list[int]`.
 - **`Gigatoken` (`ndarray[u32]`)**: uses Gigatoken's default Rayon thread pool + 512 MiB persistent worker-local piece cache and returns a newly allocated NumPy `uint32` array.
-- **`pulsetok` 1T (warm C `u32[]`)** and **`pulsetok` 8T (C `u32[]`)**: write directly into a caller-supplied C `uint32_t[]` buffer using 1 thread or 8 POSIX `pthreads` (`[0x21..0x7E]\n + \p{L}` independent chunk splits + 512 KiB per-worker fixed-slot cache).
+- **`pulsetok` 1T (warm C `u32[]`)** and **`pulsetok` 8T (C `u32[]`)**: `1T` writes directly into a caller-supplied C `uint32_t[]` buffer; `8T` encodes independent `[0x21..0x7E]\n + \p{L}` chunks across 8 POSIX `pthreads` into per-worker buffers (+ 512 KiB per-worker fixed-slot cache) and copies (`memcpy`) the concatenated IDs into the caller-supplied C `uint32_t[]` buffer without Python/NumPy object allocation.
 
 | Encoding | Workload | `tiktoken` (buf) | `splintr` (warm) | `Gigatoken` (`list[int]`) | `Gigatoken` (`ndarray[u32]`) | **`pulsetok` 1T (warm C `u32[]`)** | **`pulsetok` 8T Py (`list[int]`)** | **`pulsetok` 8T (C `u32[]`)** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -99,7 +99,7 @@ Output & concurrency contracts:
 ```sh
 make build           # Builds test_main, ptok_cli, and libpulsetok.dylib (-std=c11 -O3 -flto -Wall -Wextra -Werror)
 make test            # Runs C11 unit, PTOK v1/v2 tamper, 300-special, 64 KiB thread stack, and 16-thread parallel tests
-make diff-test       # Runs 14,842 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + 8T Py stress
+make diff-test       # Runs 15,746 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + 8T Py stress
 make bench           # Runs 8-engine head-to-head benchmark (saves build/bench_results.json)
 make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 23 PAL kernels, 16 CBMC proofs, unit, and diff tests
 make verify-mutation # Runs targeted-mutation-fstar and targeted-mutation-c (tmtc)

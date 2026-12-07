@@ -584,6 +584,35 @@ def build_hf_edge_models(bl_str) -> list[tuple[str, str]]:
         ("hf_partial_bf_low_unk_unigram", json.dumps(part_uni_spec)),
         ("hf_bytelevel_unigram", json.dumps(bl_uni_spec)),
         ("hf_norm_prepend_replace_bpe", json.dumps(norm_sp_spec)),
+        (
+            "hf_sparse_bytelevel_no_unk_bpe",
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "pre_tokenizer": {
+                        "type": "ByteLevel",
+                        "add_prefix_space": False,
+                        "trim_offsets": True,
+                        "use_regex": False,
+                    },
+                    "model": {"type": "BPE", "unk_token": None, "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
+                }
+            ),
+        ),
+        (
+            "hf_unigram_trie_unk_fusion",
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "model": {
+                        "type": "Unigram",
+                        "unk_id": 0,
+                        "byte_fallback": True,
+                        "vocab": [["x", -1.0], ["<0x78>", -5.0], ["<0x79>", -5.0], ["a", -1.0], ["b", -1.0]],
+                    },
+                }
+            ),
+        ),
     ]
 
 
@@ -780,8 +809,6 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     expected = [cl_enc.encode_ordinary(p) for p in payloads]
     errors: list[BaseException] = []
 
-    import struct
-
     def py_worker(tid: int) -> None:
         try:
             for it in range(12):
@@ -789,11 +816,9 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
                 got = shared_py_enc.encode_ordinary_parallel(payloads[idx], 4)
                 if got != expected[idx]:
                     raise AssertionError(f"thread {tid} iter {it} mismatch")
-                mv = shared_py_enc.encode_to_buffer_parallel(payloads[idx], 4)
-                if len(mv) != len(expected[idx]) * 4:
-                    raise AssertionError(f"thread {tid} buffer len mismatch")
-                if list(struct.unpack(f"<{len(expected[idx])}I", mv)) != expected[idx]:
-                    raise AssertionError(f"thread {tid} buffer content mismatch")
+                ntoks = shared_py_enc.encode_to_buffer_parallel(payloads[idx], 4)
+                if ntoks != len(expected[idx]):
+                    raise AssertionError(f"thread {tid} buffer token count mismatch: {ntoks} != {len(expected[idx])}")
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
 

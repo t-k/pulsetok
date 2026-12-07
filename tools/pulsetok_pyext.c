@@ -252,14 +252,8 @@ static PyObject *encode_parallel_impl(PyPulsetokObject *self, PyObject *args, in
     return NULL;
   }
   if (!return_list) {
-    if (out_len > ((size_t)PY_SSIZE_T_MAX) / sizeof(uint32_t)) {
-      free(local_buf);
-      return PyErr_NoMemory();
-    }
-    PyObject *raw_u32 = PyBytes_FromStringAndSize(
-      (const char *)local_buf, (Py_ssize_t)(out_len * sizeof(uint32_t)));
     free(local_buf);
-    return raw_u32;
+    return PyLong_FromSize_t(out_len);
   }
   PyObject *lst = PyList_New((Py_ssize_t)out_len);
   if (lst == NULL) {

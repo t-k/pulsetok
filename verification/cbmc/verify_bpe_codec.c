@@ -512,6 +512,9 @@ void proof_bpe_pairs_and_metaspace_roundtrip(void) {
   v.model_kind = PTOK_MODEL_BPE_PAIRS;
   v.metaspace_prepend = PTOK_METASPACE_ALWAYS;
   v.has_byte_fallback = true;
+  v.decode_byte_fallback = true;
+  v.decode_metaspace = true;
+  v.decode_strip_metaspace = true;
   v.is_byte_level = false;
   v.n_mergeable = 5U;
   v.max_token_id = 6U;

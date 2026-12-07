@@ -738,8 +738,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
     is_byte_level = (model_kind == PTOK_MODEL_BPE_BYTES) ||
                     ((eflags & PTOK_V2_EXT_FLAG_BYTE_LEVEL) != 0U);
     byte_level_prefix_space = ((eflags & PTOK_V2_EXT_FLAG_BL_PREFIX_SPACE) != 0U);
-    decode_byte_fallback = has_byte_fallback ||
-                           ((eflags & PTOK_V2_EXT_FLAG_DEC_BYTE_FALLBACK) != 0U);
+    decode_byte_fallback = ((eflags & PTOK_V2_EXT_FLAG_DEC_BYTE_FALLBACK) != 0U);
     decode_metaspace = ((eflags & PTOK_V2_EXT_FLAG_DEC_METASPACE) != 0U);
     decode_strip_metaspace = ((eflags & PTOK_V2_EXT_FLAG_DEC_STRIP_META) != 0U);
     n_unigram_nodes = ptok_read_le32(image, image_len, eoff + 16U);
@@ -922,7 +921,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       }
     }
 
-    bool require_all_256_bytes = (ver == 1U || model_kind == PTOK_MODEL_BPE_BYTES || is_byte_level);
+    bool require_all_256_bytes = (ver == 1U || model_kind == PTOK_MODEL_BPE_BYTES);
     for (uint32_t b = 0U; b < 256U; b++) {
       uint32_t r = byte_to_rank[b];
       if (r == PTOK_RANK_NONE) {
@@ -931,8 +930,20 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           return PTOK_ERR_CORRUPT_VOCAB;
         }
       } else {
-        if (r > max_token_id || id_kind[r] != 1U || id_table[r].len != 1U ||
-            blob[id_table[r].off] != (uint8_t)b) {
+        if (r > max_token_id || id_kind[r] != 1U) {
+          free(id_kind);
+          return PTOK_ERR_CORRUPT_VOCAB;
+        }
+        bool byte_map_ok = (id_table[r].len == 1U && blob[id_table[r].off] == (uint8_t)b);
+        if (!byte_map_ok && ver == 2U && has_byte_fallback && !decode_byte_fallback &&
+            id_table[r].len == 6U) {
+          uint8_t fb_val = 0U;
+          if (PtokWire_parse_hex_byte_token((uint8_t *)(blob + id_table[r].off), 6U, &fb_val) &&
+              fb_val == (uint8_t)b) {
+            byte_map_ok = true;
+          }
+        }
+        if (!byte_map_ok) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
@@ -955,7 +966,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
-        if (require_all_256_bytes && tlen == 1U && byte_to_rank[tbytes[0]] != r) {
+        if ((require_all_256_bytes || is_byte_level) && tlen == 1U && byte_to_rank[tbytes[0]] != r) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
@@ -1059,13 +1070,15 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       }
       uint32_t *surf_off_by_id = (uint32_t *)malloc(((size_t)max_token_id + 1U) * sizeof(uint32_t));
       uint32_t *surf_len_by_id = (uint32_t *)malloc(((size_t)max_token_id + 1U) * sizeof(uint32_t));
+      uint8_t *seen_in_trie = (uint8_t *)calloc((size_t)max_token_id + 1U, 1U);
       uint32_t *parent_node = (uint32_t *)malloc((size_t)n_unigram_nodes * sizeof(uint32_t));
       uint16_t *node_depth = (uint16_t *)calloc((size_t)n_unigram_nodes, sizeof(uint16_t));
       uint8_t *parent_byte = (uint8_t *)calloc((size_t)n_unigram_nodes, 1U);
-      if (surf_off_by_id == NULL || surf_len_by_id == NULL ||
+      if (surf_off_by_id == NULL || surf_len_by_id == NULL || seen_in_trie == NULL ||
           parent_node == NULL || node_depth == NULL || parent_byte == NULL) {
         free(surf_off_by_id);
         free(surf_len_by_id);
+        free(seen_in_trie);
         free(parent_node);
         free(node_depth);
         free(parent_byte);
@@ -1124,10 +1137,11 @@ ptok_status_t ptok_vocab_from_image_borrowed(
             }
             walk = parent_node[walk];
           }
-          if (!trie_ok || walk != 0U) {
+          if (!trie_ok || walk != 0U || seen_in_trie[tid] != 0U) {
             trie_ok = false;
             break;
           }
+          seen_in_trie[tid] = 1U;
         }
         uint8_t prev_byte = 0U;
         for (uint16_t e = 0U; e < nd->n_edges; e++) {
@@ -1151,8 +1165,18 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           break;
         }
       }
+      if (trie_ok) {
+        /* Reverse check: every mergeable vocabulary ID (`id_kind[id] == 1`) must appear in the trie */
+        for (uint32_t id = 0U; id <= max_token_id; id++) {
+          if (id_kind[id] == 1U && seen_in_trie[id] == 0U) {
+            trie_ok = false;
+            break;
+          }
+        }
+      }
       free(surf_off_by_id);
       free(surf_len_by_id);
+      free(seen_in_trie);
       free(parent_node);
       free(node_depth);
       free(parent_byte);
@@ -1905,28 +1929,22 @@ ptok_status_t ptok_decode_text(
       (out_cap > 0U && out_bytes == NULL)) {
     return PTOK_ERR_INVALID_ARG;
   }
-  bool use_meta_dec = vocab->decode_metaspace ||
-                      vocab->profile == PTOK_PROFILE_METASPACE_SPLIT ||
-                      vocab->profile == PTOK_PROFILE_METASPACE_NOSPLIT;
+  bool use_meta_dec = vocab->decode_metaspace;
   if (!use_meta_dec) {
     return ptok_decode_bytes(vocab, tokens, n_tokens, out_bytes, out_cap, out_len);
   }
 
   /* Streaming Metaspace (`0xE2 0x96 0x81` -> `' '`) decoder matching HuggingFace `decoders.Metaspace`:
-     zero heap allocation, handles `<0xE2>, <0x96>, <0x81>` split across byte-fallback tokens, and
-     strips leading `'▁'`s of `tokens[0]` when `decode_strip_metaspace` (or `metaspace_prepend` in
-     `ALWAYS`/`FIRST`) is enabled. */
+     zero heap allocation, handles `<0xE2>, <0x96>, <0x81>` split across `<0xXX>` byte-fallback tokens,
+     and removes every `'▁'` within the first logical token (`i == 0` or leading `ByteFallback` run)
+     when `decode_strip_metaspace` (`prepend_scheme` in `{"always", "first"}`) is enabled. */
   const ptok_id_entry_t *id_tbl = vocab->id_table;
   uint32_t max_id = vocab->max_token_id;
   const uint8_t *blob = vocab->blob;
-  bool strip_tok0 = vocab->decode_metaspace
-    ? vocab->decode_strip_metaspace
-    : (vocab->metaspace_prepend == PTOK_METASPACE_ALWAYS ||
-       vocab->metaspace_prepend == PTOK_METASPACE_FIRST ||
-       vocab->metaspace_prepend == PTOK_METASPACE_UNCONDITIONAL);
-  bool strip_active = strip_tok0;
-  bool check_bf = (vocab->decode_byte_fallback || vocab->has_byte_fallback) && !vocab->is_byte_level;
+  bool strip_tok0 = vocab->decode_strip_metaspace;
+  bool check_bf = vocab->decode_byte_fallback && !vocab->is_byte_level;
   bool in_first_bf_run = false;
+  bool prev_was_bf = false;
   uint8_t pend[2] = {0U, 0U};
   size_t npend = 0U;
   size_t pos = 0U;
@@ -1945,12 +1963,23 @@ ptok_status_t ptok_decode_text(
                   vocab->byte_to_rank[blob[off]] == tid);
     if (i == 0U) {
       in_first_bf_run = is_bf;
-    } else if (!(in_first_bf_run && is_bf)) {
-      in_first_bf_run = false;
-      if (npend == 0U) {
-        strip_active = false;
+    } else {
+      if (!(prev_was_bf && is_bf) && npend > 0U) {
+        if (!decode_emit_byte(pend[0], out_bytes, out_cap, &pos)) {
+          return PTOK_ERR_BUFFER_TOO_SMALL;
+        }
+        if (npend == 2U && !decode_emit_byte(pend[1], out_bytes, out_cap, &pos)) {
+          return PTOK_ERR_BUFFER_TOO_SMALL;
+        }
+        npend = 0U;
+      }
+      if (!(in_first_bf_run && is_bf)) {
+        in_first_bf_run = false;
       }
     }
+    prev_was_bf = is_bf;
+    bool strip_this_tok = strip_tok0 && (i == 0U || in_first_bf_run);
+
     for (uint32_t j = 0U; j < tlen; j++) {
       uint8_t b = blob[off + j];
       if (npend == 0U) {
@@ -1958,7 +1987,6 @@ ptok_status_t ptok_decode_text(
           pend[0] = 0xE2U;
           npend = 1U;
         } else {
-          strip_active = false;
           if (!decode_emit_byte(b, out_bytes, out_cap, &pos)) {
             return PTOK_ERR_BUFFER_TOO_SMALL;
           }
@@ -1968,7 +1996,6 @@ ptok_status_t ptok_decode_text(
           pend[1] = 0x96U;
           npend = 2U;
         } else {
-          strip_active = false;
           if (!decode_emit_byte(0xE2U, out_bytes, out_cap, &pos)) {
             return PTOK_ERR_BUFFER_TOO_SMALL;
           }
@@ -1985,17 +2012,12 @@ ptok_status_t ptok_decode_text(
       } else {
         if (b == 0x81U) {
           npend = 0U;
-          if (strip_active) {
-            if (i > 0U && !in_first_bf_run) {
-              strip_active = false;
-            }
-          } else {
+          if (!strip_this_tok) {
             if (!decode_emit_byte(0x20U, out_bytes, out_cap, &pos)) {
               return PTOK_ERR_BUFFER_TOO_SMALL;
             }
           }
         } else {
-          strip_active = false;
           if (!decode_emit_byte(0xE2U, out_bytes, out_cap, &pos) ||
               !decode_emit_byte(0x96U, out_bytes, out_cap, &pos)) {
             return PTOK_ERR_BUFFER_TOO_SMALL;

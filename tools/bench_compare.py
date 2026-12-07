@@ -509,7 +509,16 @@ def main() -> int:
 
             td_cell = f"{td_py_mbs:7.1f}" if td_py_mbs is not None else f"{'N/A':>7}"
             hf_cell = f"{hf_mbs:5.1f}{' ' if hf_exact else '*'}"
-            is_single_chunk = (n_bytes < 65536) or (b"\n" not in raw_bytes)
+            is_single_chunk = True
+            if n_bytes >= 65536:
+                pos_nl = raw_bytes.find(b"\n", max(2, n_bytes // 8), n_bytes - 4096)
+                while pos_nl != -1 and pos_nl + 1 < n_bytes - 4096:
+                    prev_b = raw_bytes[pos_nl - 1]
+                    nxt_b = raw_bytes[pos_nl + 1]
+                    if 33 <= prev_b <= 126 and (97 <= (nxt_b | 0x20) <= 122 or nxt_b >= 0x80):
+                        is_single_chunk = False
+                        break
+                    pos_nl = raw_bytes.find(b"\n", pos_nl + 1, n_bytes - 4096)
             par_tag = "†" if is_single_chunk else " "
             print(
                 f"{label:35} | {hf_cell:>6} | {tik_py_mbs:8.1f} | {td_cell} | {rs_py_mbs:7.1f} | "
@@ -557,7 +566,7 @@ def main() -> int:
         print()
         print(f"=== 3B. {enc_name} Warm-Cache & Multi-Thread Peak Throughput (MiB/s) ===")
         print("  (Contracts: giga(lst)/ptok 8TPy -> Python list[int]; giga(u32) -> fresh NumPy u32[] via Rayon default pool;")
-        print("   ptok 1T(w)/8T(C) -> caller-supplied C uint32_t[]; † = newline-free 64 KiB single-chunk fallback)")
+        print("   ptok 1T(w)/8T(C) -> caller-supplied C uint32_t[] [8T copies worker chunks]; † = 0 safe splits -> 1-chunk fallback)")
         whdr = (
             f"{'Workload':35} | {'tik(buf)':>8} | {'spl(wrm)':>8} | {'giga(lst)':>9} | "
             f"{'giga(u32)':>10} | {'ptok 1T(w)':>10} | {'ptok 8TPy':>9} | {'ptok 8T(C)':>10}"

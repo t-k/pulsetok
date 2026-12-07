@@ -191,13 +191,27 @@ static ptok_status_t unigram_viterbi_into(
   size_t cur = piece_len;
   while (cur > 0U) {
     uint32_t t = best_tok[cur];
-    if (t == PTOK_UNIGRAM_UNK_STEP) {
+    bool is_unk_t = (t == PTOK_UNIGRAM_UNK_STEP ||
+                     (vocab->unk_id != PTOK_RANK_NONE && t == vocab->unk_id));
+    if (is_unk_t) {
       size_t end_unk = cur;
       size_t start_unk = (size_t)prev_pos[cur];
+      size_t n_unk_steps = 1U;
       if (vocab->fuse_unk) {
-        while (start_unk > 0U && best_tok[start_unk] == PTOK_UNIGRAM_UNK_STEP) {
+        while (start_unk > 0U &&
+               (best_tok[start_unk] == PTOK_UNIGRAM_UNK_STEP ||
+                (vocab->unk_id != PTOK_RANK_NONE && best_tok[start_unk] == vocab->unk_id))) {
           start_unk = (size_t)prev_pos[start_unk];
+          n_unk_steps++;
         }
+      }
+      /* In HF `models.Unigram`, a fused unknown span checks `token_to_ids.get(&unk)` first
+         (which succeeds iff the span is a single trie-matched `unk_id` step!), and otherwise
+         attempts all-bytes-present `<0xXX>` byte fallback before emitting `unk_id`. */
+      if (n_unk_steps == 1U && t != PTOK_UNIGRAM_UNK_STEP) {
+        rev_toks[rev_count++] = t;
+        cur = start_unk;
+        continue;
       }
       bool emit_bf = vocab->has_byte_fallback;
       if (emit_bf) {

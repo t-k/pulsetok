@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef PTOK_CBMC
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 #include <locale.h>
 #include <stdio.h>
 #endif
@@ -343,36 +346,61 @@ static bool json_parse_double(json_cursor_t *c, double *out_d) {
   if (!validate_rfc8259_number(c->buf + start, nlen)) {
     return false;
   }
-  char nbuf[68];
-  size_t w = 0U;
-#ifndef PTOK_CBMC
+  char nbuf[64];
+  memcpy(nbuf, c->buf + start, nlen);
+  nbuf[nlen] = '\0';
+  char *endp = NULL;
+#if !defined(PTOK_CBMC) && defined(__APPLE__)
+  /* On Darwin, `strtod_l(..., NULL)` always uses the fixed "C" locale */
+  double val = strtod_l(nbuf, &endp, NULL);
+  if (endp != nbuf + nlen) {
+    return false;
+  }
+#elif !defined(PTOK_CBMC)
   const struct lconv *lc = localeconv();
   const char *dp = (lc != NULL && lc->decimal_point != NULL && lc->decimal_point[0] != '\0')
                      ? lc->decimal_point
                      : ".";
   size_t dplen = strlen(dp);
-  if (dplen > 4U) {
-    dp = ".";
-    dplen = 1U;
-  }
-  for (size_t i = 0U; i < nlen; i++) {
-    if (c->buf[start + i] == '.') {
-      memcpy(nbuf + w, dp, dplen);
-      w += dplen;
-    } else {
-      nbuf[w++] = (char)c->buf[start + i];
+  if (dplen == 1U && dp[0] == '.') {
+    double val_c = strtod(nbuf, &endp);
+    if (endp != nbuf + nlen) {
+      return false;
     }
+    uint64_t bits_c = 0ULL;
+    memcpy(&bits_c, &val_c, sizeof(double));
+    if (((bits_c >> 52U) & 0x7FFULL) == 0x7FFULL) {
+      return false;
+    }
+    *out_d = val_c;
+    return true;
   }
-#else
-  memcpy(nbuf, c->buf + start, nlen);
-  w = nlen;
-#endif
-  nbuf[w] = '\0';
-  char *endp = NULL;
-  double val = strtod(nbuf, &endp);
-  if (endp != nbuf + w) {
+  char *lbuf = (char *)malloc(nlen + dplen + 2U);
+  if (lbuf == NULL) {
     return false;
   }
+  size_t w = 0U;
+  for (size_t i = 0U; i < nlen; i++) {
+    if (c->buf[start + i] == '.') {
+      memcpy(lbuf + w, dp, dplen);
+      w += dplen;
+    } else {
+      lbuf[w++] = (char)c->buf[start + i];
+    }
+  }
+  lbuf[w] = '\0';
+  double val = strtod(lbuf, &endp);
+  bool ok_end = (endp == lbuf + w);
+  free(lbuf);
+  if (!ok_end) {
+    return false;
+  }
+#else
+  double val = strtod(nbuf, &endp);
+  if (endp != nbuf + nlen) {
+    return false;
+  }
+#endif
   uint64_t bits = 0ULL;
   memcpy(&bits, &val, sizeof(double));
   if (((bits >> 52U) & 0x7FFULL) == 0x7FFULL) {
@@ -445,6 +473,7 @@ typedef struct hf_parse_state {
   ptok_profile_t profile;
   bool profile_set;
   bool saw_split_pretok;
+  bool saw_qwen2_nodigit_split;
   bool saw_byte_level_pretok;
   bool pretok_bl_add_prefix_space;
   bool saw_byte_level_decoder;
@@ -471,13 +500,67 @@ typedef struct hf_parse_state {
   bool has_unk_tok_str;
 } hf_parse_state_t;
 
-static bool slice_contains_cstr(const uint8_t *hay, size_t hlen, const char *needle) {
-  size_t nlen = strlen(needle);
-  if (nlen == 0U || hlen < nlen) {
-    return false;
+static bool slice_eq_cstr(const uint8_t *s, size_t slen, const char *lit) {
+  size_t n = strlen(lit);
+  return slen == n && (n == 0U || memcmp(s, lit, n) == 0);
+}
+
+static bool classify_exact_split_regex(
+  const uint8_t *rx,
+  size_t rx_len,
+  ptok_profile_t *out_prof,
+  bool *out_needs_digits
+) {
+  *out_needs_digits = false;
+  static const char *const k_r50k_pats[] = {
+    "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+",
+    "'(?:[sdmt]|ll|ve|re)| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+"
+  };
+  static const char *const k_cl100k_pats[] = {
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  };
+  static const char *const k_qwen2_pats[] = {
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  };
+  static const char *const k_qwen2_nodigit_pats[] = {
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+",
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  };
+  static const char *const k_o200k_pats[] = {
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+  };
+  for (size_t i = 0U; i < sizeof(k_r50k_pats) / sizeof(k_r50k_pats[0]); i++) {
+    if (slice_eq_cstr(rx, rx_len, k_r50k_pats[i])) {
+      *out_prof = PTOK_PROFILE_R50K;
+      return true;
+    }
   }
-  for (size_t i = 0U; i + nlen <= hlen; i++) {
-    if (memcmp(hay + i, needle, nlen) == 0) {
+  for (size_t i = 0U; i < sizeof(k_cl100k_pats) / sizeof(k_cl100k_pats[0]); i++) {
+    if (slice_eq_cstr(rx, rx_len, k_cl100k_pats[i])) {
+      *out_prof = PTOK_PROFILE_CL100K;
+      return true;
+    }
+  }
+  for (size_t i = 0U; i < sizeof(k_qwen2_pats) / sizeof(k_qwen2_pats[0]); i++) {
+    if (slice_eq_cstr(rx, rx_len, k_qwen2_pats[i])) {
+      *out_prof = PTOK_PROFILE_QWEN2;
+      return true;
+    }
+  }
+  for (size_t i = 0U; i < sizeof(k_qwen2_nodigit_pats) / sizeof(k_qwen2_nodigit_pats[0]); i++) {
+    if (slice_eq_cstr(rx, rx_len, k_qwen2_nodigit_pats[i])) {
+      *out_prof = PTOK_PROFILE_QWEN2;
+      *out_needs_digits = true;
+      return true;
+    }
+  }
+  for (size_t i = 0U; i < sizeof(k_o200k_pats) / sizeof(k_o200k_pats[0]); i++) {
+    if (slice_eq_cstr(rx, rx_len, k_o200k_pats[i])) {
+      *out_prof = PTOK_PROFILE_O200K;
       return true;
     }
   }
@@ -714,16 +797,19 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
   }
   c->depth--;
 
-  /* Fail-close classification of `normalizer`, `pre_tokenizer`, and `decoder` nodes */
+  /* Fail-close classification of `normalizer`, `pre_tokenizer`, and `decoder` nodes
+     (enforcing exact multiplicity, node ordering, and full regex string equality) */
   bool node_ok = false;
   if (key_eq(node_type, node_type_len, "Sequence")) {
     node_ok = saw_children_array;
   } else if (section_kind == 0) { /* normalizer */
-    if (key_eq(node_type, node_type_len, "Prepend") && prepend_field_set && has_meta_replacement) {
+    if (key_eq(node_type, node_type_len, "Prepend") &&
+        prepend_field_set && has_meta_replacement && !st->saw_norm_prepend_meta) {
       st->saw_norm_prepend_meta = true;
       node_ok = true;
     } else if (key_eq(node_type, node_type_len, "Replace") &&
-               pattern_set && has_space_pattern && content_field_set && has_meta_replacement) {
+               pattern_set && has_space_pattern && content_field_set && has_meta_replacement &&
+               !st->saw_norm_replace_space_meta) {
       st->saw_norm_replace_space_meta = true;
       node_ok = true;
     }
@@ -731,7 +817,9 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
     if (key_eq(node_type, node_type_len, "ByteLevel")) {
       bool aps = add_prefix_space_set ? add_prefix_space : true;
       bool urx = use_regex_set ? use_regex : true;
-      if (!st->saw_metaspace && !(aps && (st->saw_split_pretok || st->saw_individual_digits))) {
+      bool after_split = (st->saw_split_pretok || st->saw_individual_digits);
+      if (!st->saw_byte_level_pretok && !st->saw_metaspace &&
+          !(after_split && (aps || urx))) {
         st->saw_byte_level_pretok = true;
         st->pretok_bl_add_prefix_space = aps;
         if (!st->profile_set) {
@@ -741,7 +829,9 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Digits")) {
-      if ((!individual_digits_set || individual_digits) && !st->saw_byte_level_pretok && !st->saw_metaspace) {
+      if (!st->saw_individual_digits &&
+          (!individual_digits_set || individual_digits) &&
+          !st->saw_byte_level_pretok && !st->saw_metaspace) {
         st->saw_individual_digits = true;
         if (st->profile_set && st->profile == PTOK_PROFILE_CL100K) {
           st->profile = PTOK_PROFILE_QWEN2;
@@ -749,38 +839,28 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Split") && has_regex) {
-      if (!st->saw_byte_level_pretok && !st->saw_metaspace &&
+      if (!st->saw_split_pretok && !st->saw_byte_level_pretok && !st->saw_metaspace &&
           (!invert_set || !invert_val) &&
           (!behavior_set || key_eq(behavior_str, behavior_len, "Isolated"))) {
         const uint8_t *rx = arena_slice_ptr(&str_arena, regex_off);
-        if (slice_contains_cstr(rx, regex_len, "\\p{Lu}\\p{Lt}")) {
-          if (!st->saw_individual_digits) {
-            st->profile = PTOK_PROFILE_O200K;
-            st->profile_set = true;
-            st->saw_split_pretok = true;
-            node_ok = true;
+        ptok_profile_t matched_prof = PTOK_PROFILE_RAW;
+        bool needs_digits = false;
+        if (classify_exact_split_regex(rx, regex_len, &matched_prof, &needs_digits)) {
+          if (matched_prof == PTOK_PROFILE_CL100K && st->saw_individual_digits) {
+            matched_prof = PTOK_PROFILE_QWEN2;
           }
-        } else if (slice_contains_cstr(rx, regex_len, "\\p{N}{1,3}")) {
-          st->profile = st->saw_individual_digits ? PTOK_PROFILE_QWEN2 : PTOK_PROFILE_CL100K;
-          st->profile_set = true;
-          st->saw_split_pretok = true;
-          node_ok = true;
-        } else if (slice_contains_cstr(rx, regex_len, "\\p{N}")) {
-          st->profile = PTOK_PROFILE_QWEN2;
-          st->profile_set = true;
-          st->saw_split_pretok = true;
-          node_ok = true;
-        } else if (slice_contains_cstr(rx, regex_len, "'s|'t|'re")) {
-          if (!st->saw_individual_digits) {
-            st->profile = PTOK_PROFILE_R50K;
+          if (!st->saw_individual_digits || matched_prof == PTOK_PROFILE_QWEN2) {
+            st->profile = matched_prof;
             st->profile_set = true;
             st->saw_split_pretok = true;
+            st->saw_qwen2_nodigit_split = needs_digits;
             node_ok = true;
           }
         }
       }
     } else if (key_eq(node_type, node_type_len, "Metaspace")) {
-      if ((!replacement_set || has_meta_replacement) &&
+      if (!st->saw_metaspace &&
+          (!replacement_set || has_meta_replacement) &&
           !st->saw_split_pretok && !st->saw_byte_level_pretok && !st->saw_individual_digits) {
         bool scheme_ok = true;
         if (prepend_scheme_set) {
@@ -807,15 +887,23 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
     }
   } else if (section_kind == 2) { /* decoder */
     if (key_eq(node_type, node_type_len, "ByteLevel")) {
-      st->saw_byte_level_decoder = true;
-      node_ok = true;
+      if (!st->saw_byte_level_decoder && !st->saw_byte_fallback_decoder && !st->saw_metaspace_decoder) {
+        st->saw_byte_level_decoder = true;
+        node_ok = true;
+      }
     } else if (key_eq(node_type, node_type_len, "ByteFallback")) {
-      st->saw_byte_fallback_decoder = true;
-      node_ok = true;
+      /* `ByteFallback` must precede `Metaspace` (`[Metaspace, ByteFallback]` has different semantics and is rejected) */
+      if (!st->saw_byte_fallback_decoder && !st->saw_metaspace_decoder && !st->saw_byte_level_decoder) {
+        st->saw_byte_fallback_decoder = true;
+        node_ok = true;
+      }
     } else if (key_eq(node_type, node_type_len, "Fuse")) {
-      node_ok = true;
+      if (!st->saw_byte_level_decoder) {
+        node_ok = true;
+      }
     } else if (key_eq(node_type, node_type_len, "Metaspace")) {
-      if (!replacement_set || has_meta_replacement) {
+      if (!st->saw_metaspace_decoder && !st->saw_byte_level_decoder &&
+          (!replacement_set || has_meta_replacement)) {
         bool scheme_ok = true;
         bool strip_m = true;
         if (prepend_scheme_set) {
@@ -1450,14 +1538,15 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     return PTOK_ERR_CORRUPT_VOCAB;
   }
 
-  /* Finalize profile, ByteLevel, Metaspace, and encoder/decoder byte_fallback flags */
+  /* Finalize profile, ByteLevel, Metaspace, and independent encoder/decoder byte_fallback flags */
   bool is_byte_level = (st.saw_byte_level_pretok || st.saw_byte_level_decoder);
   bool has_byte_fallback = st.model_byte_fallback;
-  bool decode_byte_fallback = (st.model_byte_fallback || st.saw_byte_fallback_decoder);
+  bool decode_byte_fallback = st.saw_byte_fallback_decoder;
   ptok_profile_t final_profile = st.profile;
   ptok_metaspace_prepend_t final_prepend = PTOK_METASPACE_NONE;
 
-  if (st.saw_individual_digits && st.profile != PTOK_PROFILE_QWEN2) {
+  if ((st.saw_individual_digits && st.profile != PTOK_PROFILE_QWEN2) ||
+      (st.saw_qwen2_nodigit_split && !st.saw_individual_digits)) {
     free(raw_str_arena.data);
     free(added);
     free(raw_vocab);
@@ -1646,15 +1735,17 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     }
 
     uint8_t fb_byte = 0U;
-    bool is_bf_tok = (!is_byte_level && decode_byte_fallback && surf_len == 6U &&
-                      PtokWire_parse_hex_byte_token(blob_arena.data + surf_off, 6U, &fb_byte));
+    bool is_hex_tok = (!is_byte_level && surf_len == 6U &&
+                       PtokWire_parse_hex_byte_token(blob_arena.data + surf_off, 6U, &fb_byte));
+    bool map_bf_enc = (has_byte_fallback || decode_byte_fallback) && is_hex_tok;
+    bool map_bf_dec = decode_byte_fallback && is_hex_tok;
 
     tok_items[n_mergeables].surface_off = (uint32_t)surf_off;
     tok_items[n_mergeables].surface_len = (uint32_t)surf_len;
-    tok_items[n_mergeables].decoded_off = is_bf_tok ? (uint32_t)fb_byte : (uint32_t)surf_off;
-    tok_items[n_mergeables].decoded_len = is_bf_tok ? 1U : (uint32_t)surf_len;
+    tok_items[n_mergeables].decoded_off = map_bf_dec ? (uint32_t)fb_byte : (uint32_t)surf_off;
+    tok_items[n_mergeables].decoded_len = map_bf_dec ? 1U : (uint32_t)surf_len;
     tok_items[n_mergeables].token_id = tid;
-    tok_items[n_mergeables].is_byte_fallback_tok = is_bf_tok;
+    tok_items[n_mergeables].is_byte_fallback_tok = map_bf_enc;
     tok_items[n_mergeables].fallback_byte = fb_byte;
     n_mergeables++;
   }
@@ -1671,18 +1762,15 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     }
   }
 
-  /* Also add non-special `added_tokens` not already in `raw_vocab` to `tok_items` */
+  /* Non-special `added_tokens` that are not in `raw_vocab` require `AddedVocabulary` splitting
+     before pre-tokenization; fail-close rather than silently ignoring `special: false` splitting! */
   for (size_t a = 0U; a < n_added; a++) {
     if (added[a].is_special) continue;
     uint32_t existing = 0U;
-    if (temp_index_lookup(
+    if (!temp_index_lookup(
           temp_idx, temp_cap, raw_str_arena.data,
-          raw_str_arena.data + added[a].off, (size_t)added[a].len, &existing)) {
-      continue;
-    }
-    size_t boff = blob_arena.len;
-    size_t blen = (size_t)added[a].len;
-    if (!arena_reserve(&blob_arena, blen)) {
+          raw_str_arena.data + added[a].off, (size_t)added[a].len, &existing) ||
+        existing != added[a].token_id) {
       free(temp_idx);
       free(blob_arena.data);
       free(raw_str_arena.data);
@@ -1691,18 +1779,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
       free(raw_merges);
       free(spec_items);
       free(tok_items);
-      return PTOK_ERR_OOM;
+      return PTOK_ERR_CORRUPT_VOCAB;
     }
-    memcpy(blob_arena.data + boff, raw_str_arena.data + added[a].off, blen);
-    blob_arena.len += blen;
-    tok_items[n_mergeables].surface_off = (uint32_t)boff;
-    tok_items[n_mergeables].surface_len = (uint32_t)blen;
-    tok_items[n_mergeables].decoded_off = (uint32_t)boff;
-    tok_items[n_mergeables].decoded_len = (uint32_t)blen;
-    tok_items[n_mergeables].token_id = added[a].token_id;
-    tok_items[n_mergeables].is_byte_fallback_tok = false;
-    tok_items[n_mergeables].fallback_byte = 0U;
-    n_mergeables++;
   }
 
   /* Resolve explicit BPE merges (`(left_str, right_str)` -> `(left_id, right_id, rank, merged_id)`) */

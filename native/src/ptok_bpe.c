@@ -1132,9 +1132,16 @@ static inline ptok_status_t encode_piece_into(
       return PTOK_OK;
     }
   } else if (mkind == PTOK_MODEL_BPE_PAIRS && vocab->is_byte_level && piece_len == 1U) {
+    uint32_t b0_id = vocab->byte_to_rank[piece[0]];
+    if (b0_id == PTOK_RANK_NONE) {
+      if (vocab->unk_id == PTOK_RANK_NONE) {
+        return PTOK_OK;
+      }
+      b0_id = vocab->unk_id;
+    }
     size_t wp = *io_pos;
     if (wp < out_cap && out_tokens != NULL) {
-      out_tokens[wp] = vocab->byte_to_rank[piece[0]];
+      out_tokens[wp] = b0_id;
     }
     if (!checked_add_sz(wp, 1U, io_pos)) {
       return PTOK_ERR_BUFFER_TOO_SMALL;

@@ -182,11 +182,177 @@ static void test_vocab_files_presets_and_corruption(void) {
 
   ptok_vocab_t *vm = NULL;
   assert(ptok_vocab_mmap_image_file(tmp_img, true, &vm) == PTOK_OK);
-  /* Verify pair2 2-byte lookup hits ID 300 + ((1<<8)|2) = 558? Wait: extra_2b_count=300 covers 0x00,0x00 .. 0x01,0x2B */
   uint32_t t2 = 0U;
   const uint8_t p01[2] = {0x00U, 0x05U};
   assert(ptok_encode_single_token(vm, p01, 2U, &t2) == PTOK_OK && t2 == 305U);
+  /* 3-byte lookup on vocab with `pair2_to_rank != NULL` exercises non-2B hash fallback */
+  assert(ptok_encode_single_token(vm, (const uint8_t *)"abc", 3U, &t2) == PTOK_ERR_INVALID_TOKEN_ID);
   ptok_vocab_free(vm);
+
+  /* Minimal 256-token image (`max_token_id == 255`, `n_mergeable == 256`) round-trips cleanly */
+  size_t min256_len = build_256_base_lines(big_buf, 0U);
+  ptok_vocab_t *vmin256 = NULL;
+  assert(ptok_vocab_load_tiktoken_mem((const uint8_t *)big_buf, min256_len, PTOK_PROFILE_R50K, NULL, 0U, &vmin256) == PTOK_OK);
+  uint8_t *min_img = NULL;
+  size_t min_img_len = 0U;
+  assert(ptok_vocab_save_image_mem(vmin256, &min_img, &min_img_len) == PTOK_OK);
+  ptok_vocab_t *vmin_loaded = NULL;
+  assert(ptok_vocab_from_image_borrowed(min_img, min_img_len, true, &vmin_loaded) == PTOK_OK);
+  ptok_vocab_free(vmin_loaded);
+  free(min_img);
+  ptok_vocab_free(vmin256);
+
+  /* Tamper `pair2_to_rank`, header bounds, and `hash_slots` WITH recomputed CRC32C:
+     `verify_crc = true` MUST reject every single structural inconsistency! */
+  uint8_t *raw_img = NULL;
+  size_t raw_img_len = 0U;
+  assert(ptok_vocab_save_image_mem(vf, &raw_img, &raw_img_len) == PTOK_OK);
+  uint32_t *pair2_mut = (uint32_t *)(void *)(raw_img + 64U + 1024U);
+  size_t off_hash = 64U + 1024U + 65536U * 4U;
+  ptok_hash_slot_t *slots_mut = (ptok_hash_slot_t *)(void *)(raw_img + off_hash);
+
+  /* Helper macro to recompute image CRC32C over [0..36) + [64..total) */
+  #define RECOMPUTE_IMG_CRC(buf_p, total_n) do { \
+    uint32_t c_ = 0xFFFFFFFFU; \
+    for (size_t i_ = 0U; i_ < 36U; i_++) c_ = ptok_crc32c_byte_sw(c_, (buf_p)[i_]); \
+    for (size_t i_ = 64U; i_ < (total_n); i_++) c_ = ptok_crc32c_byte_sw(c_, (buf_p)[i_]); \
+    ptok_write_le32((buf_p), (total_n), 36U, ~c_); \
+  } while (0)
+
+  /* (a) Tamper `pair2_to_rank[5]` (`0x00, 0x05`) to wrong valid ID `300` + valid CRC -> rejected */
+  uint32_t saved_p5 = pair2_mut[5U];
+  assert(saved_p5 == 305U);
+  pair2_mut[5U] = 300U;
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  ptok_vocab_t *vtam = NULL;
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+
+  /* (b) Tamper `pair2_to_rank[5]` to unassigned gap ID `260` + valid CRC -> rejected */
+  pair2_mut[5U] = 260U;
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+
+  /* (c) Tamper `pair2_to_rank[5]` to `PTOK_RANK_NONE` and `pair2_to_rank[65535]` to `max_token_id + 1` */
+  pair2_mut[5U] = PTOK_RANK_NONE;
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  pair2_mut[5U] = saved_p5;
+
+  uint32_t orig_max_id = ptok_read_le32(raw_img, raw_img_len, 16U);
+  uint32_t saved_plast = pair2_mut[65535U];
+  pair2_mut[65535U] = orig_max_id + 1U;
+  pair2_mut[5U] = PTOK_RANK_NONE; /* keep `actual_pair2 == expected_pair2` so `r > max_token_id` at p=65535 triggers */
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  pair2_mut[65535U] = saved_plast;
+  pair2_mut[5U] = saved_p5;
+
+  /* (d) Exact header field boundary checks (`verify_crc = false`) */
+  uint32_t orig_nm = ptok_read_le32(raw_img, raw_img_len, 8U);
+  uint32_t orig_ns = ptok_read_le32(raw_img, raw_img_len, 12U);
+  uint32_t orig_mtb = ptok_read_le32(raw_img, raw_img_len, 20U);
+  uint32_t orig_hp2 = ptok_read_le32(raw_img, raw_img_len, 28U);
+
+  const uint32_t bad_nm_vals[] = {255U, (2048U >> 1U) + 1U, 0x80000100U};
+  for (size_t bi = 0U; bi < 3U; bi++) {
+    ptok_write_le32(raw_img, raw_img_len, 8U, bad_nm_vals[bi]);
+    assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, false, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  }
+  ptok_write_le32(raw_img, raw_img_len, 8U, orig_nm);
+
+  ptok_write_le32(raw_img, raw_img_len, 12U, PTOK_MAX_SPECIAL_TOKENS + 1U);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, false, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  ptok_write_le32(raw_img, raw_img_len, 12U, orig_ns);
+
+  const uint32_t bad_max_id_vals[] = {254U, 2097153U};
+  for (size_t bi = 0U; bi < 2U; bi++) {
+    ptok_write_le32(raw_img, raw_img_len, 16U, bad_max_id_vals[bi]);
+    assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, false, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  }
+  ptok_write_le32(raw_img, raw_img_len, 16U, orig_max_id);
+
+  const uint32_t bad_mtb_vals[] = {0U, PTOK_MAX_TOKEN_BYTES + 1U};
+  for (size_t bi = 0U; bi < 2U; bi++) {
+    ptok_write_le32(raw_img, raw_img_len, 20U, bad_mtb_vals[bi]);
+    assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, false, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  }
+  ptok_write_le32(raw_img, raw_img_len, 20U, orig_mtb);
+
+  ptok_write_le32(raw_img, raw_img_len, 28U, 2U);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, false, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  ptok_write_le32(raw_img, raw_img_len, 28U, orig_hp2);
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_OK);
+  ptok_vocab_free(vtam);
+
+  /* (e) `hash_slots` `r == max_token_id + 1` AND broken probe-chain reachability at last slot `k == 2047` */
+  uint32_t occ_k = 0U;
+  while (occ_k < 2048U && slots_mut[occ_k].rank == PTOK_RANK_NONE) occ_k++;
+  assert(occ_k < 2048U);
+  uint32_t saved_occ_rank = slots_mut[occ_k].rank;
+  slots_mut[occ_k].rank = orig_max_id + 1U;
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  slots_mut[occ_k].rank = saved_occ_rank;
+
+  /* Move an occupied slot whose canonical bucket has an intervening empty slot before `k == 2047` into `slots_mut[2047]` */
+  if (slots_mut[2047U].rank == PTOK_RANK_NONE) {
+    uint32_t victim_k = 2048U;
+    for (uint32_t k = 0U; k < 2046U; k++) {
+      if (slots_mut[k].rank != PTOK_RANK_NONE && (slots_mut[k].hash32 & 2047U) == k &&
+          slots_mut[k + 1U].rank == PTOK_RANK_NONE) {
+        victim_k = k;
+        break;
+      }
+    }
+    assert(victim_k < 2046U);
+    slots_mut[2047U] = slots_mut[victim_k];
+    slots_mut[victim_k].rank = PTOK_RANK_NONE;
+    slots_mut[victim_k].hash32 = 0U;
+    slots_mut[victim_k].off = 0U;
+    slots_mut[victim_k].len = 0U;
+    RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+    assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+    slots_mut[victim_k] = slots_mut[2047U];
+    slots_mut[2047U].rank = PTOK_RANK_NONE;
+    slots_mut[2047U].hash32 = 0U;
+    slots_mut[2047U].off = 0U;
+    slots_mut[2047U].len = 0U;
+  }
+  RECOMPUTE_IMG_CRC(raw_img, raw_img_len);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_OK);
+  ptok_vocab_free(vtam);
+
+  /* (f) Bounded probe loop: exact hit at `step == hash_cap - 1` (2047) AND clean termination on full miss */
+  uint32_t target_k = 0U;
+  while (target_k < 2048U && (slots_mut[target_k].rank == PTOK_RANK_NONE || slots_mut[target_k].len != 2U)) {
+    target_k++;
+  }
+  assert(target_k < 2048U);
+  ptok_hash_slot_t target_slot = slots_mut[target_k];
+  /* Disable `pair2_to_rank` on unverified image so 2-byte lookup goes through `hash_table_lookup_raw` */
+  uint32_t start_bucket = target_slot.hash32 & 2047U;
+  uint32_t last_step_bucket = (start_bucket + 2047U) & 2047U;
+  for (uint32_t k = 0U; k < 2048U; k++) {
+    slots_mut[k].rank = 0U;
+    slots_mut[k].hash32 = target_slot.hash32 ^ 0x55555555U;
+    slots_mut[k].off = 0U;
+    slots_mut[k].len = 1U;
+  }
+  slots_mut[last_step_bucket] = target_slot;
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, true, &vtam) == PTOK_ERR_CORRUPT_VOCAB);
+  assert(ptok_vocab_from_image_borrowed(raw_img, raw_img_len, false, &vtam) == PTOK_OK);
+  vtam->pair2_to_rank = NULL; /* force `hash_table_lookup_raw` to walk all 2048 steps */
+  uint32_t hit_tok = 0U;
+  assert(ptok_encode_single_token(vtam, vtam->blob + target_slot.off, 2U, &hit_tok) == PTOK_OK &&
+         hit_tok == target_slot.rank);
+  uint32_t miss_tok = 0U;
+  /* Must terminate cleanly in `<= hash_cap` steps and return INVALID_TOKEN_ID! */
+  assert(ptok_encode_single_token(vtam, (const uint8_t *)"xyz", 3U, &miss_tok) == PTOK_ERR_INVALID_TOKEN_ID);
+  ptok_vocab_free(vtam);
+  #undef RECOMPUTE_IMG_CRC
+
+  free(raw_img);
   ptok_vocab_free(vf);
   unlink(tmp_tik);
   unlink(tmp_img);
@@ -245,6 +411,21 @@ static void test_vocab_files_presets_and_corruption(void) {
   assert(mlen == 6U && mtoks[0] == 'a' && mtoks[1] == 461U && mtoks[2] == 462U &&
          mtoks[3] == 463U && mtoks[4] == 400U && mtoks[5] == 'z');
   ptok_vocab_free(v64);
+
+  /* Deterministic overlapping-prefix custom special token contract check */
+  const ptok_special_def_t ov_a_first[2] = {{"<|a", 500U}, {"<|ab", 501U}};
+  const ptok_special_def_t ov_ab_first[2] = {{"<|ab", 501U}, {"<|a", 500U}};
+  ptok_vocab_t *v_ov1 = NULL;
+  ptok_vocab_t *v_ov2 = NULL;
+  base_len = build_256_base_lines(big_buf, 0U);
+  assert(ptok_vocab_load_tiktoken_mem((const uint8_t *)big_buf, base_len, PTOK_PROFILE_CL100K, ov_a_first, 2U, &v_ov1) == PTOK_OK);
+  assert(ptok_vocab_load_tiktoken_mem((const uint8_t *)big_buf, base_len, PTOK_PROFILE_CL100K, ov_ab_first, 2U, &v_ov2) == PTOK_OK);
+  assert(ptok_encode(v_ov1, (const uint8_t *)"<|ab", 4U, &allow64, mtoks, 16U, &mlen, NULL) == PTOK_OK);
+  assert(mlen == 1U && mtoks[0] == 501U);
+  assert(ptok_encode(v_ov2, (const uint8_t *)"<|ab", 4U, &allow64, mtoks, 16U, &mlen, NULL) == PTOK_OK);
+  assert(mlen == 1U && mtoks[0] == 501U);
+  ptok_vocab_free(v_ov1);
+  ptok_vocab_free(v_ov2);
   free(big_buf);
 }
 
@@ -318,6 +499,14 @@ static void test_pretok_profiles_and_simd_boundaries(void) {
   assert(ptok_match_contraction((const uint8_t *)"'la", 3U, 0U, true) == 0U);
   assert(ptok_match_contraction((const uint8_t *)"'va", 3U, 0U, true) == 0U);
   assert(ptok_match_contraction((const uint8_t *)"'ra", 3U, 0U, true) == 0U);
+
+  /* Unicode U+017F ('ſ', UTF-8 `0xC5 0xBF`) case-insensitive contraction `(?i:s)` */
+  const uint8_t long_s_ct[] = {'\'', 0xC5U, 0xBFU, 'a'};
+  assert(ptok_match_contraction(long_s_ct, 4U, 0U, true) == 3U);
+  assert(ptok_match_contraction(long_s_ct, 4U, 0U, false) == 0U);
+  assert(ptok_pretok_next_piece(PTOK_PROFILE_CL100K, long_s_ct, 4U, 0U, &valid) == 3U);
+  const uint8_t o200k_long_s[] = {'a', '\'', 0xC5U, 0xBFU};
+  assert(ptok_pretok_next_piece(PTOK_PROFILE_O200K, o200k_long_s, 4U, 0U, &valid) == 4U);
 
   /* Profile differences */
   assert(ptok_pretok_next_piece(PTOK_PROFILE_CL100K, (const uint8_t *)"'start", 6U, 0U, &valid) == 2U && valid);

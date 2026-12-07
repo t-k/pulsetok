@@ -153,7 +153,11 @@ ptok_status_t ptok_encode_ordinary_reuse(
   size_t *out_len
 );
 
-/* Full encode with special token enforcement/splitting matching tiktoken.Encoding.encode */
+/* Full encode with special token enforcement/splitting.
+   Standard OpenAI `<|...|>` special tokens are prefix-free and match `tiktoken.Encoding.encode`
+   identically. If custom special tokens share prefixes, `pulsetok` deterministically checks all
+   disallowed specials first and then splits on the earliest start offset (breaking ties by
+   longest enabled special token), independent of registration order. */
 ptok_status_t ptok_encode(
   const ptok_vocab_t *vocab,
   const uint8_t *text,

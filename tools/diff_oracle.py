@@ -151,7 +151,7 @@ def build_corpus(enc_name: str, enc: tiktoken.Encoding) -> list[tuple[str, bytes
         "\u0301",
         "\u0301a",
         "!\u0301B",
-        "'s", "'S", "'d", "'D", "'m", "'M", "'t", "'T",
+        "'s", "'S", "'ſ", "'ſa", "a'ſ", "A'ſB", "'d", "'D", "'m", "'M", "'t", "'T",
         "'ll", "'LL", "'lL", "'ve", "'VE", "'re", "'RE",
         "'start", "!'s", " 's", "don't", "DON'T", "we're", "I'm",
         "1", "12", "123", "1234", "1234567890", "１２３４５", "²³⁴⁵",

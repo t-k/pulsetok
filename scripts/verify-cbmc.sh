@@ -13,7 +13,7 @@ if [ ! -x "$cbmc_bin" ]; then
   exit 1
 fi
 
-COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --object-bits 12"
+COMMON_FLAGS="--bounds-check --pointer-check --memory-leak-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --object-bits 12"
 INC_FLAGS="-Inative/runtime -Inative/include -Inative/generated -Inative/src"
 
 for fn in proof_pretok_r50k proof_pretok_cl100k proof_pretok_o200k; do
@@ -25,24 +25,26 @@ done
 
 echo "[cbmc] verify_bpe_codec.c (proof_bpe_roundtrip_and_equiv) ..."
 # shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,bpe_merge_large_heap_into.2:8,ptok_vocab_lookup_bytes.0:9 \
+"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_SMALL_BPE_MAX=4U \
+  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,bpe_merge_large_heap_into.2:8,hash_table_lookup_raw.0:9 \
   --unwind 6 \
   --function proof_bpe_roundtrip_and_equiv verification/cbmc/verify_bpe_codec.c
 
 echo "[cbmc] verify_bpe_codec.c (proof_encoder_oom_atomicity) ..."
 # shellcheck disable=SC2086
 "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,bpe_merge_large_heap_into.2:8,ptok_vocab_lookup_bytes.0:9 \
+  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_raw.0:9 \
   --unwind 6 \
   --function proof_encoder_oom_atomicity verification/cbmc/verify_bpe_codec.c
 
-echo "[cbmc] verify_bpe_codec.c (proof_special_and_gap_reject) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,ptok_vocab_lookup_bytes.0:9,encode_with_specials_impl.0:3,encode_span_ordinary.0:3,find_earliest_special.0:3 \
-  --unwind 5 \
-  --function proof_special_and_gap_reject verification/cbmc/verify_bpe_codec.c
+for fn in proof_special_disallow proof_special_allow_roundtrip; do
+  echo "[cbmc] verify_bpe_codec.c ($fn) ..."
+  # shellcheck disable=SC2086
+  "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_SMALL_BPE_MAX=2U \
+    --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_raw.0:9,ptok_hash_bytes32.0:4,encode_with_specials_impl.0:4,encode_span_ordinary.0:3,find_earliest_special.0:4,PtokWire_slice_memeq_step.0:3,bpe_merge_small_stack.0:3,bpe_merge_small_stack.1:2,bpe_merge_small_stack.2:2,bpe_merge_small_stack.3:1,ptok_bpe_find_min_small.0:2,ptok_bpe_compact_left.0:2,ptok_decode_bytes.0:4 \
+    --unwind 3 \
+    --function "$fn" verification/cbmc/verify_bpe_codec.c
+done
 
 echo "[cbmc] verify_bpe_codec.c (proof_wire_base64_and_rank) ..."
 # shellcheck disable=SC2086

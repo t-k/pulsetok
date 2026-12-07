@@ -15,6 +15,10 @@ size_t ptok_match_contraction(_array const uint8_t *text, size_t len, size_t pos
   }
   if (len - pos >= 3U) {
     uint8_t raw2 = text[pos + 2U];
+    if (case_insensitive && raw1 == 0xC5U && raw2 == 0xBFU) {
+      /* U+017F LATIN SMALL LETTER LONG S ('ſ') folds to 's' in Unicode `(?i:[sdmt]|...)` */
+      return 3U;
+    }
     uint8_t c2 = case_insensitive ? ptok_ascii_lower_byte(raw2) : raw2;
     if ((c1 == 108U && c2 == 108U) || (c1 == 118U && c2 == 101U) || (c1 == 114U && c2 == 101U)) {
       /* 'll, 've, 're */

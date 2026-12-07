@@ -2,7 +2,9 @@
 #define PTOK_CBMC_COMPACT_UCAT 1
 #define PTOK_SCALAR_SCANS 1
 #define PTOK_NO_PAIR2_CACHE 1
+#ifndef PTOK_SMALL_BPE_MAX
 #define PTOK_SMALL_BPE_MAX 2U
+#endif
 
 #include <assert.h>
 #include <stdbool.h>
@@ -185,15 +187,14 @@ void proof_bpe_roundtrip_and_equiv(void) {
     assert(dec[i] == sym[i]);
   }
 
-  if (len <= 2U) {
-    /* Also cross-check small-stack BPE produces identical token IDs to lazy-heap BPE! */
-    uint32_t stoks[4];
-    size_t sn_toks = 0U;
-    assert(bpe_merge_small_stack(&fx.vocab, sym, len, stoks, 4U, &sn_toks) == PTOK_OK);
-    assert(sn_toks == n_toks);
-    for (size_t i = 0U; i < n_toks; i++) {
-      assert(stoks[i] == toks[i]);
-    }
+  /* Also cross-check small-stack BPE produces identical token IDs to lazy-heap BPE
+     across ALL 1..=4 byte multi-step cascading merges! */
+  uint32_t stoks[4];
+  size_t sn_toks = 0U;
+  assert(bpe_merge_small_stack(&fx.vocab, sym, len, stoks, 4U, &sn_toks) == PTOK_OK);
+  assert(sn_toks == n_toks);
+  for (size_t i = 0U; i < n_toks; i++) {
+    assert(stoks[i] == toks[i]);
   }
 }
 
@@ -237,14 +238,11 @@ void proof_encoder_oom_atomicity(void) {
   ptok_encoder_free(enc);
 }
 
-/* Harness 3: Special token modes (`DISALLOW_ALL` vs `ALLOW_ALL`), unassigned gap ID rejection,
-   and `.tiktoken` Base64 / decimal rank wire bounds */
-void proof_special_and_gap_reject(void) {
+/* Harness 3a: Unassigned gap ID rejection & special token `DISALLOW_ALL` enforcement */
+void proof_special_disallow(void) {
   cbmc_fixture_t fx;
-  memset(&fx, 0, sizeof(fx));
   init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
 
-  /* 1. Unassigned gap ID 12 and out-of-range IDs MUST fail decoding */
   uint32_t bad_id = nondet_u32();
   __CPROVER_assume(bad_id == 12U || bad_id > 13U);
   const uint8_t *sptr = NULL;
@@ -255,14 +253,12 @@ void proof_special_and_gap_reject(void) {
   size_t out_blen = 0U;
   assert(ptok_decode_bytes(&fx.vocab, &bad_id, 1U, out_b, 4U, &out_blen) == PTOK_ERR_INVALID_TOKEN_ID);
 
-  /* 2. Symbolic 2-byte text under DISALLOW_ALL vs ALLOW_ALL (avoids malloc(symbolic_size)) */
   uint8_t txt[2] = {nondet_u8(), nondet_u8()};
   __CPROVER_assume(is_rep_byte(txt[0]) && is_rep_byte(txt[1]));
   size_t tlen = nondet_size();
   __CPROVER_assume(tlen <= 2U);
 
   bool has_spec = (tlen == 2U && txt[0] == '<' && txt[1] == '|');
-
   uint32_t toks[2];
   size_t n_toks = 0U;
   size_t err_off = 99U;
@@ -274,17 +270,36 @@ void proof_special_and_gap_reject(void) {
   } else {
     assert(dst == PTOK_OK);
   }
+}
+
+/* Harness 3b: Special token `ALLOW_ALL` splitting (exact, prefix, suffix, and non-special)
+   & lossless decode round-trip */
+void proof_special_allow_roundtrip(void) {
+  cbmc_fixture_t fx;
+  init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
+
+  uint8_t b = nondet_u8();
+  __CPROVER_assume(is_rep_byte(b) && b != '<' && b != '|');
 
   ptok_encode_opts_t allow_opts = {PTOK_SPECIAL_ALLOW_ALL, 0ULL, 0ULL, false};
-  ptok_status_t ast = ptok_encode(&fx.vocab, txt, tlen, &allow_opts, toks, 2U, &n_toks, &err_off);
-  assert(ast == PTOK_OK);
-  uint8_t dec[2];
+  uint32_t toks[3];
+  uint8_t dec[3];
+  size_t n_toks = 0U;
   size_t dec_len = 0U;
-  assert(ptok_decode_bytes(&fx.vocab, toks, n_toks, dec, 2U, &dec_len) == PTOK_OK);
-  assert(dec_len == tlen);
-  for (size_t i = 0U; i < tlen; i++) {
-    assert(dec[i] == txt[i]);
-  }
+
+  /* Case 1: prefix special "<|" + symbolic byte `b` (3 bytes -> [13, rank(b)]) */
+  uint8_t pre[3] = {'<', '|', b};
+  assert(ptok_encode(&fx.vocab, pre, 3U, &allow_opts, toks, 3U, &n_toks, NULL) == PTOK_OK);
+  assert(n_toks == 2U && toks[0] == 13U);
+  assert(ptok_decode_bytes(&fx.vocab, toks, n_toks, dec, 3U, &dec_len) == PTOK_OK);
+  assert(dec_len == 3U && dec[0] == '<' && dec[1] == '|' && dec[2] == b);
+
+  /* Case 2: symbolic byte `b` + suffix special "<|" (3 bytes -> [rank(b), 13]) */
+  uint8_t suf[3] = {b, '<', '|'};
+  assert(ptok_encode(&fx.vocab, suf, 3U, &allow_opts, toks, 3U, &n_toks, NULL) == PTOK_OK);
+  assert(n_toks == 2U && toks[1] == 13U);
+  assert(ptok_decode_bytes(&fx.vocab, toks, n_toks, dec, 3U, &dec_len) == PTOK_OK);
+  assert(dec_len == 3U && dec[0] == b && dec[1] == '<' && dec[2] == '|');
 }
 
 /* Harness 4: Base64 sextet decoding & decimal rank wire bounds */

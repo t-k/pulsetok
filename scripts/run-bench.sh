@@ -2,4 +2,4 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-uv run --with tiktoken python3 tools/bench_compare.py
+uv run --with tiktoken==0.14.0 --with regex python3 tools/bench_compare.py

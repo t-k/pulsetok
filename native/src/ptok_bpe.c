@@ -107,7 +107,7 @@ bool ptok_bpe_heap_entry_is_valid(
 #endif
 
 #ifndef PTOK_CBMC
-static void pool_clear_caches(ptok_thread_pool_t *pool);
+static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc);
 static void pool_destroy(ptok_thread_pool_t *pool);
 #endif
 
@@ -270,7 +270,7 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
   }
 #ifndef PTOK_CBMC
   if (enc->pool != NULL) {
-    pool_clear_caches(enc->pool);
+    pool_clear_or_abandon_on_fork(enc);
   }
 #endif
 }
@@ -1326,6 +1326,7 @@ static void large_cache_store(
     free(sl->key);
     free(sl->toks);
     memset(sl, 0, sizeof(*sl));
+    enc->large_cache_alloc_bytes = base_alloc;
   }
   for (uint32_t step = 1U;
        base_alloc + need_bytes > PTOK_LARGE_CACHE_MAX_TOTAL_BYTES && step < PTOK_LARGE_CACHE_SLOTS;
@@ -1337,6 +1338,8 @@ static void large_cache_store(
     memset(ev, 0, sizeof(*ev));
     base_alloc = base_alloc >= ev_bytes ? (base_alloc - ev_bytes) : 0U;
   }
+  enc->large_cache_alloc_bytes =
+    base_alloc + (size_t)sl->cap_bytes + (size_t)sl->cap_toks * sizeof(uint32_t);
   if (base_alloc + need_bytes > PTOK_LARGE_CACHE_MAX_TOTAL_BYTES) {
     return;
   }
@@ -2392,6 +2395,7 @@ typedef struct ptok_pool_slot {
 
 struct ptok_thread_pool {
   const ptok_vocab_t *vocab;
+  pid_t owner_pid;
   size_t n_spawned;
   pthread_t tids[PTOK_MAX_PAR_WORKERS];
   ptok_pool_slot_t slots[PTOK_MAX_PAR_WORKERS];
@@ -2403,6 +2407,19 @@ struct ptok_thread_pool {
   _Atomic(size_t) atomic_pending;
   _Atomic(bool) atomic_shutdown;
 };
+
+/* Abandon a pool inherited across `fork()` in the child process without touching
+   non-existent parent `pthread_t` handles or potentially fork-invalidated mutex/condvar state. */
+static void pool_abandon_forked_child(ptok_thread_pool_t *pool) {
+  if (pool == NULL) {
+    return;
+  }
+  for (size_t s = 0U; s <= pool->n_spawned; s++) {
+    ptok_encoder_free(pool->slots[s].enc);
+    free(pool->slots[s].toks);
+  }
+  free(pool);
+}
 
 static inline void ptok_cpu_relax(void) {
 #if defined(__aarch64__)
@@ -2523,6 +2540,7 @@ static ptok_thread_pool_t *pool_create(const ptok_vocab_t *vocab) {
     return NULL;
   }
   pool->vocab = vocab;
+  pool->owner_pid = getpid();
   pool->slots[0].pool = pool;
   pool->slots[0].slot_idx = 0U;
   if (ptok_encoder_create(vocab, &pool->slots[0].enc) != PTOK_OK) {
@@ -2537,6 +2555,10 @@ static ptok_thread_pool_t *pool_create(const ptok_vocab_t *vocab) {
 static size_t pool_ensure_slots(ptok_encoder_t *enc, size_t want_slots) {
   if (want_slots > PTOK_MAX_PAR_WORKERS) {
     want_slots = PTOK_MAX_PAR_WORKERS;
+  }
+  if (enc->pool != NULL && enc->pool->owner_pid != getpid()) {
+    pool_abandon_forked_child(enc->pool);
+    enc->pool = NULL;
   }
   if (enc->pool == NULL) {
     enc->pool = pool_create(enc->vocab);
@@ -2591,8 +2613,14 @@ static void pool_dispatch_and_wait(ptok_thread_pool_t *pool, size_t n_active) {
   }
 }
 
-static void pool_clear_caches(ptok_thread_pool_t *pool) {
+static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
+  ptok_thread_pool_t *pool = enc->pool;
   if (pool == NULL) {
+    return;
+  }
+  if (pool->owner_pid != getpid()) {
+    pool_abandon_forked_child(pool);
+    enc->pool = NULL;
     return;
   }
   for (size_t s = 0U; s <= pool->n_spawned; s++) {
@@ -2604,6 +2632,10 @@ static void pool_clear_caches(ptok_thread_pool_t *pool) {
 
 static void pool_destroy(ptok_thread_pool_t *pool) {
   if (pool == NULL) {
+    return;
+  }
+  if (pool->owner_pid != getpid()) {
+    pool_abandon_forked_child(pool);
     return;
   }
   pthread_mutex_lock(&pool->mu);
@@ -2956,7 +2988,12 @@ static ptok_status_t encode_ordinary_parallel_core(
   bounds[n_chunks] = text_len;
 
   if (n_chunks <= 1U) {
-    if (vocab->model_kind == PTOK_MODEL_BPE_BYTES && text_len > 0U) {
+    if (vocab->model_kind == PTOK_MODEL_BPE_BYTES &&
+        !vocab->byte_level_prefix_space &&
+        vocab->metaspace_prepend == PTOK_METASPACE_NONE &&
+        prof != PTOK_PROFILE_METASPACE_SPLIT &&
+        prof != PTOK_PROFILE_METASPACE_NOSPLIT &&
+        text_len > 0U) {
       bool valid_u8 = false;
       if (ptok_pretok_next_piece(prof, text, text_len, 0U, &valid_u8) == text_len) {
         ptok_status_t sp_st = PTOK_OK;

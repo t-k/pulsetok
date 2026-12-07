@@ -1941,6 +1941,7 @@ ptok_status_t ptok_decode_bytes(
         return PTOK_ERR_INVALID_TOKEN_ID;
       }
       if (((size_t)-1) - pos < (size_t)tlen) {
+        *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
       pos += (size_t)tlen;
@@ -2002,6 +2003,7 @@ ptok_status_t ptok_decode_bytes(
         return PTOK_ERR_INVALID_TOKEN_ID;
       }
       if (!checked_add_sz(pos, (size_t)tlen, &pos)) {
+        *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
     }
@@ -2022,6 +2024,7 @@ ptok_status_t ptok_decode_bytes(
     }
     size_t next_pos = 0U;
     if (!checked_add_sz(pos, (size_t)tlen, &next_pos)) {
+      *out_len = (size_t)-1;
       return PTOK_ERR_BUFFER_TOO_SMALL;
     }
     if (next_pos <= out_cap && out_bytes != NULL) {
@@ -2166,13 +2169,16 @@ ptok_status_t ptok_decode_text(
       for (uint32_t j = 0U; j < tlen; j++) {
         if (!emit_metaspace_filtered_byte(
               blob[off + j], apply_meta, strip_this, pend, &npend, out_bytes, out_cap, &pos)) {
+          *out_len = (size_t)-1;
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }
       }
       if (npend >= 1U && !decode_emit_byte(pend[0], out_bytes, out_cap, &pos)) {
+        *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
       if (npend == 2U && !decode_emit_byte(pend[1], out_bytes, out_cap, &pos)) {
+        *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
       logical_idx++;
@@ -2224,13 +2230,16 @@ ptok_status_t ptok_decode_text(
         uint8_t b = blob[id_tbl[tokens[r]].off];
         if (!emit_metaspace_filtered_byte(
               b, apply_meta, strip_this, pend, &npend, out_bytes, out_cap, &pos)) {
+          *out_len = (size_t)-1;
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }
       }
       if (npend >= 1U && !decode_emit_byte(pend[0], out_bytes, out_cap, &pos)) {
+        *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
       if (npend == 2U && !decode_emit_byte(pend[1], out_bytes, out_cap, &pos)) {
+        *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
     } else {
@@ -2238,6 +2247,7 @@ ptok_status_t ptok_decode_text(
         if (!decode_emit_byte(0xEFU, out_bytes, out_cap, &pos) ||
             !decode_emit_byte(0xBFU, out_bytes, out_cap, &pos) ||
             !decode_emit_byte(0xBDU, out_bytes, out_cap, &pos)) {
+          *out_len = (size_t)-1;
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }
       }

@@ -696,8 +696,8 @@ void proof_parallel_split_equiv(void) {
 }
 
 /* Harness 17: Pair-Verified Linear Backtracking BPE (`bpe_merge_linear_backtrack_into`)
-   symbolic 1..2-byte equivalence (with `pair2_to_rank` direct lookup) + concrete 3-byte
-   rank-inversion backtrack (`"abc"` -> `['a', "bc"]` when `rank("bc")=3 < rank("ab")=4`)
+   symbolic 1..2-byte equivalence (with `max_token_bytes = 2U` probing `hash_slots` directly)
+   + concrete 3-byte rank-inversion backtrack (`"abc"` -> `['a', "bc"]` when `rank("bc")=3 < rank("ab")=4`)
    and 3-byte non-constructible orphan rejection (`"aca"` rank 5 without `"ac"`/`"ca"` -> `['a','c','a']`). */
 void proof_bpe_linear_backtrack_equiv(void) {
   static const uint32_t k_lin_byte_rank[256] = {

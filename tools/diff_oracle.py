@@ -871,7 +871,77 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     # Re-initialization after all in-flight parallel calls have finished must succeed cleanly
     shared_py_enc.__init__(str(cl_ptok), True)
     assert shared_py_enc.encode_ordinary_parallel(payloads[0], 2) == expected[0]
-    print("[diff-oracle] r50k parallel boundary & 8-thread shared Python Encoder stress checks passed.")
+
+    # CPython GC callback synchronous re-entrancy test (`PyList_New` / allocation re-entering same `Encoder`):
+    # verifies outer `tok_buf` is never clobbered or use-after-free'd even if a GC hook grows `tok_buf`
+    # and attempts `__init__` while an outer `encode_ordinary` / `decode_bytes` call is active!
+    import gc
+
+    reentrant_hits = 0
+    in_active_c_call = False
+    cb_errors: list[BaseException] = []
+    big_reentrant_str = "alpha beta gamma delta 12345 " * 5000
+    exp_big_reentrant = cl_enc.encode_ordinary(big_reentrant_str)
+
+    def run_reentrant_probe() -> None:
+        nonlocal reentrant_hits
+        reentrant_hits += 1
+        inner_ids = shared_py_enc.encode_ordinary(big_reentrant_str)
+        assert inner_ids == exp_big_reentrant
+        inner_cold = shared_py_enc.encode_ordinary_cold(big_reentrant_str)
+        assert inner_cold == exp_big_reentrant
+        inner_par = shared_py_enc.encode_ordinary_parallel(big_reentrant_str, 4)
+        assert inner_par == exp_big_reentrant
+        assert shared_py_enc.decode_bytes(inner_ids) == big_reentrant_str.encode("utf-8")
+        shared_py_enc.clear_cache()
+        try:
+            shared_py_enc.__init__(str(cl_ptok), True)
+            raise AssertionError("re-entrant __init__ during active call must raise RuntimeError")
+        except RuntimeError:
+            pass
+
+    def gc_reenter_cb(phase: str, _info: object) -> None:
+        if phase == "start" and in_active_c_call and reentrant_hits < 6:
+            try:
+                run_reentrant_probe()
+            except BaseException as exc:  # noqa: BLE001
+                cb_errors.append(exc)
+
+    class ReentrantTokenId:
+        def __init__(self, tok_id: int, trigger: bool) -> None:
+            self._tok_id = tok_id
+            self._trigger = trigger
+
+        def __index__(self) -> int:
+            if self._trigger:
+                run_reentrant_probe()
+                gc.collect()
+            return self._tok_id
+
+    fresh_reent_enc = _pulsetok_pyext.Encoder(str(cl_ptok), True)
+    shared_py_enc = fresh_reent_enc
+    gc.callbacks.append(gc_reenter_cb)
+    try:
+        outer_str = "short outer payload with container triggers " * 40
+        exp_outer = cl_enc.encode_ordinary(outer_str)
+        for _ in range(3):
+            got_outer = shared_py_enc.encode_ordinary(outer_str)
+            assert got_outer == exp_outer
+            wrapped_ids = [
+                ReentrantTokenId(t, idx == len(got_outer) // 2)
+                for idx, t in enumerate(got_outer)
+            ]
+            in_active_c_call = True
+            try:
+                assert shared_py_enc.decode_bytes(wrapped_ids) == outer_str.encode("utf-8")
+            finally:
+                in_active_c_call = False
+    finally:
+        gc.callbacks.remove(gc_reenter_cb)
+    if cb_errors:
+        raise cb_errors[0]
+    assert reentrant_hits >= 6, f"expected >= 6 re-entrancy hits, got {reentrant_hits}"
+    print("[diff-oracle] r50k parallel boundary, GC re-entrancy & 8-thread shared Python Encoder stress checks passed.")
 
 
 def main() -> int:

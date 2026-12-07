@@ -1,9 +1,9 @@
 # pulsetok
 
-`pulsetok` is a zero-dependency, formally verified **C11 LLM Tokenizer** (`libpulsetok.dylib` = **170.5 KiB**) achieving **#1 performance across every single cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while preserving 100% formal verification and exact token-ID compatibility:
+`pulsetok` is a zero-dependency, formally verified **C11 LLM Tokenizer** (`libpulsetok.dylib` = **170.5 KiB**) achieving **#1 native performance across every cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
 - **Phase 1 — OpenAI `tiktoken` Byte-Level BPE**: `r50k_base` / `gpt2` / `p50k_base` / `p50k_edit`, `cl100k_base`, and `o200k_base`, plus precompiled zero-copy `PTOK` v1 `mmap` images and special-token policies.
 - **Phase 2 — HuggingFace `tokenizer.json` BPE**: Pure C11 RFC 8259 fail-close loader (`ptok_vocab_load_hf_json_{mem,file}`) and zero-copy `PTOK` v2 `mmap` images supporting GPT-2 / RoBERTa (`ByteLevel` `use_regex=true|false`, `add_prefix_space=true|false`) / Llama 3 (`PTOK_PROFILE_LLAMA3`, `ignore_merges=true`, up to `1,024` special tokens) / Qwen 2.5–3 & DeepSeek (`ByteLevel` + `IndividualDigits`), Llama 2 / Mistral / Gemma (`Metaspace` `▁` + `<0xXX>` `byte_fallback` + `Prepend/Replace` normalizer), explicit `(left_id, right_id) -> (rank, merged_id)` merges (`rank != merged_id`), and streaming zero-allocation `ptok_decode_text`.
-- **Phase 3 & All-Cell Complete Domination**: SentencePiece / HuggingFace `Unigram` Viterbi DP (`"type": "Unigram"`, `<0xXX>` `byte_fallback`, `fuse_unk`, `ByteLevel` Unigram), **F\*-proved Pair-Verified $O(N)$ Linear Backtracking BPE** (`theorem_pair_verified_bpe_encode_piece`) with 1-token-right-confirmed `(left_tok, 16B)` step memoization and seamless 4-ary Floyd min-heap fallback, **Seam-Verified Multi-Thread Single-Piece Parallel BPE**, user-space spin-then-park persistent `pthread` worker pool (`ptok_encode_ordinary_parallel_reuse`), 128-byte direct-mapped L2 piece cache + 2 MiB bounded 8-slot large-piece cache, overlapping inline 1/2/4/8-byte exact byte decoder, and lazy `PyLong` token-ID interning.
+- **Phase 3 & All-Cell Complete Domination**: SentencePiece / HuggingFace `Unigram` Viterbi DP (`"type": "Unigram"`, `<0xXX>` `byte_fallback`, `fuse_unk`, `ByteLevel` Unigram), **Pair-Verified Bounded Linear Backtracking BPE** (soundness of the local 2-token pair-window criterion is proved on the pure BPE specification in F\* via `theorem_pair_verified_bpe_encode_piece`, while the C11 encoder runs a `4 * N + 16` step-budgeted scan with 1-token-right-confirmed `(left_tok, 16B)` step memoization and seamless $O(N \log N)$ 4-ary Floyd min-heap fallback, verified via CBMC + unit/differential tests), **Seam-Verified Multi-Thread Single-Piece Parallel BPE**, `fork()`-safe user-space spin-then-park persistent `pthread` worker pool (`ptok_encode_ordinary_parallel_reuse`), 128-byte direct-mapped L2 piece cache + 2 MiB bounded 8-slot large-piece cache, overlapping inline 1/2/4/8-byte exact byte decoder, and lazy `PyLong` token-ID interning.
 
 Engineered with a **layered formal verification stack**:
 - **Pure F\*** (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`) — BPE round-trip, unassigned-gap rejection, **Local-to-Global Pair-Boundary BPE Optimality Theorem (`lemma_local_windows_imply_global_bpe`, `theorem_pair_verified_bpe_encode_piece`)**, GPT-2 256-byte ↔ Unicode bijection, `<0xXX>` canonical bijection, Metaspace `never`/`always` round-trip, and integer-score Unigram Viterbi soundness & Bellman optimal substructure (`targeted-mutation-fstar`: **42/42 + 63/63 killed, 0 `SPEC GAP`s**).
@@ -27,8 +27,8 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust a
 
 | Engine | Language | Native Binary Size | Relative Size | `tiktoken` Exact? | HF `tokenizer.json` BPE & Unigram? |
 | --- | --- | ---: | ---: | --- | --- |
-| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **170.5 KiB** (`174,592` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
-| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **189.8 KiB** (`194,392` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
+| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **170.5 KiB** (`174,640` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
+| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **190.3 KiB** (`194,824` B) | **1.1x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
 | `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 1.9x | Yes | `.tiktoken` only |
 | `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 2.0x+ | Yes | `.tiktoken` only |
 | OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 16.7x | Reference | `.tiktoken` only |
@@ -81,7 +81,9 @@ Output & concurrency contracts:
 | `o200k_base` | Adversarial Homogeneous (64 KiB) | 12.2 | 850.8 | 694.4 | 1,689.1 | **2,140.4† (2.52x vs splintr)** | 1,914.7 | **5,124.1** | **5,563.8† (2.91x vs Giga u32)** |
 | `o200k_base` | Adversarial Heterogeneous (64 KiB) | 11.7 | 417.4 | 360.9 | 1,467.1 | **1,690.7† (4.05x vs splintr)** | 1,454.3 | **4,325.3** | **5,246.6† (3.61x vs Giga u32)** |
 
-### 3C. Exact Byte Decode Throughput (MiB/s — 10/10 Cells Won)
+### 3C. Exact Byte Decode Throughput (MiB/s — 10/10 Cells Won in C `u8[]` & 10/10 Among Python `list[int]` Decoders)
+
+*Note on input contracts: `tiktoken`, `Quicktok`, `splintr`, and `pulsetok` Py unbox a Python `list[int]` on every call (`pulsetok` Py wins 10/10 among `list[int]` decoders), whereas `Gigatoken` (`ndarray[u32]`) decodes a pre-packed contiguous NumPy `uint32[]` buffer and `pulsetok` 1T (C) decodes a contiguous C `uint32_t[]` buffer (`pulsetok` 1T (C) wins 10/10 overall).*
 
 | Encoding | Workload | `tiktoken` (`list[int]`) | `Quicktok` (`list[int]`) | `splintr` (`list[int]`) | `Gigatoken` (`ndarray[u32]`) | **`pulsetok` Py (`list[int]`)** | **`pulsetok` 1T (C `u8[]`)** |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

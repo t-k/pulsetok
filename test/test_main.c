@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static uint8_t b64_enc_sextet(uint8_t v) {
@@ -723,6 +724,8 @@ static void *small_stack_worker(void *arg) {
   ptok_encoder_t *enc = NULL;
   assert(ptok_encoder_create(v, &enc) == PTOK_OK);
   assert(ptok_encode_ordinary_reuse(enc, het, sizeof(het), toks, 140U, &n) == PTOK_OK && n > 0U);
+  assert(ptok_encode_ordinary_parallel_reuse(enc, het, sizeof(het), 2U, toks, 140U, &n) == PTOK_OK && n > 0U);
+  assert(ptok_encode_ordinary_parallel(v, het, sizeof(het), 2U, toks, 140U, &n) == PTOK_OK && n > 0U);
   ptok_encoder_free(enc);
   return NULL;
 }
@@ -1426,10 +1429,9 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
            (const uint8_t *)buf, blen, PTOK_PROFILE_CL100K, NULL, 0U, &v) == PTOK_OK);
   free(buf);
 
-  /* 1. Single 72,000-byte heterogeneous piece (`> 64 KiB`, zero newlines/spaces) slicing right
-        through `"abcabcaqxzw..."` boundaries at 16 KiB / 32 KiB / 48 KiB seams!
-        Cross-check `bpe_merge_linear_backtrack` AND `ptok_encode_ordinary_parallel[_reuse]` (1..16T)
-        against reference 4-ary heap BPE (`ptok_encode_single_piece`) and verify exact round-trip! */
+  /* 1. Independent O(N^2) bottom-up greedy BPE reference check on 512-byte slice (cross-checking
+        `bpe_merge_linear_backtrack` itself against an independent non-backtracking implementation!),
+        plus 72,000-byte single-piece seam-verified parallel check across 1..16 threads! */
   const char *pat = "abcabcabcaqxzwbcabcabca";
   size_t pat_len = strlen(pat);
   size_t het_len = 72000U;
@@ -1440,6 +1442,43 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
   assert(het != NULL && t_ref != NULL && t_par != NULL && dec != NULL);
   for (size_t i = 0U; i < het_len; i++) {
     het[i] = (uint8_t)pat[i % pat_len];
+  }
+
+  {
+    /* Standalone O(N^2) naive greedy reference on 512-byte slice `het[0..512)` (`> 64B`, so `ptok_encode_ordinary`
+       uses `bpe_merge_linear_backtrack`!) */
+    enum { K_NAIVE_N = 512 };
+    uint32_t naive_toks[K_NAIVE_N];
+    uint16_t naive_starts[K_NAIVE_N + 1];
+    size_t naive_cnt = K_NAIVE_N;
+    for (size_t i = 0U; i < K_NAIVE_N; i++) {
+      naive_toks[i] = v->byte_to_rank[het[i]];
+      naive_starts[i] = (uint16_t)i;
+    }
+    naive_starts[K_NAIVE_N] = K_NAIVE_N;
+    while (naive_cnt >= 2U) {
+      uint32_t best_r = PTOK_RANK_NONE;
+      size_t best_i = 0U;
+      for (size_t i = 0U; i + 1U < naive_cnt; i++) {
+        size_t s = naive_starts[i], e = naive_starts[i + 2U];
+        uint32_t r = ptok_vocab_lookup_bytes(v, het + s, e - s);
+        if (r < best_r) {
+          best_r = r;
+          best_i = i;
+        }
+      }
+      if (best_r == PTOK_RANK_NONE) break;
+      naive_toks[best_i] = best_r;
+      for (size_t k = best_i + 1U; k + 1U < naive_cnt; k++) {
+        naive_toks[k] = naive_toks[k + 1U];
+        naive_starts[k] = naive_starts[k + 1U];
+      }
+      naive_starts[naive_cnt - 1U] = naive_starts[naive_cnt];
+      naive_cnt--;
+    }
+    size_t n512 = 0U;
+    assert(ptok_encode_ordinary(v, het, K_NAIVE_N, t_par, K_NAIVE_N + 8U, &n512) == PTOK_OK);
+    assert(n512 == naive_cnt && memcmp(t_par, naive_toks, naive_cnt * sizeof(uint32_t)) == 0);
   }
 
   ptok_encoder_t *enc = NULL;
@@ -1500,6 +1539,121 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     size_t bo_n = 0U;
     assert(ptok_encode_ordinary_reuse(enc, big_p, 200000U, big_o, 200016U, &bo_n) == PTOK_OK);
     assert(enc->large_cache_alloc_bytes <= PTOK_LARGE_CACHE_MAX_TOTAL_BYTES);
+    size_t exact_sum = 0U;
+    for (size_t s = 0U; s < PTOK_LARGE_CACHE_SLOTS; s++) {
+      exact_sum += (size_t)enc->large_cache[s].cap_bytes +
+                   (size_t)enc->large_cache[s].cap_toks * sizeof(uint32_t);
+    }
+    assert(enc->large_cache_alloc_bytes == exact_sum);
+  }
+
+  /* 5. `fork()` safety after initializing persistent worker pool in parent:
+        child must safely abandon inherited dead pool handles, re-spawn its own pool on
+        `ptok_encode_ordinary_parallel_reuse`, produce bit-exact IDs, and `ptok_encoder_free` without hang! */
+  {
+    assert(ptok_encode_ordinary_parallel_reuse(
+             enc, het, het_len, 4U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+    assert(enc->pool != NULL);
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+      alarm(5U);
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define PTOK_UNDER_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_THREAD__) && !defined(PTOK_UNDER_TSAN)
+#define PTOK_UNDER_TSAN 1
+#endif
+      size_t child_n = 0U;
+      ptok_encoder_clear_cache(enc);
+#ifdef PTOK_UNDER_TSAN
+      /* LLVM TSan forbids `pthread_create` in a post-multi-threaded-fork child (`die_after_fork=1`);
+         still verify `clear_cache` + `reuse` + `ptok_encoder_free` safely abandon dead parent threads! */
+      if (ptok_encode_ordinary_reuse(
+            enc, het, het_len, t_par, het_len + 16U, &child_n) != PTOK_OK ||
+          child_n != n_ref ||
+          memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) != 0) {
+        _exit(2);
+      }
+#else
+      if (ptok_encode_ordinary_parallel_reuse(
+            enc, het, het_len, 4U, t_par, het_len + 16U, &child_n) != PTOK_OK ||
+          child_n != n_ref ||
+          memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) != 0) {
+        _exit(2);
+      }
+#endif
+      ptok_encoder_free(enc);
+      _exit(0);
+    }
+    int wstatus = 0;
+    assert(waitpid(pid, &wstatus, 0) == pid);
+    assert(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+  }
+
+  /* 6. `PTOK` v2 `BPE_BYTES` with `byte_level_prefix_space = true` on a 72,000-byte single piece:
+        parallel APIs MUST NOT bypass leading `' '` prefix preprocessing! */
+  {
+    uint8_t aps_blob[256U + 6U];
+    ptok_build_tok_t aps_toks[257U];
+    for (uint32_t b = 0U; b < 256U; b++) {
+      aps_blob[b] = (uint8_t)b;
+      aps_toks[b].surface_off = b;
+      aps_toks[b].surface_len = 1U;
+      aps_toks[b].decoded_off = b;
+      aps_toks[b].decoded_len = 1U;
+      aps_toks[b].token_id = b;
+      aps_toks[b].is_byte_fallback_tok = false;
+      aps_toks[b].fallback_byte = 0U;
+    }
+    memcpy(aps_blob + 256U, " alpha", 6U);
+    aps_toks[256U].surface_off = 256U;
+    aps_toks[256U].surface_len = 6U;
+    aps_toks[256U].decoded_off = 256U;
+    aps_toks[256U].decoded_len = 6U;
+    aps_toks[256U].token_id = 256U;
+    aps_toks[256U].is_byte_fallback_tok = false;
+    aps_toks[256U].fallback_byte = 0U;
+
+    ptok_vocab_build_desc_t aps_desc;
+    memset(&aps_desc, 0, sizeof(aps_desc));
+    aps_desc.profile = PTOK_PROFILE_CL100K;
+    aps_desc.model_kind = PTOK_MODEL_BPE_BYTES;
+    aps_desc.is_byte_level = true;
+    aps_desc.byte_level_prefix_space = true;
+    aps_desc.blob = aps_blob;
+    aps_desc.blob_len = sizeof(aps_blob);
+    aps_desc.mergeables = aps_toks;
+    aps_desc.n_mergeables = 257U;
+
+    ptok_vocab_t *v_aps = NULL;
+    assert(ptok_vocab_build_from_desc(&aps_desc, &v_aps) == PTOK_OK);
+    uint8_t *aps_img = NULL;
+    size_t aps_img_len = 0U;
+    assert(ptok_vocab_save_image_mem(v_aps, &aps_img, &aps_img_len) == PTOK_OK);
+    assert(aps_img[4] == 2U);
+    ptok_vocab_t *v_aps_v2 = NULL;
+    assert(ptok_vocab_from_image_borrowed(aps_img, aps_img_len, true, &v_aps_v2) == PTOK_OK);
+    assert(v_aps_v2->model_kind == PTOK_MODEL_BPE_BYTES && v_aps_v2->byte_level_prefix_space);
+    ptok_encoder_t *e_aps = NULL;
+    assert(ptok_encoder_create(v_aps_v2, &e_aps) == PTOK_OK);
+    size_t n_aps_1t = 0U, n_aps_8t = 0U, n_aps_8tr = 0U;
+    uint32_t *t_aps_ref = (uint32_t *)malloc((het_len + 16U) * sizeof(uint32_t));
+    assert(t_aps_ref != NULL);
+    assert(ptok_encode_ordinary(v_aps_v2, het, het_len, t_aps_ref, het_len + 16U, &n_aps_1t) == PTOK_OK);
+    assert(t_aps_ref[0] == v_aps_v2->byte_to_rank[0x20U]); /* leading `' '` prepended! */
+    assert(ptok_encode_ordinary_parallel(v_aps_v2, het, het_len, 4U, t_par, het_len + 16U, &n_aps_8t) == PTOK_OK);
+    assert(n_aps_8t == n_aps_1t && memcmp(t_par, t_aps_ref, n_aps_1t * sizeof(uint32_t)) == 0);
+    assert(ptok_encode_ordinary_parallel_reuse(e_aps, het, het_len, 4U, t_par, het_len + 16U, &n_aps_8tr) == PTOK_OK);
+    assert(n_aps_8tr == n_aps_1t && memcmp(t_par, t_aps_ref, n_aps_1t * sizeof(uint32_t)) == 0);
+    free(t_aps_ref);
+    ptok_encoder_free(e_aps);
+    ptok_vocab_free(v_aps_v2);
+    free(aps_img);
+    ptok_vocab_free(v_aps);
   }
   free(big_o);
   free(big_p);

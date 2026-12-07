@@ -450,6 +450,7 @@ def main() -> int:
             assert (
                 lib.ptok_decode_bytes(vocab_ptr, tok_arr, n_toks, dec_arr, out_cap, ctypes.byref(out_len)) == 0
                 and out_len.value == n_bytes
+                and bytes(dec_arr[: out_len.value]) == raw_bytes
             )
 
             hf_ids = hf_tok.encode(text, add_special_tokens=False).ids

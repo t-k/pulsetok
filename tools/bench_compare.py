@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""8-engine head-to-head tokenizer benchmark (Phase 1 + Phase 2 + Phase 3):
+"""8-engine head-to-head tokenizer benchmark (OpenAI encodings, Hugging Face BPE and Unigram, BERT and CLIP):
 Compares pulsetok (formally verified C11) against:
   - Gigatoken 0.11.0 (Rust, multi-threaded + 512 MiB persistent worker cache)
   - Quicktok 0.4.0 (C++)
@@ -15,6 +15,7 @@ from __future__ import annotations
 import array
 import ctypes
 import hashlib
+import filecmp
 import json
 import pathlib
 import re
@@ -792,8 +793,8 @@ def main() -> int:
         lib.ptok_encoder_free(enc_ptr)
         lib.ptok_vocab_free(vocab_ptr)
 
-    # Section 4: Phase 2 (`tokenizer.json` BPE) & Phase 3 (`SentencePiece Unigram`) throughput
-    print("=== 4. Phase 2 (HF tokenizer.json BPE) & Phase 3 (SentencePiece Unigram) Throughput (MiB/s) ===")
+    # Section 4: Hugging Face `tokenizer.json` BPE and SentencePiece-style Unigram throughput
+    print("=== 4. Hugging Face tokenizer.json BPE & Unigram Throughput (MiB/s) ===")
     phdr = (
         f"{'HF Model / Workload':42} | {'HF(cold)':>8} | {'HF(warm)':>8} | "
         f"{'ptok Py':>8} | {'ptok 1T(C)':>10} | {'ptok 8T(C)':>10}"
@@ -1065,8 +1066,12 @@ def main() -> int:
     import pulsetok as pulsetok_pkg  # type: ignore[import-not-found]
 
     # The package must use the extension this run built, not an older copy inside `python/pulsetok`.
+    # `run-bench.sh` copies the new build there when a copy exists, so compare the bytes, not the paths.
     ext_file = pathlib.Path(pulsetok_pkg._cext.__file__).resolve()
-    assert ext_file == pathlib.Path(_pulsetok_pyext.__file__).resolve(), f"pulsetok imported a stale extension: {ext_file}"
+    built_file = pathlib.Path(_pulsetok_pyext.__file__).resolve()
+    assert ext_file == built_file or filecmp.cmp(ext_file, built_file, shallow=False), (
+        f"pulsetok imported a stale extension: {ext_file}"
+    )
 
     from tools.bench_real_text import run_section
 

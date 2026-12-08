@@ -36,7 +36,9 @@ from tokenizers.pre_tokenizers import ByteLevel, Split
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build"
 CLI = BUILD_DIR / "ptok_cli"
-DYLIB = BUILD_DIR / "libpulsetok.dylib"
+# Built by `make bench` as `build/libpulsetok.dylib` on macOS and `build/libpulsetok.so` elsewhere.
+SHLIB_EXT = "dylib" if sys.platform == "darwin" else "so"
+DYLIB = BUILD_DIR / f"libpulsetok.{SHLIB_EXT}"
 VOCAB_DIR = BUILD_DIR / "vocab"
 
 sys.path.insert(0, str(ROOT))
@@ -77,7 +79,7 @@ except Exception:
 
 # BlingFire is built from source by scripts/run-bench.sh; its bundled model matches bert-base-uncased.
 BLINGFIRE_DIR = BUILD_DIR / "blingfire"
-BLINGFIRE_LIB = BLINGFIRE_DIR / "libblingfiretokdll.dylib"
+BLINGFIRE_LIB = BLINGFIRE_DIR / f"libblingfiretokdll.{SHLIB_EXT}"
 BLINGFIRE_BERT_MODEL = BLINGFIRE_DIR / "src" / "dist-pypi" / "blingfire" / "bert_base_tok.bin"
 BERT_SPECIAL_LITERAL = re.compile(r"\[(UNK|CLS|SEP|PAD|MASK)\]")
 
@@ -412,7 +414,7 @@ def main() -> int:
     print("=== 1. Native Compiled Binary Size Comparison (8 Engines, macOS ARM64) ===")
     for k, sz in sorted(sizes.items(), key=lambda kv: kv[1]):
         ratio = sz / sizes["pulsetok_c11_dylib"]
-        print(f"  {k:24s}: {sz:11,d} bytes ({sz / 1024:8.1f} KiB)  [{ratio:5.1f}x vs libpulsetok.dylib]")
+        print(f"  {k:24s}: {sz:11,d} bytes ({sz / 1024:8.1f} KiB)  [{ratio:5.1f}x vs {DYLIB.name}]")
     print()
 
     corpora = build_corpora()

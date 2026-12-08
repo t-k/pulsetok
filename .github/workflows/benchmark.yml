@@ -48,6 +48,7 @@ jobs:
             uv --version
             make bench
           } 2>&1 | tee build/bench_run.log
+          test "${PIPESTATUS[0]}" -eq 0
 
       - name: Verify full benchmark report
         run: |
@@ -67,6 +68,67 @@ jobs:
         uses: actions/upload-artifact@v4.6.2
         with:
           name: benchmark-macos-arm64
+          path: |
+            build/bench_results.json
+            build/bench_run.log
+          if-no-files-found: error
+          retention-days: 1
+
+  benchmark-linux:
+    name: Tokenizer benchmark (Linux x86-64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install benchmark prerequisites
+        run: |
+          python -m pip install --only-binary=:all: uv==0.13.10
+          sudo apt-get update
+          sudo apt-get install -y clang libpcre2-dev
+          test -f /usr/include/pcre2.h
+
+      - name: Run tokenizer benchmark
+        shell: bash
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          mkdir -p build
+          {
+            git rev-parse HEAD
+            uname -a
+            nproc
+            clang --version
+            python --version
+            uv --version
+            make bench CC=clang
+          } 2>&1 | tee build/bench_run.log
+          test "${PIPESTATUS[0]}" -eq 0
+
+      - name: Verify benchmark report
+        run: |
+          jq -e '
+            (.workloads | length > 0) and
+            (.phase2_phase3_hf_workloads | length > 0) and
+            (.hf_wordpiece_clip_workloads | length == 5)
+          ' build/bench_results.json
+
+      - name: Write benchmark job summary
+        run: python tools/bench_summary.py build/bench_results.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: benchmark-linux-x64
           path: |
             build/bench_results.json
             build/bench_run.log

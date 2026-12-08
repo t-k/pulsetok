@@ -8,9 +8,41 @@ EXTSUF=$(uv run --no-project --python "$PY_VER" python3 -c 'import sysconfig; pr
 
 mkdir -p build
 
+# macOS and Linux differ in the compiler path, how a CPython extension is linked, and the shared
+# library suffix. Other systems are not supported by this script.
+case "$(uname -s)" in
+  Darwin)
+    CC_BENCH=/usr/bin/clang
+    CXX_BENCH=/usr/bin/clang++
+    EXT_LINK="-bundle -undefined dynamic_lookup"
+    STRIP_LINK="-Wl,-dead_strip,-x"
+    SECTION_FLAGS=""
+    SHLIB_EXT=dylib
+    SHLIB_LINK="-dynamiclib"
+    BF_PLATFORM="-DBLING_FIRE_MAC"
+    PCRE2_PREFIX=/opt/homebrew/opt/pcre2
+    ;;
+  Linux)
+    CC_BENCH=${CC:-cc}
+    CXX_BENCH=${CXX:-c++}
+    EXT_LINK="-shared"
+    STRIP_LINK="-Wl,--gc-sections,-s"
+    SECTION_FLAGS="-ffunction-sections -fdata-sections"
+    SHLIB_EXT=so
+    SHLIB_LINK="-shared"
+    BF_PLATFORM=""
+    PCRE2_PREFIX=/usr
+    ;;
+  *)
+    echo "make bench supports macOS and Linux only (found $(uname -s))" >&2
+    exit 1
+    ;;
+esac
+
 # Use the wheel's optimization and visibility settings for the CPython extension.
-/usr/bin/clang -std=c11 -Os -flto -fvisibility=hidden -Wall -Wextra -Werror \
-  -bundle -undefined dynamic_lookup -fPIC \
+# shellcheck disable=SC2086
+"$CC_BENCH" -std=c11 -Os -flto -fvisibility=hidden $SECTION_FLAGS -Wall -Wextra -Werror \
+  $EXT_LINK -fPIC \
   -Inative/runtime -Inative/include -Inative/generated -Inative/src -I"$PYINC" \
   native/generated/PtokWire.c \
   native/src/ptok_utf8_ucat.c \
@@ -21,12 +53,12 @@ mkdir -p build
   native/src/ptok_hf_json.c \
   native/src/ptok_bpe.c \
   tools/pulsetok_pyext.c \
-  -Wl,-dead_strip,-x \
+  $STRIP_LINK \
   -o "build/_pulsetok_pyext${EXTSUF}"
 
 # Optionally build TokenDagger 0.1.1 (C++17 + PCRE2 JIT) if pcre2 headers/libs are installed
 TD_ROOT="build/tokendagger_ext/tokendagger-0.1.1"
-if [ -f /opt/homebrew/opt/pcre2/include/pcre2.h ] && [ ! -f "${TD_ROOT}/tokendagger/_tokendagger_core${EXTSUF}" ]; then
+if [ -f "${PCRE2_PREFIX}/include/pcre2.h" ] && [ ! -f "${TD_ROOT}/tokendagger/_tokendagger_core${EXTSUF}" ]; then
   uv run --python "$PY_VER" python3 -c '
 import io, json, pathlib, tarfile, urllib.request
 dst = pathlib.Path("build/tokendagger_ext")
@@ -40,11 +72,12 @@ with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
         if not m.name.endswith((".o", ".a", ".so")):
             tf.extract(m, dst, filter="data")
 '
-  /usr/bin/clang++ -std=c++17 -O3 -bundle -undefined dynamic_lookup -fPIC -w \
+  # shellcheck disable=SC2086
+  "$CXX_BENCH" -std=c++17 -O3 $EXT_LINK -fPIC -w \
     -I"${TD_ROOT}/src/tiktoken" -I"${TD_ROOT}/src" -I"${TD_ROOT}/extern/pybind11/include" \
-    -I"$PYINC" -I/opt/homebrew/opt/pcre2/include \
+    -I"$PYINC" -I"${PCRE2_PREFIX}/include" \
     "${TD_ROOT}/src/tiktoken/tiktoken.cpp" "${TD_ROOT}/src/py_binding.cpp" \
-    -L/opt/homebrew/opt/pcre2/lib -lpcre2-8 \
+    -L"${PCRE2_PREFIX}/lib" -lpcre2-8 \
     -o "${TD_ROOT}/tokendagger/_tokendagger_core${EXTSUF}"
 fi
 
@@ -52,16 +85,17 @@ fi
 # The benchmark reports BlingFire as n/a when this build is unavailable.
 BF_ROOT="build/blingfire"
 BF_COMMIT="18e9a19e586095fb60d629fa850fb610d5bca605"
-if [ ! -f "${BF_ROOT}/libblingfiretokdll.dylib" ]; then
+if [ ! -f "${BF_ROOT}/libblingfiretokdll.${SHLIB_EXT}" ]; then
   mkdir -p "${BF_ROOT}/src"
   if (cd "${BF_ROOT}/src" && git init -q . && \
       git fetch -q --depth 1 https://github.com/microsoft/BlingFire.git "$BF_COMMIT" && \
       git checkout -q FETCH_HEAD); then
-    /usr/bin/clang++ -std=c++11 -O3 -DNDEBUG -DHAVE_ICONV_LIB -DHAVE_NO_SPECSTRINGS \
-      -DBLING_FIRE_NOAP -DBLING_FIRE_NOWINDOWS -DBLING_FIRE_MAC -dynamiclib -fPIC -w \
+    # shellcheck disable=SC2086
+    "$CXX_BENCH" -std=c++11 -O3 -DNDEBUG -DHAVE_ICONV_LIB -DHAVE_NO_SPECSTRINGS \
+      -DBLING_FIRE_NOAP -DBLING_FIRE_NOWINDOWS $BF_PLATFORM $SHLIB_LINK -fPIC -w \
       -I"${BF_ROOT}/src/blingfireclient.library/inc" -I"${BF_ROOT}/src/blingfirecompile.library/inc" \
       "${BF_ROOT}"/src/blingfireclient.library/src/*.cpp "${BF_ROOT}"/src/blingfiretools/blingfiretokdll/*.cpp \
-      -o "${BF_ROOT}/libblingfiretokdll.dylib" || echo "BlingFire build failed; continuing without it" >&2
+      -o "${BF_ROOT}/libblingfiretokdll.${SHLIB_EXT}" || echo "BlingFire build failed; continuing without it" >&2
   else
     echo "BlingFire source fetch failed; continuing without it" >&2
   fi

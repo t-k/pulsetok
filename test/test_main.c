@@ -2223,6 +2223,37 @@ static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
     ptok_vocab_t *v_sdup = NULL;
     assert(ptok_vocab_load_hf_json_mem((const uint8_t *)same_stage_dup_json, strlen(same_stage_dup_json), &v_sdup) ==
            PTOK_ERR_CORRUPT_VOCAB);
+
+    /* Round-4 regressions:
+       AddedToken-only multi-byte UTF-8 ByteFallback (`<0xC3>` + `<0xA9>` -> `"é"`) + `Lowercase`
+       normalizer (`normalized=true`, lowering `<0xC3>` match key to `<0xc3>` while preserving
+       raw key `<0xC3>` across `.ptok` v3 save & reload!) */
+    const char *bf_added_multibyte_json =
+      "{"
+      "\"added_tokens\":["
+        "{\"id\":2,\"content\":\"<0xC3>\",\"special\":false,\"normalized\":true},"
+        "{\"id\":3,\"content\":\"<0xA9>\",\"special\":false,\"normalized\":true}"
+      "],"
+      "\"normalizer\":{\"type\":\"Lowercase\"},"
+      "\"pre_tokenizer\":{\"type\":\"Whitespace\"},"
+      "\"decoder\":{\"type\":\"ByteFallback\"},"
+      "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"byte_fallback\":true,"
+        "\"vocab\":{\"<unk>\":0,\"a\":1,\"<0xC3>\":2},\"merges\":[]}"
+      "}";
+    ptok_vocab_t *v_bfm = NULL;
+    assert(ptok_vocab_load_hf_json_mem(
+             (const uint8_t *)bf_added_multibyte_json, strlen(bf_added_multibyte_json), &v_bfm) == PTOK_OK);
+    uint8_t *bfm_img = NULL;
+    size_t bfm_img_len = 0U;
+    assert(ptok_vocab_save_image_mem(v_bfm, &bfm_img, &bfm_img_len) == PTOK_OK);
+    ptok_vocab_t *v_bfm_rel = NULL;
+    assert(ptok_vocab_from_image_borrowed(bfm_img, bfm_img_len, true, &v_bfm_rel) == PTOK_OK);
+    const uint32_t ea_ids[2] = {2U, 3U};
+    assert(ptok_decode_text(v_bfm_rel, ea_ids, 2U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
+    assert(dec_len == 2U && dec_buf[0] == 0xC3U && dec_buf[1] == 0xA9U);
+    ptok_vocab_free(v_bfm_rel);
+    free(bfm_img);
+    ptok_vocab_free(v_bfm);
   }
 }
 

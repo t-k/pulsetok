@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import os
 import pathlib
 import re
@@ -16,6 +17,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -408,13 +410,39 @@ def _get_windows_current_user_sid() -> str | None:  # pragma: no cover - Windows
     import ctypes
     from ctypes import wintypes
 
-    advapi32 = ctypes.windll.advapi32  # type: ignore[attr-defined]
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
     TOKEN_QUERY = 0x0008
     TokenUser = 1
 
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
     class SID_AND_ATTRIBUTES(ctypes.Structure):
-        _fields_ = [("Sid", wintypes.LPVOID), ("Attributes", wintypes.DWORD)]
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
 
     token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
@@ -430,11 +458,11 @@ def _get_windows_current_user_sid() -> str | None:  # pragma: no cover - Windows
         ):
             return None
         sid_attr = ctypes.cast(buf, ctypes.POINTER(SID_AND_ATTRIBUTES)).contents
-        str_ptr = wintypes.LPWSTR()
-        if not advapi32.ConvertSidToStringSidW(sid_attr.Sid, ctypes.byref(str_ptr)):
+        str_ptr = ctypes.c_void_p()
+        if not advapi32.ConvertSidToStringSidW(sid_attr.Sid, ctypes.byref(str_ptr)) or not str_ptr.value:
             return None
         try:
-            return str_ptr.value
+            return ctypes.wstring_at(str_ptr.value)
         finally:
             kernel32.LocalFree(str_ptr)
     finally:
@@ -445,26 +473,51 @@ def _get_windows_path_sddl(p: pathlib.Path) -> str | None:  # pragma: no cover -
     import ctypes
     from ctypes import wintypes
 
-    advapi32 = ctypes.windll.advapi32  # type: ignore[attr-defined]
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
     SE_FILE_OBJECT = 1
     SEC_INFO = 0x00000001 | 0x00000004  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
     SDDL_REVISION_1 = 1
 
-    psd = wintypes.LPVOID()
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+
+    psd = ctypes.c_void_p()
     rc = advapi32.GetNamedSecurityInfoW(
         str(p), SE_FILE_OBJECT, SEC_INFO, None, None, None, None, ctypes.byref(psd)
     )
-    if rc != 0 or not psd:
+    if rc != 0 or not psd.value:
         return None
     try:
-        sddl_ptr = wintypes.LPWSTR()
-        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            psd, SDDL_REVISION_1, SEC_INFO, ctypes.byref(sddl_ptr), None
+        sddl_ptr = ctypes.c_void_p()
+        if (
+            not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                psd, SDDL_REVISION_1, SEC_INFO, ctypes.byref(sddl_ptr), None
+            )
+            or not sddl_ptr.value
         ):
             return None
         try:
-            return sddl_ptr.value
+            return ctypes.wstring_at(sddl_ptr.value)
         finally:
             kernel32.LocalFree(sddl_ptr)
     finally:
@@ -475,17 +528,47 @@ def _harden_windows_new_dir_dacl(p: pathlib.Path, user_sid: str) -> None:  # pra
     import ctypes
     from ctypes import wintypes
 
-    advapi32 = ctypes.windll.advapi32  # type: ignore[attr-defined]
-    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p,
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+
     sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})"
-    psd = wintypes.LPVOID()
-    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        sddl, 1, ctypes.byref(psd), None
+    psd = ctypes.c_void_p()
+    if (
+        not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(psd), None
+        )
+        or not psd.value
     ):
         return
     try:
         dacl_present = wintypes.BOOL()
-        p_dacl = wintypes.LPVOID()
+        p_dacl = ctypes.c_void_p()
         dacl_defaulted = wintypes.BOOL()
         if advapi32.GetSecurityDescriptorDacl(
             psd, ctypes.byref(dacl_present), ctypes.byref(p_dacl), ctypes.byref(dacl_defaulted)
@@ -498,6 +581,104 @@ def _harden_windows_new_dir_dacl(p: pathlib.Path, user_sid: str) -> None:  # pra
         kernel32.LocalFree(psd)
 
 
+_MACOS_LIBC: Any = None
+_MACOS_ACL_WRITE_PERMS = frozenset(
+    {
+        "write",
+        "add_file",
+        "add_subdirectory",
+        "append",
+        "delete",
+        "delete_child",
+        "writeattr",
+        "writeextattr",
+        "writesecurity",
+        "chown",
+    }
+)
+
+
+def _get_macos_libc() -> Any:
+    global _MACOS_LIBC
+    if _MACOS_LIBC is None:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        libc.acl_get_link_np.restype = ctypes.c_void_p
+        libc.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ssize_t)]
+        libc.acl_to_text.restype = ctypes.c_void_p
+        libc.acl_free.argtypes = [ctypes.c_void_p]
+        libc.acl_free.restype = ctypes.c_int
+        _MACOS_LIBC = libc
+    return _MACOS_LIBC
+
+
+def _macos_acl_text_has_foreign_write(acl_text: str, euid: int) -> bool:
+    for raw_line in acl_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("!#acl"):
+            continue
+        fields = line.split(":")
+        if len(fields) < 6:
+            return True
+        kind, _guid, _name, id_str, action, perms_str = (
+            fields[0],
+            fields[1],
+            fields[2],
+            fields[3],
+            fields[4],
+            fields[5],
+        )
+        if action != "allow":
+            continue
+        perms = {p.strip() for p in perms_str.split(",") if p.strip()}
+        if not (perms & _MACOS_ACL_WRITE_PERMS):
+            continue
+        if kind == "user":
+            try:
+                if int(id_str) in (euid, 0):
+                    continue
+            except ValueError:
+                return True
+        return True
+    return False
+
+
+def _has_unsafe_posix_acl(p: pathlib.Path, euid: int) -> bool:
+    if sys.platform == "darwin":
+        import ctypes
+
+        try:
+            libc = _get_macos_libc()
+            acl_p = libc.acl_get_link_np(os.fsencode(p), 0x00000100)  # ACL_TYPE_EXTENDED
+            if not acl_p:
+                return False
+            try:
+                tlen = ctypes.c_ssize_t(0)
+                txt_p = libc.acl_to_text(acl_p, ctypes.byref(tlen))
+                if not txt_p:
+                    return True
+                try:
+                    acl_txt = ctypes.string_at(txt_p, tlen.value).decode("utf-8", "replace")
+                finally:
+                    libc.acl_free(txt_p)
+            finally:
+                libc.acl_free(acl_p)
+            return _macos_acl_text_has_foreign_write(acl_txt, euid)
+        except Exception:
+            return True
+    listxattr = getattr(os, "listxattr", None)
+    if callable(listxattr):
+        try:
+            xattrs = listxattr(p, follow_symlinks=False)
+            if "system.posix_acl_access" in xattrs or "system.posix_acl_default" in xattrs:
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def _is_trusted_cache_file(p: pathlib.Path) -> bool:
     try:
         st = os.lstat(p)
@@ -507,18 +688,47 @@ def _is_trusted_cache_file(p: pathlib.Path) -> bool:
             if _is_windows_reparse_point(st, p):
                 return False
         elif hasattr(os, "geteuid"):
-            if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
+            euid = os.geteuid()
+            if st.st_uid != euid or (st.st_mode & 0o022) != 0:
+                return False
+            if _has_unsafe_posix_acl(p, euid):
                 return False
         return True
     except OSError:
         return False
 
 
-def _verify_posix_ancestor_chain(cand_abs: pathlib.Path, *, strict_private: bool) -> bool:
+def _verify_posix_raw_lexical_walk(raw_path: pathlib.Path, euid: int) -> bool:
+    """Walk the uncollapsed lexical components (before `abspath` collapses `..`) so `symlink/..` cannot bypass checks."""
+    base = raw_path if raw_path.is_absolute() else (pathlib.Path(os.getcwd()) / raw_path)
+    raw_str = os.fspath(base)
+    tokens = [tok for tok in raw_str.split(os.sep) if tok and tok != "."]
+    cur = os.sep
+    saw_symlink = False
+    for idx, tok in enumerate(tokens):
+        is_last = idx == len(tokens) - 1
+        if tok == "..":
+            if saw_symlink:
+                return False
+        cur = os.path.join(cur, tok)
+        if not os.path.lexists(cur):
+            break
+        lst = os.lstat(cur)
+        if stat.S_ISLNK(lst.st_mode):
+            if is_last or lst.st_uid != 0:
+                return False
+            saw_symlink = True
+    return True
+
+
+def _verify_posix_ancestor_chain(
+    raw_cand: pathlib.Path, cand_abs: pathlib.Path, *, strict_private: bool
+) -> pathlib.Path | None:
     euid = os.geteuid()
+    if not _verify_posix_raw_lexical_walk(raw_cand, euid):
+        return None
     # 1. Inspect every lexical component top-down without following non-root symlinks
     parts = cand_abs.parts
-    cur = pathlib.Path(parts[0])
     for idx in range(1, len(parts) + 1):
         cur = pathlib.Path(*parts[:idx])
         is_leaf = idx == len(parts)
@@ -526,83 +736,91 @@ def _verify_posix_ancestor_chain(cand_abs: pathlib.Path, *, strict_private: bool
             break
         lst = os.lstat(cur)
         if stat.S_ISLNK(lst.st_mode):
-            # Never allow leaf symlink or any non-root symlink (macOS `/tmp` -> `private/tmp` is root-owned)
             if is_leaf or lst.st_uid != 0:
-                return False
+                return None
             continue
         if not stat.S_ISDIR(lst.st_mode):
-            return False
+            return None
+        if _has_unsafe_posix_acl(cur, euid):
+            return None
         if is_leaf:
             if lst.st_uid != euid:
-                return False
+                return None
             bad_mask = 0o077 if strict_private else 0o022
             if (lst.st_mode & bad_mask) != 0:
-                return False
+                return None
         else:
             if lst.st_uid not in (euid, 0):
-                return False
+                return None
             if (lst.st_mode & 0o022) != 0 and (lst.st_mode & stat.S_ISVTX) == 0:
-                return False
+                return None
 
-    # 2. Also verify the canonical resolved path top-down from `/` to `real_cand`
+    # 2. Verify canonical resolved path top-down from `/` to `real_cand` and return `real_cand`
     if cand_abs.exists() or cand_abs.is_symlink():
         leaf_lst = os.lstat(cand_abs)
         if stat.S_ISLNK(leaf_lst.st_mode) or not stat.S_ISDIR(leaf_lst.st_mode):
-            return False
+            return None
         real_cand = cand_abs.resolve(strict=True)
         if not os.path.samestat(leaf_lst, os.lstat(real_cand)):
-            return False
+            return None
         rparts = real_cand.parts
         for idx in range(1, len(rparts) + 1):
             rcur = pathlib.Path(*rparts[:idx])
             rlst = os.lstat(rcur)
             if stat.S_ISLNK(rlst.st_mode) or not stat.S_ISDIR(rlst.st_mode):
-                return False
+                return None
+            if _has_unsafe_posix_acl(rcur, euid):
+                return None
             if idx == len(rparts):
                 if rlst.st_uid != euid:
-                    return False
+                    return None
                 bad_mask = 0o077 if strict_private else 0o022
                 if (rlst.st_mode & bad_mask) != 0:
-                    return False
+                    return None
             else:
                 if rlst.st_uid not in (euid, 0):
-                    return False
+                    return None
                 if (rlst.st_mode & 0o022) != 0 and (rlst.st_mode & stat.S_ISVTX) == 0:
-                    return False
-    return True
+                    return None
+        return real_cand
+    return cand_abs
 
 
-def _verify_private_cache_dir(cand: pathlib.Path, *, strict_private: bool = False) -> bool:
+def _resolve_private_cache_dir(
+    cand: pathlib.Path, *, strict_private: bool = False
+) -> pathlib.Path | None:
     try:
+        if cand.is_symlink():
+            return None
         cand_abs = pathlib.Path(os.path.abspath(cand))
         if cand_abs.is_symlink():
-            return False
+            return None
 
+        resolved_dir = cand_abs
         if sys.platform == "win32":  # pragma: no cover - Windows runtime path
             raw_s = str(cand_abs)
             if raw_s.startswith("\\\\") and not (
                 len(raw_s) >= 7 and raw_s.startswith("\\\\?\\") and raw_s[5:7] == ":\\"
             ):
-                return False
+                return None
             user_sid = _get_windows_current_user_sid()
             if not user_sid:
-                return False
+                return None
             parts = cand_abs.parts
             if not parts:
-                return False
-            # Pre-validate existing ancestors before creating any directory
+                return None
             for idx in range(1, len(parts) + 1):
                 acur = pathlib.Path(*parts[:idx])
                 if not acur.exists() and not acur.is_symlink():
                     break
                 ast = os.lstat(acur)
                 if not stat.S_ISDIR(ast.st_mode) or _is_windows_reparse_point(ast, acur):
-                    return False
+                    return None
                 sddl = _get_windows_path_sddl(acur)
                 if sddl is None or not _verify_windows_sddl(
                     sddl, user_sid, is_target=(idx == len(parts))
                 ):
-                    return False
+                    return None
             existed = cand_abs.exists()
             cand_abs.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not existed:
@@ -611,39 +829,47 @@ def _verify_private_cache_dir(cand: pathlib.Path, *, strict_private: bool = Fals
                 acur = pathlib.Path(*parts[:idx])
                 ast = os.lstat(acur)
                 if not stat.S_ISDIR(ast.st_mode) or _is_windows_reparse_point(ast, acur):
-                    return False
+                    return None
                 sddl = _get_windows_path_sddl(acur)
                 if sddl is None or not _verify_windows_sddl(
                     sddl, user_sid, is_target=(idx == len(parts))
                 ):
-                    return False
+                    return None
+            resolved_dir = cand_abs.resolve(strict=True)
         elif hasattr(os, "geteuid"):
-            # Pre-validate existing ancestors BEFORE `mkdir` so we never create dirs under untrusted parents
-            if not _verify_posix_ancestor_chain(cand_abs, strict_private=strict_private):
-                return False
+            if _verify_posix_ancestor_chain(cand, cand_abs, strict_private=strict_private) is None:
+                return None
             cand_abs.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if not _verify_posix_ancestor_chain(cand_abs, strict_private=strict_private):
-                return False
+            checked = _verify_posix_ancestor_chain(cand, cand_abs, strict_private=strict_private)
+            if checked is None:
+                return None
+            resolved_dir = checked
         else:
             cand_abs.mkdir(parents=True, exist_ok=True, mode=0o700)
             st = os.lstat(cand_abs)
             if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
-                return False
+                return None
+            resolved_dir = cand_abs.resolve(strict=True)
 
-        fd, tmp_name = tempfile.mkstemp(dir=str(cand_abs), prefix=".probe_")
+        fd, tmp_name = tempfile.mkstemp(dir=str(resolved_dir), prefix=".probe_")
         os.close(fd)
         os.unlink(tmp_name)
-        return True
+        return resolved_dir
     except OSError:
-        return False
+        return None
+
+
+def _verify_private_cache_dir(cand: pathlib.Path, *, strict_private: bool = False) -> bool:
+    return _resolve_private_cache_dir(cand, strict_private=strict_private) is not None
 
 
 def _get_cache_dir() -> pathlib.Path:
     env_dir = os.environ.get("PULSETOK_CACHE_DIR")
     if env_dir:
         p = pathlib.Path(env_dir)
-        if _verify_private_cache_dir(p, strict_private=False):
-            return p
+        resolved = _resolve_private_cache_dir(p, strict_private=False)
+        if resolved is not None:
+            return resolved
         raise PermissionError(f"Invalid, group/world-writable, or unowned PULSETOK_CACHE_DIR: {p}")
 
     candidates: list[tuple[pathlib.Path, bool]] = []
@@ -662,11 +888,13 @@ def _get_cache_dir() -> pathlib.Path:
     candidates.append((pathlib.Path(tempfile.gettempdir()) / f"pulsetok-cache-{uid_suffix}", True))
 
     for cand, strict_private in candidates:
-        if _verify_private_cache_dir(cand, strict_private=strict_private):
-            return cand
+        resolved = _resolve_private_cache_dir(cand, strict_private=strict_private)
+        if resolved is not None:
+            return resolved
     fallback = pathlib.Path(tempfile.mkdtemp(prefix="pulsetok-cache-"))
-    if _verify_private_cache_dir(fallback, strict_private=True):
-        return fallback
+    resolved_fb = _resolve_private_cache_dir(fallback, strict_private=True)
+    if resolved_fb is not None:
+        return resolved_fb
     raise PermissionError("Unable to establish a private trusted cache directory")
 
 
@@ -1209,8 +1437,56 @@ def encoding_for_model(model_name: str) -> Encoding:
     return get_encoding(encoding_name_for_model(model_name))
 
 
+_MAX_REDIRECT_BODY_BYTES = 65536
+
+
 class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Strips `Authorization` header on cross-origin redirects and rejects non-HTTPS redirects."""
+    """Strips `Authorization` on cross-origin redirects, rejects non-HTTPS, and bounds 3xx bodies."""
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        if fp is not None:
+            cl_hdr = headers.get("Content-Length") if hasattr(headers, "get") else None
+            if cl_hdr:
+                try:
+                    if int(cl_hdr) > _MAX_REDIRECT_BODY_BYTES:
+                        try:
+                            fp.close()
+                        except Exception:
+                            pass
+                        raise urllib.error.URLError(
+                            f"Redirect response Content-Length ({cl_hdr}) exceeds {_MAX_REDIRECT_BODY_BYTES} bytes"
+                        )
+                except ValueError:
+                    pass
+            drained = 0
+            while True:
+                chunk = fp.read(16384)
+                if not chunk:
+                    break
+                drained += len(chunk)
+                if drained > _MAX_REDIRECT_BODY_BYTES:
+                    try:
+                        fp.close()
+                    except Exception:
+                        pass
+                    raise urllib.error.URLError(
+                        f"Redirect response body exceeds {_MAX_REDIRECT_BODY_BYTES} byte limit"
+                    )
+            try:
+                fp.close()
+            except Exception:
+                pass
+            fp = io.BytesIO(b"")
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
     def redirect_request(
         self,
@@ -1241,34 +1517,50 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 @contextmanager
-def _acquire_hf_key_lock(lock_path: pathlib.Path, lock_key: str) -> Iterator[None]:
+def _acquire_hf_key_lock(
+    lock_path: pathlib.Path, lock_key: str, *, timeout_sec: float = 120.0
+) -> Iterator[None]:
     with _HF_KEY_LOCKS_GUARD:
         tlock = _HF_KEY_LOCKS.setdefault(lock_key, threading.Lock())
     with tlock:
-        lock_fd = -1
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(str(lock_path), open_flags, 0o600)
+        locked = False
         try:
-            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            lock_fd = os.open(str(lock_path), open_flags, 0o600)
             if sys.platform == "win32":  # pragma: no cover
                 import msvcrt
 
-                os.lseek(lock_fd, 0, os.SEEK_SET)
-                msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
+                deadline = time.monotonic() + timeout_sec
+                while True:
+                    try:
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        msvcrt.locking(lock_fd, msvcrt.LK_NBLCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring cache lock {lock_path} after {timeout_sec}s"
+                            )
+                        time.sleep(0.05)
             else:
                 import fcntl
 
-                fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        except OSError:
-            if lock_fd >= 0:
-                try:
-                    os.close(lock_fd)
-                except OSError:
-                    pass
-                lock_fd = -1
-        try:
+                deadline = time.monotonic() + timeout_sec
+                while True:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring cache lock {lock_path} after {timeout_sec}s"
+                            )
+                        time.sleep(0.05)
             yield
         finally:
-            if lock_fd >= 0:
+            if locked:
                 try:
                     if sys.platform == "win32":  # pragma: no cover
                         import msvcrt
@@ -1281,10 +1573,10 @@ def _acquire_hf_key_lock(lock_path: pathlib.Path, lock_key: str) -> Iterator[Non
                         fcntl.flock(lock_fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
-                try:
-                    os.close(lock_fd)
-                except OSError:
-                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
 
 
 def _read_bounded_http_body(resp: Any, max_bytes: int = _MAX_HF_JSON_BYTES) -> bytes:
@@ -1478,14 +1770,23 @@ class Tokenizer:
         is_immutable_commit = bool(_COMMIT_SHA_RE.match(revision))
 
         if cache_dir is not None:
-            cdir = pathlib.Path(cache_dir)
+            raw_cdir = pathlib.Path(cache_dir)
         else:
-            cdir = _get_cache_dir() / "hf_hub"
-        blobs_dir = cdir / "blobs"
-        refs_dir = cdir / "refs"
-        for sub in (cdir, blobs_dir, refs_dir):
-            if not _verify_private_cache_dir(sub, strict_private=False):
-                raise PermissionError(f"Invalid, group/world-writable, or unowned cache_dir: {sub}")
+            raw_cdir = _get_cache_dir() / "hf_hub"
+        cdir_res = _resolve_private_cache_dir(raw_cdir, strict_private=False)
+        if cdir_res is None:
+            raise PermissionError(
+                f"Invalid, group/world-writable, or unowned cache_dir: {raw_cdir}"
+            )
+        cdir = cdir_res
+        blobs_res = _resolve_private_cache_dir(cdir / "blobs", strict_private=False)
+        refs_res = _resolve_private_cache_dir(cdir / "refs", strict_private=False)
+        if blobs_res is None or refs_res is None:
+            raise PermissionError(
+                f"Invalid, group/world-writable, or unowned cache subdir under: {cdir}"
+            )
+        blobs_dir = blobs_res
+        refs_dir = refs_res
 
         safe_key = hashlib.sha256(f"{identifier}@{revision}".encode("utf-8")).hexdigest()[:32]
         meta_path = refs_dir / f"{safe_key}.meta"

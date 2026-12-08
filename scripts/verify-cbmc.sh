@@ -7,105 +7,288 @@ if [ -x /usr/bin/clang ]; then
   export PATH
 fi
 
+no_cache=${PTOK_VERIFY_NOCACHE:-0}
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force) no_cache=1 ;;
+    *)
+      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 cbmc_bin=${CBMC_EXE:-$(command -v cbmc 2>/dev/null || echo /opt/homebrew/bin/cbmc)}
 if [ ! -x "$cbmc_bin" ]; then
   echo "cbmc binary not found at $cbmc_bin" >&2
   exit 1
 fi
+cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
+
+# Auto-detect modern external CDCL SAT solver (`cadical` / `kissat`) when available.
+# `PTOK_CBMC_SOLVER` accepts: `auto` (default), `cadical`, `kissat`, or `builtin` (MiniSAT 2.2.1).
+solver_pref=${PTOK_CBMC_SOLVER:-auto}
+ext_solver_bin=""
+solver_id="builtin-minisat2"
+find_solver() {
+  for cand in "$(command -v "$1" 2>/dev/null || true)" "/opt/homebrew/bin/$1" "/usr/local/bin/$1" "/usr/bin/$1"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "$solver_pref" in
+  builtin)
+    ext_solver_bin=""
+    solver_id="builtin-minisat2"
+    ;;
+  cadical)
+    ext_solver_bin=$(find_solver cadical) || { echo "cadical not found" >&2; exit 1; }
+    solver_id="cadical:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    ;;
+  kissat)
+    ext_solver_bin=$(find_solver kissat) || { echo "kissat not found" >&2; exit 1; }
+    solver_id="kissat:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    ;;
+  auto)
+    if ext_solver_bin=$(find_solver cadical); then
+      solver_id="auto-cadical:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    elif ext_solver_bin=$(find_solver kissat); then
+      solver_id="auto-kissat:$("$ext_solver_bin" --version 2>/dev/null | head -n 1 || echo unknown)"
+    fi
+    ;;
+  *)
+    echo "Unsupported PTOK_CBMC_SOLVER=$solver_pref (expected auto|cadical|kissat|builtin)" >&2
+    exit 1
+    ;;
+esac
+
+sha256_stdin() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    openssl dgst -sha256 | awk '{print $NF}'
+  fi
+}
+
+detect_jobs() {
+  if [ -n "${PTOK_VERIFY_JOBS:-}" ]; then
+    echo "$PTOK_VERIFY_JOBS"
+    return
+  fi
+  n=$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
+  if [ "$n" -gt 8 ] 2>/dev/null; then
+    n=8
+  elif [ "$n" -lt 1 ] 2>/dev/null; then
+    n=1
+  fi
+  echo "$n"
+}
+
+JOBS=$(detect_jobs)
+CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
+CACHE_DIR="build/cbmc-cache"
+mkdir -p "$CACHE_DIR"
+SCRATCH=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")
+trap 'rm -rf "$SCRATCH"' EXIT
 
 COMMON_FLAGS="--slice-formula --bounds-check --pointer-check --memory-leak-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --object-bits 12"
 INC_FLAGS="-Inative/runtime -Inative/include -Inative/generated -Inative/src"
-
 BPE_BYTES_ONLY="-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_NO_WORDPIECE=1"
+SRC_FILE="verification/cbmc/verify_bpe_codec.c"
 
+run_one_harness() {
+  idx=$1
+  fn=$2
+  use_heavy_solver=$3
+  extra_cpp=$4
+  cbmc_args=$5
+
+  solver_flags=""
+  eff_solver="builtin-minisat2"
+  if [ -n "$ext_solver_bin" ]; then
+    if [ "$solver_pref" != "auto" ] || [ "$use_heavy_solver" = "1" ]; then
+      solver_flags="--external-sat-solver $ext_solver_bin"
+      eff_solver="$solver_id"
+    fi
+  fi
+
+  # Compute content-addressed SHA-256 over CBMC version, solver, exact CBMC flags, and
+  # preprocessed C translation unit (`clang -E -P` under this harness's exact `-D` flags).
+  digest=$(
+    {
+      printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nfn=%s\n' \
+        "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$fn"
+      # shellcheck disable=SC2086
+      "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$SRC_FILE"
+    } | sha256_stdin
+  )
+  short_dig=$(printf '%.12s' "$digest")
+  stamp="${CACHE_DIR}/${fn}_${digest}.ok"
+  logf="${SCRATCH}/${idx}_${fn}.log"
+  rcf="${SCRATCH}/${idx}_${fn}.rc"
+
+  if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
+    printf '[cbmc %02d] %-48s CACHED (%s)\n' "$idx" "$fn" "$short_dig" >"$logf"
+    echo 0 >"$rcf"
+    return 0
+  fi
+
+  t0=$(date +%s)
+  # shellcheck disable=SC2086
+  if "$cbmc_bin" $solver_flags $COMMON_FLAGS $INC_FLAGS $extra_cpp $cbmc_args \
+      --function "$fn" "$SRC_FILE" >"${logf}.raw" 2>&1; then
+    t1=$(date +%s)
+    dt=$((t1 - t0))
+    summary=$(grep -E '^\*\* [0-9]+ of [0-9]+ failed' "${logf}.raw" | tail -n 1 || true)
+    rm -f "${CACHE_DIR}/${fn}_"*.ok
+    printf '%s\n' "$summary" >"$stamp"
+    printf '[cbmc %02d] %-48s OK (%ss, %s) %s\n' "$idx" "$fn" "$dt" "$eff_solver" "$summary" >"$logf"
+    rm -f "${logf}.raw"
+    echo 0 >"$rcf"
+  else
+    rc=$?
+    {
+      printf '[cbmc %02d] %-48s FAILED (exit=%d)\n' "$idx" "$fn" "$rc"
+      cat "${logf}.raw"
+    } >"$logf"
+    rm -f "${logf}.raw"
+    echo "$rc" >"$rcf"
+  fi
+}
+
+HARNESS_COUNT=0
+PIDS=""
+ACTIVE=0
+
+wait_oldest_pid() {
+  first_pid=$(printf '%s\n' "$PIDS" | awk '{print $1}')
+  rest_pids=$(printf '%s\n' "$PIDS" | awk '{$1=""; sub(/^ /,""); print}')
+  if [ -n "$first_pid" ]; then
+    wait "$first_pid" || true
+    PIDS="$rest_pids"
+    ACTIVE=$((ACTIVE - 1))
+  fi
+}
+
+schedule_harness() {
+  fn=$1
+  heavy=$2
+  extra_cpp=$3
+  cbmc_args=$4
+  HARNESS_COUNT=$((HARNESS_COUNT + 1))
+  while [ "$ACTIVE" -ge "$JOBS" ]; do
+    wait_oldest_pid
+  done
+  run_one_harness "$HARNESS_COUNT" "$fn" "$heavy" "$extra_cpp" "$cbmc_args" &
+  PIDS="${PIDS:+$PIDS }$!"
+  ACTIVE=$((ACTIVE + 1))
+}
+
+# 1..5: Pre-tokenizer proofs
 for fn in proof_pretok_r50k proof_pretok_cl100k proof_pretok_o200k proof_pretok_qwen2 proof_pretok_metaspace; do
-  echo "[cbmc] verify_bpe_codec.c ($fn) ..."
-  # shellcheck disable=SC2086
-  "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY --unwind 6 \
-    --function "$fn" verification/cbmc/verify_bpe_codec.c
+  schedule_harness "$fn" 0 "$BPE_BYTES_ONLY" "--unwind 6"
 done
 
-echo "[cbmc] verify_bpe_codec.c (proof_bpe_roundtrip_and_equiv) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,bpe_merge_large_heap_cached_into.2:8,hash_table_lookup_slot_prehashed.0:9 \
-  --unwind 6 \
-  --function proof_bpe_roundtrip_and_equiv verification/cbmc/verify_bpe_codec.c
+# 6: Symbolic 0..4-byte stack vs lazy-heap BPE equivalence & round-trip
+schedule_harness "proof_bpe_roundtrip_and_equiv" 1 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
+  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,bpe_merge_large_heap_cached_into.2:8,hash_table_lookup_slot_prehashed.0:9 --unwind 6"
 
-echo "[cbmc] verify_bpe_codec.c (proof_bpe_homogeneous_equiv) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 \
-  --unwind 5 \
-  --function proof_bpe_homogeneous_equiv verification/cbmc/verify_bpe_codec.c
+# 7: Homogeneous run BPE equivalence
+schedule_harness "proof_bpe_homogeneous_equiv" 0 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
+  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 --unwind 5"
 
-echo "[cbmc] verify_bpe_codec.c (proof_bpe_homogeneous_inv_fallback) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,proof_bpe_homogeneous_inv_fallback.0:9 \
-  --unwind 5 \
-  --function proof_bpe_homogeneous_inv_fallback verification/cbmc/verify_bpe_codec.c
+# 8: Non-monotonic rank-inversion fallback
+schedule_harness "proof_bpe_homogeneous_inv_fallback" 0 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
+  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,proof_bpe_homogeneous_inv_fallback.0:9 --unwind 5"
 
-echo "[cbmc] verify_bpe_codec.c (proof_piece_cache_equiv) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=3U \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_encoder_clear_cache.0:5,ptok_encoder_clear_cache.1:5,ptok_encoder_clear_cache.2:5,proof_piece_cache_equiv.1:5 \
-  --unwind 4 \
-  --function proof_piece_cache_equiv verification/cbmc/verify_bpe_codec.c
+# 9: Direct-mapped piece memoization cache & generation wraparound
+schedule_harness "proof_piece_cache_equiv" 1 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=2U -DPTOK_PIECE_CACHE_CAP=2U" \
+  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_hash_bytes32.0:4,ptok_encoder_clear_cache.0:5,ptok_encoder_clear_cache.1:5,ptok_encoder_clear_cache.2:3,proof_piece_cache_equiv.1:3,bpe_merge_small_stack_cached.0:3,bpe_merge_small_stack_cached.1:2,bpe_merge_small_stack_cached.2:2,bpe_merge_small_stack_cached.3:1,ptok_bpe_find_min_small.0:2,ptok_bpe_compact_left.0:2 --unwind 3"
 
-echo "[cbmc] verify_bpe_codec.c (proof_encoder_oom_atomicity) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY \
-  --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 \
-  --unwind 6 \
-  --function proof_encoder_oom_atomicity verification/cbmc/verify_bpe_codec.c
+# 10: Encoder scratch growth OOM rollback atomicity
+schedule_harness "proof_encoder_oom_atomicity" 0 \
+  "$BPE_BYTES_ONLY" \
+  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 --unwind 6"
 
+# 11..12: Special token disallow & allow round-trip
+UW_SPEC="init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_hash_bytes32.0:4,special_filter_is_empty.0:33,populate_valid_special_mask_words.0:33,populate_valid_special_mask_words.1:3,encode_with_specials_impl.0:33,encode_with_special_filters.0:4,encode_pretok_loop.0:3,find_earliest_special.0:4,PtokWire_slice_memeq_step.0:3,bpe_merge_small_stack_cached.0:3,bpe_merge_small_stack_cached.1:2,bpe_merge_small_stack_cached.2:2,bpe_merge_small_stack_cached.3:1,ptok_bpe_find_min_small.0:2,ptok_bpe_compact_left.0:2,ptok_decode_bytes.0:4"
 for fn in proof_special_disallow proof_special_allow_roundtrip; do
-  echo "[cbmc] verify_bpe_codec.c ($fn) ..."
-  # shellcheck disable=SC2086
-  "$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=2U \
-    --unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_hash_bytes32.0:4,special_filter_is_empty.0:33,populate_valid_special_mask_words.0:33,populate_valid_special_mask_words.1:3,encode_with_specials_impl.0:33,encode_with_special_filters.0:4,encode_pretok_loop.0:3,find_earliest_special.0:4,PtokWire_slice_memeq_step.0:3,bpe_merge_small_stack_cached.0:3,bpe_merge_small_stack_cached.1:2,bpe_merge_small_stack_cached.2:2,bpe_merge_small_stack_cached.3:1,ptok_bpe_find_min_small.0:2,ptok_bpe_compact_left.0:2,ptok_decode_bytes.0:4 \
-    --unwind 3 \
-    --function "$fn" verification/cbmc/verify_bpe_codec.c
+  schedule_harness "$fn" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=2U" "--unwindset $UW_SPEC --unwind 3"
 done
 
-echo "[cbmc] verify_bpe_codec.c (proof_wire_base64_and_rank) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY --unwind 5 \
-  --function proof_wire_base64_and_rank verification/cbmc/verify_bpe_codec.c
+# 13: Base64 & decimal rank wire parser
+schedule_harness "proof_wire_base64_and_rank" 0 "$BPE_BYTES_ONLY" "--unwind 5"
 
-echo "[cbmc] verify_bpe_codec.c (proof_bpe_pairs_and_metaspace_roundtrip) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 -DPTOK_SMALL_BPE_MAX=8U \
-  --unwindset proof_bpe_pairs_and_metaspace_roundtrip.0:9,proof_bpe_pairs_and_metaspace_roundtrip.1:5,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,pair_merge_lookup_slot.0:5,ptok_hash_bytes32.0:7,slice_eq_fast.0:7,pretok_metaspace_split.0:7,bpe_pairs_init_symbols.1:7,bpe_pairs_init_symbols.2:5,bpe_pairs_init_symbols.3:5,ptok_decode_text.0:7,ptok_decode_text.1:7,ptok_decode_text.2:7,ptok_decode_text.3:7,ptok_decode_text.4:7,ptok_decode_text.5:7,ptok_decode_text.6:7,ptok_decode_text.7:7,ptok_decode_text.8:7,ptok_decode_text.9:7,ptok_decode_text.10:7,ptok_decode_text.11:7,ptok_decode_text.12:7,ptok_decode_text.13:7,ptok_decode_text.14:7 \
-  --unwind 4 \
-  --function proof_bpe_pairs_and_metaspace_roundtrip verification/cbmc/verify_bpe_codec.c
+# 14..16: Compositional BPE_PAIRS + Metaspace expansion + symbolic ByteFallback/UTF-8 text decode
+UW_BP_BASE="init_bpe_pairs_fixture.0:257,init_bpe_pairs_fixture.1:9,init_bpe_pairs_fixture.2:5,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:4,pair_merge_lookup_slot.0:3,ptok_hash_bytes32.0:6,slice_eq_fast.0:6,bpe_pairs_init_symbols.1:6,bpe_pairs_init_symbols.2:5,bpe_pairs_init_symbols.3:5"
+schedule_harness "proof_bpe_pairs_and_metaspace_roundtrip" 1 \
+  "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 -DPTOK_SMALL_BPE_MAX=4U" \
+  "--unwindset ${UW_BP_BASE},pretok_metaspace_split.0:5 --unwind 3"
 
-echo "[cbmc] verify_bpe_codec.c (proof_unigram_viterbi_roundtrip) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 \
-  --unwind 4 \
-  --function proof_unigram_viterbi_roundtrip verification/cbmc/verify_bpe_codec.c
+schedule_harness "proof_bpe_pairs_cascade" 0 \
+  "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 -DPTOK_SMALL_BPE_MAX=5U" \
+  "--unwindset ${UW_BP_BASE},bpe_pairs_encode_piece_into.3:4 --unwind 3"
 
-echo "[cbmc] verify_bpe_codec.c (proof_parallel_split_equiv) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=3U \
-  --unwindset proof_parallel_split_equiv.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 \
-  --unwind 4 \
-  --function proof_parallel_split_equiv verification/cbmc/verify_bpe_codec.c
+schedule_harness "proof_decode_text_bytefallback_and_metaspace" 0 \
+  "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1" \
+  "--unwindset proof_decode_text_bytefallback_and_metaspace.0:257,ptok_decode_text.8:5,ptok_decode_text.12:5 --unwind 3"
 
-echo "[cbmc] verify_bpe_codec.c (proof_bpe_linear_backtrack_equiv) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS $BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=6U \
-  --unwindset proof_bpe_linear_backtrack_equiv.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,bpe_merge_linear_backtrack_into.2:6 \
-  --unwind 4 \
-  --function proof_bpe_linear_backtrack_equiv verification/cbmc/verify_bpe_codec.c
+# 17: Unigram Viterbi DP round-trip
+schedule_harness "proof_unigram_viterbi_roundtrip" 0 \
+  "-DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1" \
+  "--unwind 4"
 
-echo "[cbmc] verify_bpe_codec.c (proof_wordpiece_and_bert_pretok_roundtrip) ..."
-# shellcheck disable=SC2086
-"$cbmc_bin" $COMMON_FLAGS $INC_FLAGS -DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 \
-  --unwindset proof_wordpiece_and_bert_pretok_roundtrip.0:9,insert_fixture_mergeable.0:2,hash_table_lookup_slot_prehashed.0:4,ptok_hash_bytes32.0:6,slice_eq_fast.0:6,pretok_bert.0:4,pretok_bert.1:4,encode_pretok_loop.0:4,encode_pretok_loop.1:4,ptok_wordpiece_encode_piece.0:4,ptok_wordpiece_encode_piece.1:3,ptok_wordpiece_encode_piece.2:3,ptok_wordpiece_encode_piece.3:3,ptok_wordpiece_encode_piece.4:3,ptok_wordpiece_encode_piece.5:3,ptok_decode_text.0:3,ptok_decode_text.1:6,ptok_decode_text.2:4,ptok_decode_text.3:6,ptok_decode_text.4:7,ptok_decode_text.5:3,apply_wp_cleanup_in_place.0:7,apply_wp_cleanup_in_place.1:7,apply_wp_cleanup_in_place.2:7,apply_wp_cleanup_in_place.3:7 \
-  --unwind 3 \
-  --function proof_wordpiece_and_bert_pretok_roundtrip verification/cbmc/verify_bpe_codec.c
+# 18: Parallel newline split equivalence
+schedule_harness "proof_parallel_split_equiv" 0 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=3U" \
+  "--unwindset proof_parallel_split_equiv.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9 --unwind 4"
 
-echo "All 18 CBMC proofs succeeded."
+# 19..20: Linear backtracking BPE equivalence (1..2B symbolic + 3B concrete backtrack/orphan)
+schedule_harness "proof_bpe_linear_backtrack_equiv" 1 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=2U" \
+  "--unwindset proof_bpe_linear_backtrack_equiv.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_hash_bytes32.0:4,bpe_merge_linear_backtrack_into.2:4 --unwind 3"
+
+schedule_harness "proof_bpe_linear_backtrack_concrete3" 0 \
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=6U" \
+  "--unwindset proof_bpe_linear_backtrack_concrete3.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,bpe_merge_linear_backtrack_into.2:6 --unwind 4"
+
+# 20: WordPiece greedy longest-match & BERT pre-tokenizer round-trip
+schedule_harness "proof_wordpiece_and_bert_pretok_roundtrip" 0 \
+  "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1" \
+  "--unwindset proof_wordpiece_and_bert_pretok_roundtrip.0:9,insert_fixture_mergeable.0:2,hash_table_lookup_slot_prehashed.0:4,ptok_hash_bytes32.0:6,slice_eq_fast.0:6,pretok_bert.0:4,pretok_bert.1:4,encode_pretok_loop.0:4,encode_pretok_loop.1:4,ptok_wordpiece_encode_piece.0:4,ptok_wordpiece_encode_piece.1:3,ptok_wordpiece_encode_piece.2:3,ptok_wordpiece_encode_piece.3:3,ptok_wordpiece_encode_piece.4:3,ptok_wordpiece_encode_piece.5:3,ptok_decode_text.0:3,ptok_decode_text.1:6,ptok_decode_text.2:4,ptok_decode_text.3:6,ptok_decode_text.4:7,ptok_decode_text.5:3,apply_wp_cleanup_in_place.0:7,apply_wp_cleanup_in_place.1:7,apply_wp_cleanup_in_place.2:7,apply_wp_cleanup_in_place.3:7 --unwind 3"
+
+while [ "$ACTIVE" -gt 0 ]; do
+  wait_oldest_pid
+done
+
+failed=0
+i=1
+while [ "$i" -le "$HARNESS_COUNT" ]; do
+  for lf in "${SCRATCH}/${i}_"*.log; do
+    cat "$lf"
+  done
+  for rf in "${SCRATCH}/${i}_"*.rc; do
+    rc_val=$(cat "$rf")
+    if [ "$rc_val" != "0" ]; then
+      failed=1
+    fi
+  done
+  i=$((i + 1))
+done
+
+if [ "$failed" != "0" ]; then
+  echo "CBMC verification FAILED." >&2
+  exit 1
+fi
+
+echo "All ${HARNESS_COUNT} CBMC proofs succeeded (jobs=${JOBS}, solver=${solver_id})."

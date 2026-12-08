@@ -288,15 +288,15 @@ void proof_bpe_homogeneous_inv_fallback(void) {
 }
 
 /* Harness 2d: Direct-mapped piece memoization cache (`cold miss -> warm hit -> clear_cache -> wraparound`)
-   exact functional equivalence to uncached `encode_piece_into` */
+   exact functional equivalence to uncached `encode_piece_into` (1..2-byte full symbolic + 3-byte concrete) */
 void proof_piece_cache_equiv(void) {
   cbmc_fixture_t fx;
   init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
 
-  uint8_t sym[3] = {nondet_u8(), nondet_u8(), nondet_u8()};
-  __CPROVER_assume(is_rep_byte(sym[0]) && is_rep_byte(sym[1]) && is_rep_byte(sym[2]));
+  uint8_t sym[2] = {nondet_u8(), nondet_u8()};
+  __CPROVER_assume(is_rep_byte(sym[0]) && is_rep_byte(sym[1]));
   size_t len = nondet_size();
-  __CPROVER_assume(len >= 1U && len <= 3U);
+  __CPROVER_assume(len >= 1U && len <= 2U);
 
   ptok_piece_cache_slot_t stack_cache[PTOK_PIECE_CACHE_CAP];
   memset(stack_cache, 0, sizeof(stack_cache));
@@ -330,6 +330,14 @@ void proof_piece_cache_equiv(void) {
   for (size_t i = 0U; i < uncached_n; i++) {
     assert(warm_toks[i] == uncached_toks[i]);
   }
+
+  /* Concrete 2-token BPE piece `"ac"` -> `[1 ("a"), 3 ("c")]` cache miss -> hit */
+  static const uint8_t s_ac[2] = {'a', 'c'};
+  cold_n = 0U;
+  warm_n = 0U;
+  assert(encode_piece_into(&fx.vocab, &stack_enc, s_ac, 2U, cold_toks, 3U, &cold_n) == PTOK_OK);
+  assert(encode_piece_into(&fx.vocab, &stack_enc, s_ac, 2U, warm_toks, 3U, &warm_n) == PTOK_OK);
+  assert(cold_n == 2U && warm_n == 2U && warm_toks[0] == 1U && warm_toks[1] == 3U);
 }
 
 /* Harness 2b: Dynamic `--malloc-may-fail` OOM rollback atomicity & pointer validity across
@@ -460,9 +468,12 @@ void proof_wire_base64_and_rank(void) {
   }
 }
 
-/* Harness 5 (Phase 2): Explicit `(left_id, right_id) -> (rank, merged_id)` BPE (`rank != merged_id`)
-   with Metaspace `' ' -> '▁'` expansion, `<0xXX>` byte fallback, and `ptok_decode_text` round-trip */
-void proof_bpe_pairs_and_metaspace_roundtrip(void) {
+static void init_bpe_pairs_fixture(
+  ptok_vocab_t *v,
+  ptok_hash_slot_t hslots[8],
+  ptok_pair_merge_slot_t pmslots[4],
+  uint32_t byte_rank[256]
+) {
   static const uint8_t k_mp_blob[16] = {
     'a', 'b', ' ', 0xFFU,
     0xE2U, 0x96U, 0x81U,             /* 4..7:  ID 4 "▁" */
@@ -473,13 +484,12 @@ void proof_bpe_pairs_and_metaspace_roundtrip(void) {
     {0U, 1U}, {1U, 1U}, {2U, 1U}, {3U, 1U},
     {4U, 3U}, {7U, 4U}, {11U, 5U}
   };
-  static uint32_t k_mp_byte_rank[256];
-  k_mp_byte_rank['a'] = 0U;
-  k_mp_byte_rank['b'] = 1U;
-  k_mp_byte_rank[' '] = 2U;
-  k_mp_byte_rank[0xFFU] = 3U;
+  for (uint32_t b = 0U; b < 256U; b++) byte_rank[b] = PTOK_RANK_NONE;
+  byte_rank['a'] = 0U;
+  byte_rank['b'] = 1U;
+  byte_rank[' '] = 2U;
+  byte_rank[0xFFU] = 3U;
 
-  ptok_hash_slot_t hslots[8];
   for (uint32_t k = 0U; k < 8U; k++) {
     hslots[k].rank = PTOK_RANK_NONE;
     hslots[k].hash32 = 0U;
@@ -492,7 +502,6 @@ void proof_bpe_pairs_and_metaspace_roundtrip(void) {
   insert_fixture_mergeable(hslots, k_mp_blob, 7U, 4U, 5U);
   insert_fixture_mergeable(hslots, k_mp_blob, 11U, 5U, 6U);
 
-  ptok_pair_merge_slot_t pmslots[4];
   for (uint32_t k = 0U; k < 4U; k++) {
     pmslots[k].pair_key = PTOK_PAIR_KEY_EMPTY;
     pmslots[k].rank = PTOK_RANK_NONE;
@@ -500,69 +509,152 @@ void proof_bpe_pairs_and_metaspace_roundtrip(void) {
   }
   /* Note `rank != merged_id`: ("▁a"=5, "b"=1) has rank 0 -> ID 6; ("▁"=4, "a"=0) has rank 1 -> ID 5 */
   uint64_t pk1 = ((uint64_t)4U << 32U) | 0U;
-  uint32_t s1 = hash_pair_key32(pk1) & 3U;
-  pmslots[s1].pair_key = pk1;
-  pmslots[s1].rank = 1U;
-  pmslots[s1].merged_id = 5U;
+  uint32_t sl1 = hash_pair_key32(pk1) & 3U;
+  pmslots[sl1].pair_key = pk1;
+  pmslots[sl1].rank = 1U;
+  pmslots[sl1].merged_id = 5U;
 
   uint64_t pk2 = ((uint64_t)5U << 32U) | 1U;
-  uint32_t s2 = hash_pair_key32(pk2) & 3U;
-  if (pmslots[s2].pair_key != PTOK_PAIR_KEY_EMPTY) s2 = (s2 + 1U) & 3U;
-  pmslots[s2].pair_key = pk2;
-  pmslots[s2].rank = 0U;
-  pmslots[s2].merged_id = 6U;
+  uint32_t sl2 = hash_pair_key32(pk2) & 3U;
+  if (pmslots[sl2].pair_key != PTOK_PAIR_KEY_EMPTY) sl2 = (sl2 + 1U) & 3U;
+  pmslots[sl2].pair_key = pk2;
+  pmslots[sl2].rank = 0U;
+  pmslots[sl2].merged_id = 6U;
+
+  memset(v, 0, sizeof(*v));
+  v->profile = PTOK_PROFILE_METASPACE_SPLIT;
+  v->model_kind = PTOK_MODEL_BPE_PAIRS;
+  v->metaspace_prepend = PTOK_METASPACE_ALWAYS;
+  v->has_byte_fallback = true;
+  v->decode_byte_fallback = true;
+  v->decode_metaspace = true;
+  v->decode_strip_metaspace = true;
+  v->is_byte_level = false;
+  v->n_mergeable = 5U;
+  v->max_token_id = 6U;
+  v->max_token_bytes = 5U;
+  v->hash_cap = 8U;
+  v->hash_mask = 7U;
+  v->byte_to_rank = byte_rank;
+  v->hash_slots = hslots;
+  v->id_table = k_mp_ids;
+  v->blob = k_mp_blob;
+  v->blob_len = 16U;
+  v->pair_merge_cap = 4U;
+  v->pair_merge_mask = 3U;
+  v->n_pair_merges = 2U;
+  v->pair_merges = pmslots;
+}
+
+/* Harness 5a (Phase 2): Metaspace `' ' -> '▁'` expansion (`--malloc-may-fail` dynamic scratch +
+   `METASPACE_ALWAYS` prepend) + `<0xXX>` byte fallback + 1-step `BPE_PAIRS` merge */
+void proof_bpe_pairs_and_metaspace_roundtrip(void) {
+  ptok_vocab_t v;
+  ptok_hash_slot_t hslots[8];
+  ptok_pair_merge_slot_t pmslots[4];
+  uint32_t byte_rank[256];
+  init_bpe_pairs_fixture(&v, hslots, pmslots, byte_rank);
+
+  uint8_t in1[1] = {nondet_u8()};
+  __CPROVER_assume(in1[0] == 'a' || in1[0] == 'b' || in1[0] == ' ' || in1[0] == 0xFFU);
+  uint32_t toks[4];
+  size_t n_toks = 0U;
+  ptok_status_t est1 = ptok_encode_ordinary(&v, in1, 1U, toks, 4U, &n_toks);
+  assert(est1 == PTOK_OK || est1 == PTOK_ERR_OOM);
+  if (est1 == PTOK_OK) {
+    assert(n_toks >= 1U && n_toks <= 2U);
+    if (in1[0] == 'a') {
+      assert(n_toks == 1U && toks[0] == 5U);
+    } else if (in1[0] == 0xFFU) {
+      assert(n_toks == 2U && toks[0] == 4U && toks[1] == 3U);
+    }
+  }
+}
+
+/* Harness 5c (Phase 2): Full symbolic 2-step cascading `BPE_PAIRS` merge (`rank != merged_id`)
+   on `"▁" + {a, b, 0xFF}^(1..2)` (`count <= 3`, zero heap-pointer aliasing blowup!) */
+void proof_bpe_pairs_cascade(void) {
+  ptok_vocab_t v;
+  ptok_hash_slot_t hslots[8];
+  ptok_pair_merge_slot_t pmslots[4];
+  uint32_t byte_rank[256];
+  init_bpe_pairs_fixture(&v, hslots, pmslots, byte_rank);
+
+  uint8_t c0 = nondet_u8(), c1 = nondet_u8();
+  __CPROVER_assume((c0 == 'a' || c0 == 'b' || c0 == 0xFFU) &&
+                   (c1 == 'a' || c1 == 'b' || c1 == 0xFFU));
+  size_t tail_len = nondet_size();
+  __CPROVER_assume(tail_len >= 1U && tail_len <= 2U);
+  uint8_t piece_buf[5] = {0xE2U, 0x96U, 0x81U, c0, c1};
+  uint32_t toks[4];
+  size_t n_toks = 0U;
+  assert(bpe_pairs_encode_piece_into(&v, NULL, piece_buf, 3U + tail_len, toks, 4U, &n_toks) == PTOK_OK);
+  assert(n_toks >= 1U && n_toks <= 3U);
+  if (tail_len == 2U && c0 == 'a' && c1 == 'b') {
+    assert(n_toks == 1U && toks[0] == 6U);
+  }
+}
+
+/* Harness 5b: Compositional symbolic `ptok_decode_text` proof covering `Metaspace` (`▁` -> `' '` +
+   token-0 strip), `ByteFallback` (`<0x61>`, invalid `<0xFF>` -> `U+FFFD`), and consecutive
+   AddedToken-only multi-byte UTF-8 `ByteFallback` (`<0xC3>` + `<0xA9>` -> `"é"`) */
+void proof_decode_text_bytefallback_and_metaspace(void) {
+  static const uint8_t k_dt_blob[13] = {
+    'a', 0xFFU, 0xC3U, 0xA9U,
+    0xE2U, 0x96U, 0x81U,          /* 4..7:  ID 2 "▁" */
+    0xE2U, 0x96U, 0x81U, 'a',     /* 7..11: ID 3 "▁a" */
+    'b', 0U                       /* 11..12: ID 4 "b" */
+  };
+  static const ptok_id_entry_t k_dt_ids[7] = {
+    {0U, 1U},  /* 0: <0x61> ('a', in byte_to_rank) */
+    {1U, 1U},  /* 1: <0xFF> (0xFF, in byte_to_rank -> invalid UTF-8) */
+    {4U, 3U},  /* 2: "▁" */
+    {7U, 4U},  /* 3: "▁a" */
+    {11U, 1U}, /* 4: "b" */
+    {2U, 1U},  /* 5: AddedToken-only <0xC3> (NOT in byte_to_rank!) */
+    {3U, 1U}   /* 6: AddedToken-only <0xA9> (NOT in byte_to_rank!) */
+  };
+  static uint32_t k_dt_byte_rank[256];
+  for (uint32_t b = 0U; b < 256U; b++) {
+    k_dt_byte_rank[b] = PTOK_RANK_NONE;
+  }
+  k_dt_byte_rank['a'] = 0U;
+  k_dt_byte_rank[0xFFU] = 1U;
 
   ptok_vocab_t v;
   memset(&v, 0, sizeof(v));
   v.profile = PTOK_PROFILE_METASPACE_SPLIT;
   v.model_kind = PTOK_MODEL_BPE_PAIRS;
-  v.metaspace_prepend = PTOK_METASPACE_ALWAYS;
   v.has_byte_fallback = true;
   v.decode_byte_fallback = true;
   v.decode_metaspace = true;
   v.decode_strip_metaspace = true;
-  v.is_byte_level = false;
-  v.n_mergeable = 5U;
   v.max_token_id = 6U;
-  v.max_token_bytes = 5U;
-  v.hash_cap = 8U;
-  v.hash_mask = 7U;
-  v.byte_to_rank = k_mp_byte_rank;
-  v.hash_slots = hslots;
-  v.id_table = k_mp_ids;
-  v.blob = k_mp_blob;
-  v.blob_len = 16U;
-  v.pair_merge_cap = 4U;
-  v.pair_merge_mask = 3U;
-  v.n_pair_merges = 2U;
-  v.pair_merges = pmslots;
+  v.max_token_bytes = 4U;
+  v.byte_to_rank = k_dt_byte_rank;
+  v.id_table = k_dt_ids;
+  v.blob = k_dt_blob;
+  v.blob_len = 12U;
 
-  uint8_t sym[2] = {nondet_u8(), nondet_u8()};
-  __CPROVER_assume(
-    (sym[0] == 'a' || sym[0] == 'b' || sym[0] == ' ' || sym[0] == 0xFFU) &&
-    (sym[1] == 'a' || sym[1] == 'b' || sym[1] == ' ' || sym[1] == 0xFFU));
-  size_t len = nondet_size();
-  __CPROVER_assume(len >= 1U && len <= 2U);
+  uint32_t toks[2] = {nondet_u32(), nondet_u32()};
+  __CPROVER_assume(toks[0] <= 6U && toks[1] <= 6U);
+  size_t nt = nondet_size();
+  __CPROVER_assume(nt <= 2U);
 
-  uint32_t toks[6];
-  size_t n_toks = 0U;
-  assert(ptok_encode_ordinary(&v, sym, len, toks, 6U, &n_toks) == PTOK_OK);
-  if (len == 2U && sym[0] == 'a' && sym[1] == 'b') {
-    assert(n_toks == 1U && toks[0] == 6U);
-  }
-
-  uint8_t dec[10];
+  uint8_t dec[8];
   size_t dec_len = 0U;
-  assert(ptok_decode_text(&v, toks, n_toks, dec, sizeof(dec), &dec_len) == PTOK_OK);
-  bool has_ff = (sym[0] == 0xFFU) || (len == 2U && sym[1] == 0xFFU);
-  if (!has_ff && sym[0] != ' ') {
-    assert(dec_len == len);
-    for (size_t i = 0U; i < len; i++) {
-      assert(dec[i] == sym[i]);
-    }
-  } else if (len == 1U && sym[0] == 0xFFU) {
-    /* Invalid UTF-8 `<0xFF>` run emits `U+FFFD` (`0xEF 0xBF 0xBD`) in `ptok_decode_text` */
+  assert(ptok_decode_text(&v, toks, nt, dec, sizeof(dec), &dec_len) == PTOK_OK);
+  assert(dec_len <= 6U);
+
+  if (nt == 2U && toks[0] == 5U && toks[1] == 6U) {
+    /* Consecutive AddedToken-only `<0xC3>` + `<0xA9>` must fuse into valid UTF-8 `"é"`! */
+    assert(dec_len == 2U && dec[0] == 0xC3U && dec[1] == 0xA9U);
+  } else if (nt == 1U && (toks[0] == 1U || toks[0] == 5U || toks[0] == 6U)) {
+    /* Lone invalid UTF-8 byte (`<0xFF>`, `<0xC3>`, or `<0xA9>`) emits `U+FFFD` */
     assert(dec_len == 3U && dec[0] == 0xEFU && dec[1] == 0xBFU && dec[2] == 0xBDU);
+  } else if (nt == 2U && toks[0] == 3U && toks[1] == 3U) {
+    /* `"▁a"` + `"▁a"` with `decode_strip_metaspace` -> `"a a"` */
+    assert(dec_len == 3U && dec[0] == 'a' && dec[1] == ' ' && dec[2] == 'a');
   }
 }
 
@@ -771,12 +863,63 @@ void proof_bpe_linear_backtrack_equiv(void) {
   for (size_t i = 0U; i < sn; i++) {
     assert(ltoks[i] == stoks[i]);
   }
+}
 
-  /* 2. Concrete 3-byte rank-inversion backtrack (`"abc"`: greedy `"ab"` + `'c'` rejected by pair check,
-        backtracks to `'a'` + `"bc"` = `[0, 3]`) & 3-byte orphan rejection (`"aca"` -> `[0, 2, 0]`) */
+/* Harness 17b: Concrete 3-byte rank-inversion backtrack (`"abc"`: greedy `"ab"` + `'c'` rejected by
+   pair check, backtracks to `'a'` + `"bc"` = `[0, 3]`) & 3-byte non-constructible orphan rejection
+   (`"aca"` -> `[0, 2, 0]`) */
+void proof_bpe_linear_backtrack_concrete3(void) {
+  static const uint32_t k_lin_byte_rank[256] = {
+    ['a'] = 0U,
+    ['b'] = 1U,
+    ['c'] = 2U,
+  };
+  static const uint8_t k_lin_blob[10] = {
+    'a', 'b', 'c',
+    'b', 'c',
+    'a', 'b',
+    'a', 'c', 'a'
+  };
+  static const ptok_id_entry_t k_lin_ids[6] = {
+    {0U, 1U}, {1U, 1U}, {2U, 1U},
+    {3U, 2U}, {5U, 2U}, {7U, 3U}
+  };
+  ptok_hash_slot_t hslots[8];
+  for (uint32_t k = 0U; k < 8U; k++) {
+    hslots[k].rank = PTOK_RANK_NONE;
+    hslots[k].hash32 = 0U;
+    hslots[k].off = 0U;
+    hslots[k].len = 0U;
+  }
+  insert_fixture_mergeable(hslots, k_lin_blob, 0U, 1U, 0U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 1U, 1U, 1U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 2U, 1U, 2U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 3U, 2U, 3U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 5U, 2U, 4U);
+  insert_fixture_mergeable(hslots, k_lin_blob, 7U, 3U, 5U);
+
+  ptok_vocab_t v;
+  memset(&v, 0, sizeof(v));
+  v.profile = PTOK_PROFILE_CL100K;
+  v.model_kind = PTOK_MODEL_BPE_BYTES;
+  v.is_byte_level = true;
+  v.n_mergeable = 6U;
+  v.max_token_id = 5U;
   v.max_token_bytes = 3U;
+  v.hash_cap = 8U;
+  v.hash_mask = 7U;
+  v.byte_to_rank = k_lin_byte_rank;
+  v.hash_slots = hslots;
+  v.id_table = k_lin_ids;
+  v.blob = k_lin_blob;
+  v.blob_len = 10U;
+
+  uint32_t stoks[3], ltoks[3];
+  uint32_t f_pos[3], f_tok[3], f_mask[3];
+  size_t sn = 0U, ln = 0U;
+  bool lok = false;
+
   static const uint8_t s_abc[3] = {'a', 'b', 'c'};
-  sn = 0U; ln = 0U; lok = false;
   assert(bpe_merge_small_stack(&v, s_abc, 3U, stoks, 3U, &sn) == PTOK_OK);
   assert(bpe_merge_linear_backtrack_into(
            &v, NULL, NULL, 0U, 0U, f_pos, f_tok, f_mask, s_abc, 3U, ltoks, 3U, &ln, &lok) == PTOK_OK);

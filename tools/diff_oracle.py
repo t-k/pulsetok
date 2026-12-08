@@ -1863,6 +1863,90 @@ def verify_phase4_hf_and_dropin_oracle() -> int:
         assert pt_2st.token_to_id(b"[CLS]") == 4 and pt_2st.token_to_id("[CLS]") == 4
         checks += 8
 
+        # (g) Round-4 regressions:
+        #     - AddedToken-only `<0xC3>` + `<0xA9>` ByteFallback UTF-8 run + `Lowercase` + `.ptok` reload
+        #     - `symlink/..` lexical path rejection + macOS extended `chmod +a` ACL rejection
+        #     - Contended `_acquire_hf_key_lock` fail-closed `TimeoutError`
+        #     - Oversized (>64 KiB) HTTP 302 redirect body rejection
+        hf_bfm = HFTokenizer(
+            models.BPE(
+                vocab={"<unk>": 0, "a": 1, "<0xC3>": 2},
+                merges=[],
+                unk_token="<unk>",
+                byte_fallback=True,
+            )
+        )
+        hf_bfm.normalizer = normalizers.Lowercase()
+        hf_bfm.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_bfm.decoder = decoders.ByteFallback()
+        hf_bfm.add_tokens(
+            [
+                AddedToken("<0xC3>", special=False, normalized=True),
+                AddedToken("<0xA9>", special=False, normalized=True),
+            ]
+        )
+        hf_bfm_r = HFTokenizer.from_str(hf_bfm.to_str())
+        bfm_ptok = td_p / "bfm_r4.ptok"
+        bfm_ptok.write_bytes(pt.Tokenizer.from_str(hf_bfm.to_str())._core.to_ptok_bytes())
+        for pt_bfm in (pt.Tokenizer.from_str(hf_bfm.to_str()), pt.Tokenizer.from_file(bfm_ptok)):
+            assert pt_bfm.decode([2, 3]) == hf_bfm_r.decode([2, 3], skip_special_tokens=False) == "é"
+            assert pt_bfm.decode([3]) == hf_bfm_r.decode([3], skip_special_tokens=False) == "\ufffd"
+            checks += 2
+
+        if hasattr(os, "geteuid"):
+            # `symlink/..` uncollapsed traversal rejection
+            real_sub = td_p / "real_a" / "real_b"
+            real_sub.mkdir(parents=True, mode=0o700)
+            os.chmod(td_p / "real_a", 0o700)
+            user_sym = td_p / "user_sym"
+            os.symlink(real_sub, user_sym)
+            sneaky = pathlib.Path(f"{user_sym}/../priv_after_sym")
+            assert pt._resolve_private_cache_dir(sneaky) is None
+            checks += 1
+
+            # macOS extended ACL (`chmod +a "everyone allow add_file,delete_child"`) rejection on `0o700` dir
+            if sys.platform == "darwin":
+                acl_dir = td_p / "macos_acl_dir"
+                acl_dir.mkdir(mode=0o700)
+                rc_acl = subprocess.run(
+                    ["/bin/chmod", "+a", "everyone allow add_file,delete_child", str(acl_dir)],
+                    capture_output=True,
+                )
+                if rc_acl.returncode == 0:
+                    try:
+                        assert pt._resolve_private_cache_dir(acl_dir) is None
+                        checks += 1
+                    finally:
+                        subprocess.run(["/bin/chmod", "-N", str(acl_dir)], capture_output=True)
+
+            # Cross-process exclusive lock contention -> fail-closed `TimeoutError` (never proceeds unlocked!)
+            import fcntl
+
+            contended_lock = td_p / "contended.lock"
+            ext_fd = os.open(str(contended_lock), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(ext_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with pt._acquire_hf_key_lock(contended_lock, "r4_contended_test", timeout_sec=0.12):
+                        raise AssertionError("Expected TimeoutError when external process holds flock")
+                except TimeoutError:
+                    pass
+                checks += 1
+            finally:
+                fcntl.flock(ext_fd, fcntl.LOCK_UN)
+                os.close(ext_fd)
+
+        # Oversized (> 64 KiB) HTTP 302 redirect body rejected by `_SafeHFRedirectHandler`
+        redir_hdrs = email.message.Message()
+        redir_hdrs["Location"] = "https://huggingface.co/org/demo/resolve/main/tokenizer.json"
+        big_fp = io.BytesIO(b"X" * 100000)
+        try:
+            rh.http_error_302(orig_req, big_fp, 302, "Found", redir_hdrs)
+            raise AssertionError("Expected URLError on >64 KiB redirect body")
+        except _uerr.URLError:
+            pass
+        checks += 1
+
     print(f"[diff-oracle] Phase 4 HF (WordPiece/CLIP/NFC-NFKD/AddedToken) & drop-in tiktoken: {checks} checks passed (0 divergences)")
     return checks
 

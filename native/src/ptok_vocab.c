@@ -1055,10 +1055,19 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       if (id_kind[tid] == 0U) {
         bool sp_id_ok = (ver >= 3U && is_byte_level) ||
                         (id_table[tid].off == specials[s].off && id_table[tid].len == specials[s].len);
-        if (!sp_id_ok && ver >= 2U && decode_byte_fallback && specials[s].len == 6U) {
+        if (!sp_id_ok && ver >= 2U && decode_byte_fallback) {
+          const uint8_t *hex_cand = NULL;
+          if (specials[s].len == 6U) {
+            hex_cand = blob + specials[s].off;
+          }
           uint8_t fb_val = 0U;
-          if (PtokWire_parse_hex_byte_token((uint8_t *)(blob + specials[s].off), 6U, &fb_val) &&
-              id_table[tid].off != PTOK_RANK_NONE && id_table[tid].len == 1U &&
+          bool hex_ok = (hex_cand != NULL &&
+                         PtokWire_parse_hex_byte_token((uint8_t *)hex_cand, 6U, &fb_val));
+          if (!hex_ok && spec_raw_keys != NULL && spec_raw_keys[s].len == 6U) {
+            hex_ok = PtokWire_parse_hex_byte_token(
+              (uint8_t *)(blob + spec_raw_keys[s].off), 6U, &fb_val);
+          }
+          if (hex_ok && id_table[tid].off != PTOK_RANK_NONE && id_table[tid].len == 1U &&
               blob[id_table[tid].off] == fb_val) {
             sp_id_ok = true;
           }
@@ -2883,7 +2892,9 @@ ptok_status_t ptok_decode_text(
       if (noff == PTOK_RANK_NONE) {
         return PTOK_ERR_INVALID_TOKEN_ID;
       }
-      if (!(ntlen == 1U && vocab->byte_to_rank[blob[noff]] == ntid)) {
+      if (!(ntlen == 1U &&
+            ((vocab->byte_to_rank != NULL && vocab->byte_to_rank[blob[noff]] == ntid) ||
+             blob[noff] >= 0x80U))) {
         break;
       }
       run_end++;

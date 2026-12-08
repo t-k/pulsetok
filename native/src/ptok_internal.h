@@ -365,7 +365,9 @@ typedef struct ptok_heap_node {
 } ptok_heap_node_t;
 
 #ifdef PTOK_CBMC
+#ifndef PTOK_PIECE_CACHE_CAP
 #define PTOK_PIECE_CACHE_CAP 4U
+#endif
 #define PTOK_PIECE_CACHE_MAX_KEY 4U
 #define PTOK_PIECE_CACHE_MAX_TOKS 4U
 #else

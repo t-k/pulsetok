@@ -7,10 +7,22 @@ if [ -x /usr/bin/clang ]; then
   export PATH
 fi
 
+no_cache=${PTOK_VERIFY_NOCACHE:-0}
+for arg in "$@"; do
+  case "$arg" in
+    --no-cache|--force) no_cache=1 ;;
+    *)
+      echo "Unknown option: $arg (supported: --no-cache)" >&2
+      exit 1
+      ;;
+  esac
+done
+
 pal=${PAL_EXE:-$(command -v pal 2>/dev/null || echo "$HOME/.local/share/toolchains/pal/target/release/pal")}
 pal_root=${PAL_ROOT:-"$HOME/.local/share/toolchains/pal"}
 fstar=${FSTAR_EXE:-$(command -v fstar.exe 2>/dev/null || echo "$HOME/.local/share/toolchains/fstar/current/bin/fstar.exe")}
 pulse_lib=${PULSE_LIB:-"$HOME/.local/share/toolchains/fstar/current/lib/pulse"}
+cc_pre=${CC_PRE:-$(command -v clang 2>/dev/null || command -v cc)}
 
 if [ ! -x "$pal" ]; then
   echo "pal binary not found at $pal" >&2
@@ -20,6 +32,16 @@ if [ ! -d "$pal_root/pulse" ]; then
   echo "PAL pulse library directory not found at $pal_root/pulse" >&2
   exit 1
 fi
+
+sha256_stdin() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{print $1}'
+  else
+    openssl dgst -sha256 | awk '{print $NF}'
+  fi
+}
 
 inc_fstar="--include $pal_root/pulse"
 if [ -d "$pulse_lib" ]; then
@@ -32,59 +54,124 @@ scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
 INC="-Inative/runtime -Inative/include -Inative/generated -Inative/src"
+FSTAR_VER=$("$fstar" --version 2>/dev/null | head -n 1 || echo unknown)
+PAL_ID=$(shasum -a 256 "$pal" 2>/dev/null | awk '{print $1}' || echo unknown)
 
-verify_kernel() {
-  label=$1
-  src=$2
-  shift 2
+verify_kernel_bg() {
+  idx=$1
+  label=$2
+  src=$3
+  shift 3
+  fns="$*"
+  logf="$scratch/${idx}_${label}.log"
+  rcf="$scratch/${idx}_${label}.rc"
+  mod_cache="$cache/fstar_${label}"
+  mkdir -p "$mod_cache"
+
+  digest=$(
+    {
+      printf 'pal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
+      # shellcheck disable=SC2086
+      "$cc_pre" -E -P $INC -DC2PULSE -DPTOK_SCALAR_SCANS "$src"
+    } | sha256_stdin
+  )
+  short_dig=$(printf '%.12s' "$digest")
+  stamp="$cache/${label}_${digest}.ok"
+
+  if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
+    printf '[pal %d/5] %-18s CACHED (%s) [%s]\n' "$idx" "$label" "$short_dig" "$fns" >"$logf"
+    echo 0 >"$rcf"
+    return 0
+  fi
+
   out="$scratch/$label"
   mkdir -p "$out"
-  echo "[pal] $label ($*) ..."
   only_args=""
   for fn in "$@"; do
     only_args="$only_args --only-function $fn"
   done
-  # shellcheck disable=SC2086
-  "$pal" -q --portable $INC -DC2PULSE -DPTOK_SCALAR_SCANS $only_args "$src" -o "$out"
-  for fn in "$@"; do
-    verified=0
-    for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
-      if [ -f "$fst" ]; then
-        # shellcheck disable=SC2086
-        "$fstar" --report_assumes error --z3rlimit 40 --warn_error -241-247-271-288 \
-          $inc_fstar --include "$out" \
-          --cache_checked_modules --cache_dir "$cache" "$fst"
-        verified=1
+
+  t0=$(date +%s)
+  {
+    # shellcheck disable=SC2086
+    "$pal" -q --portable $INC -DC2PULSE -DPTOK_SCALAR_SCANS $only_args "$src" -o "$out"
+    for fn in "$@"; do
+      verified=0
+      for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
+        if [ -f "$fst" ]; then
+          # shellcheck disable=SC2086
+          "$fstar" --report_assumes error --z3rlimit 40 --warn_error -241-247-271-288 \
+            $inc_fstar --include "$out" \
+            --cache_checked_modules --cache_dir "$mod_cache" "$fst"
+          verified=1
+        fi
+      done
+      if [ "$verified" -eq 0 ]; then
+        echo "[pal] ERROR: no generated .fst found for function '$fn' in $out" >&2
+        exit 1
       fi
     done
-    if [ "$verified" -eq 0 ]; then
-      echo "[pal] ERROR: no generated .fst found for function '$fn' in $out" >&2
-      /bin/ls -la "$out" >&2
-      exit 1
-    fi
-  done
-  echo "[pal] $label ... OK"
+  } >"${logf}.raw" 2>&1 && status=0 || status=$?
+
+  if [ "$status" -eq 0 ]; then
+    t1=$(date +%s)
+    dt=$((t1 - t0))
+    rm -f "$cache/${label}_"*.ok
+    printf 'ok\n' >"$stamp"
+    printf '[pal %d/5] %-18s OK (%ss) [%s]\n' "$idx" "$label" "$dt" "$fns" >"$logf"
+    rm -f "${logf}.raw"
+    echo 0 >"$rcf"
+  else
+    {
+      printf '[pal %d/5] %-18s FAILED (exit=%d)\n' "$idx" "$label" "$status"
+      cat "${logf}.raw"
+    } >"$logf"
+    rm -f "${logf}.raw"
+    echo "$status" >"$rcf"
+  fi
 }
 
-# 1. ptok_utf8_ucat.c (6 kernels)
-verify_kernel "ptok_utf8_ucat" "native/src/ptok_utf8_ucat.c" \
-  ptok_ucat_is_letter ptok_ucat_is_word_o200k ptok_ucat_is_ws ptok_ucat_is_non_ws_l_n ptok_ascii_lower_byte ptok_is_bert_cjk_cp
+PIDS=""
+verify_kernel_bg 1 "ptok_utf8_ucat" "native/src/ptok_utf8_ucat.c" \
+  ptok_ucat_is_letter ptok_ucat_is_word_o200k ptok_ucat_is_ws ptok_ucat_is_non_ws_l_n ptok_ascii_lower_byte ptok_is_bert_cjk_cp &
+PIDS="$!"
 
-# 2. ptok_pretok.c (6 kernels)
-verify_kernel "ptok_pretok" "native/src/ptok_pretok.c" \
+verify_kernel_bg 2 "ptok_pretok" "native/src/ptok_pretok.c" \
   ptok_match_contraction ptok_scan_crlf_run ptok_scan_crlf_or_slash_run ptok_ws_resolve_tail \
-  ptok_is_safe_newline_split ptok_metaspace_expanded_len
+  ptok_is_safe_newline_split ptok_metaspace_expanded_len &
+PIDS="$PIDS $!"
 
-# 3. ptok_vocab.c (6 kernels)
-verify_kernel "ptok_vocab" "native/src/ptok_vocab.c" \
-  ptok_checked_add_bounded ptok_align_up8_bounded ptok_parse_rank_u32 ptok_crc32c_byte_sw ptok_write_le32 ptok_read_le32
+verify_kernel_bg 3 "ptok_vocab" "native/src/ptok_vocab.c" \
+  ptok_checked_add_bounded ptok_align_up8_bounded ptok_parse_rank_u32 ptok_crc32c_byte_sw ptok_write_le32 ptok_read_le32 &
+PIDS="$PIDS $!"
 
-# 4. ptok_bpe.c (4 kernels)
-verify_kernel "ptok_bpe" "native/src/ptok_bpe.c" \
-  ptok_bpe_heap_less ptok_bpe_find_min_small ptok_bpe_compact_left ptok_bpe_heap_entry_is_valid
+verify_kernel_bg 4 "ptok_bpe" "native/src/ptok_bpe.c" \
+  ptok_bpe_heap_less ptok_bpe_find_min_small ptok_bpe_compact_left ptok_bpe_heap_entry_is_valid &
+PIDS="$PIDS $!"
 
-# 5. ptok_unigram.c (2 kernels)
-verify_kernel "ptok_unigram" "native/src/ptok_unigram.c" \
-  ptok_json_hex_nibble ptok_viterbi_score_better
+verify_kernel_bg 5 "ptok_unigram" "native/src/ptok_unigram.c" \
+  ptok_json_hex_nibble ptok_viterbi_score_better &
+PIDS="$PIDS $!"
+
+for pid in $PIDS; do
+  wait "$pid" || true
+done
+
+failed=0
+for idx in 1 2 3 4 5; do
+  for lf in "$scratch/${idx}_"*.log; do
+    cat "$lf"
+  done
+  for rf in "$scratch/${idx}_"*.rc; do
+    if [ "$(cat "$rf")" != "0" ]; then
+      failed=1
+    fi
+  done
+done
+
+if [ "$failed" != "0" ]; then
+  echo "C-with-PAL verification FAILED." >&2
+  exit 1
+fi
 
 echo "All 24 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

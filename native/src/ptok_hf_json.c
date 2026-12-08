@@ -2518,8 +2518,11 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         free(tok_items);
         return PTOK_ERR_OOM;
       }
-    } else if (!is_byte_level && decode_byte_fallback && src_len == 6U &&
-               PtokWire_parse_hex_byte_token((uint8_t *)(blob_arena.data + boff), 6U, &sp_fb_byte)) {
+    } else if (!is_byte_level && decode_byte_fallback &&
+               ((src_len == 6U &&
+                 PtokWire_parse_hex_byte_token((uint8_t *)(blob_arena.data + boff), 6U, &sp_fb_byte)) ||
+                (orig_len == 6U &&
+                 PtokWire_parse_hex_byte_token((uint8_t *)orig_ptr, 6U, &sp_fb_byte)))) {
       dec_boff = (size_t)sp_fb_byte;
       dec_blen = 1U;
     }

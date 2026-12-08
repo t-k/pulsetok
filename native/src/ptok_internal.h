@@ -474,7 +474,7 @@ typedef struct ptok_large_piece_slot {
   uint32_t n_toks;
   uint32_t cap_bytes;
   uint32_t cap_toks;
-  uint32_t pad;
+  uint32_t whole_input;
   uint64_t hash64;
   uint8_t *key;
   uint32_t *toks;

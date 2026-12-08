@@ -1261,7 +1261,8 @@ static bool large_cache_lookup(
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos,
-  ptok_status_t *out_status
+  ptok_status_t *out_status,
+  bool whole_input_only
 ) {
   if (enc == NULL || piece_len <= PTOK_PIECE_CACHE_MAX_KEY || piece_len > PTOK_LARGE_CACHE_MAX_KEY) {
     return false;
@@ -1271,7 +1272,8 @@ static bool large_cache_lookup(
   for (size_t s = 0U; s < PTOK_LARGE_CACHE_SLOTS; s++) {
     const ptok_large_piece_slot_t *sl = &enc->large_cache[s];
     if (sl->gen == cgen && (size_t)sl->key_len == piece_len && sl->hash64 == fp &&
-        sl->key != NULL && memcmp(sl->key, piece, piece_len) == 0) {
+        sl->key != NULL && (!whole_input_only || sl->whole_input) &&
+        memcmp(sl->key, piece, piece_len) == 0) {
       size_t nt = (size_t)sl->n_toks;
       size_t wp = *io_pos;
       size_t next_wp = 0U;
@@ -1297,7 +1299,8 @@ static void large_cache_store(
   const uint32_t *out_tokens,
   size_t out_cap,
   size_t start_wp,
-  size_t end_wp
+  size_t end_wp,
+  bool whole_input
 ) {
   if (enc == NULL || out_tokens == NULL || end_wp > out_cap || end_wp < start_wp ||
       piece_len <= PTOK_PIECE_CACHE_MAX_KEY || piece_len > PTOK_LARGE_CACHE_MAX_KEY) {
@@ -1388,6 +1391,7 @@ static void large_cache_store(
   sl->hash64 = large_piece_fp64(piece, piece_len);
   sl->key_len = (uint32_t)piece_len;
   sl->n_toks = (uint32_t)nt;
+  sl->whole_input = whole_input;
   sl->gen = enc->cache_gen;
 }
 #endif
@@ -1863,7 +1867,7 @@ static inline ptok_status_t encode_piece_into(
   else if (opt_enc != NULL && piece_len > PTOK_PIECE_CACHE_MAX_KEY &&
            piece_len <= PTOK_LARGE_CACHE_MAX_KEY) {
     ptok_status_t l_st = PTOK_OK;
-    if (large_cache_lookup(opt_enc, piece, piece_len, out_tokens, out_cap, io_pos, &l_st)) {
+    if (large_cache_lookup(opt_enc, piece, piece_len, out_tokens, out_cap, io_pos, &l_st, false)) {
       return l_st;
     }
   }
@@ -1879,7 +1883,7 @@ static inline ptok_status_t encode_piece_into(
       populate_piece_cache_from_out(
         cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
 #ifndef PTOK_CBMC
-      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos, false);
 #endif
     }
     return wst;
@@ -1896,7 +1900,7 @@ static inline ptok_status_t encode_piece_into(
       populate_piece_cache_from_out(
         cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
 #ifndef PTOK_CBMC
-      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos, false);
 #endif
     }
     return ust;
@@ -1928,7 +1932,7 @@ static inline ptok_status_t encode_piece_into(
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }
 #ifndef PTOK_CBMC
-        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, wp, *io_pos);
+        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, wp, *io_pos, false);
 #endif
         return PTOK_OK;
       }
@@ -1940,7 +1944,7 @@ static inline ptok_status_t encode_piece_into(
       populate_piece_cache_from_out(
         cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
 #ifndef PTOK_CBMC
-      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos, false);
 #endif
     }
     return pst;
@@ -1972,7 +1976,7 @@ static inline ptok_status_t encode_piece_into(
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
 #ifndef PTOK_CBMC
-      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, wp, *io_pos);
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, wp, *io_pos, false);
 #endif
       return PTOK_OK;
     }
@@ -1996,7 +2000,7 @@ static inline ptok_status_t encode_piece_into(
       if (hst == PTOK_OK) {
         populate_piece_cache_from_out(
           cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
-        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos, false);
       }
       return hst;
     }
@@ -2015,7 +2019,7 @@ static inline ptok_status_t encode_piece_into(
     if (lst == PTOK_OK) {
       populate_piece_cache_from_out(
         cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
-      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos, false);
     }
     return lst;
   }
@@ -3152,6 +3156,64 @@ static void pool_destroy(ptok_thread_pool_t *pool) {
   free(pool);
 }
 
+/* Reuse a tile within this input only after checking its bytes and both kinds of token seams. */
+static bool try_periodic_bpe_bytes(
+  ptok_encoder_t *enc, const uint8_t *piece, size_t piece_len, uint32_t *out_tokens,
+  size_t out_cap, size_t *out_len, ptok_status_t *out_status
+) {
+  if (enc == NULL) {
+    return false;
+  }
+  enum { MAX_PERIOD = 256U, MAX_TILE = 512U, MIN_TILE = 64U };
+  size_t period = 2U;
+  while (period <= MAX_PERIOD && memcmp(piece, piece + period, 8U) != 0) {
+    period++;
+  }
+  if (period > MAX_PERIOD || memcmp(piece, piece + period, piece_len - period) != 0) {
+    return false;
+  }
+  const ptok_vocab_t *vocab = enc->vocab;
+  uint32_t tile_tokens[MAX_TILE], tail_tokens[MAX_TILE];
+  for (size_t tile_len = ((MIN_TILE + period - 1U) / period) * period;
+       tile_len <= MAX_TILE; tile_len *= 2U) {
+    size_t tile_count = 0U, tail_count = 0U;
+    bool tile_ok = false, tail_ok = false;
+    size_t tiles = piece_len / tile_len;
+    size_t tail_start = tiles * tile_len;
+    if (bpe_merge_linear_backtrack(enc, piece, tile_len, tile_tokens, MAX_TILE,
+          &tile_count, &tile_ok) != PTOK_OK || !tile_ok || tile_count == 0U) {
+      continue;
+    }
+    uint32_t last = tile_tokens[tile_count - 1U];
+    if (!is_pair_boundary_valid_bpe_bytes(
+          vocab, enc->lin_memo, enc->pair_cache_gen, last, tile_tokens[0])) {
+      continue;
+    }
+    if (bpe_merge_linear_backtrack(enc, piece + tail_start, piece_len - tail_start, tail_tokens,
+          MAX_TILE, &tail_count, &tail_ok) != PTOK_OK || !tail_ok ||
+        (tail_count != 0U && !is_pair_boundary_valid_bpe_bytes(
+          vocab, enc->lin_memo, enc->pair_cache_gen, last, tail_tokens[0]))) {
+      continue;
+    }
+    /* The linear encoder certifies each tile's internal pairs. The checked seams complete
+       the certificate of PtokBpeSpec.theorem_pair_verified_bpe_encode_piece for the input. */
+    size_t repeated = tiles * tile_count;
+    *out_len = repeated + tail_count;
+    *out_status = *out_len > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
+    if (*out_status == PTOK_OK && out_tokens != NULL) {
+      memcpy(out_tokens, tile_tokens, tile_count * sizeof(uint32_t));
+      for (size_t copied = tile_count; copied < repeated;) {
+        size_t extra = repeated - copied < copied ? repeated - copied : copied;
+        memcpy(out_tokens + copied, out_tokens, extra * sizeof(uint32_t));
+        copied += extra;
+      }
+      memcpy(out_tokens + repeated, tail_tokens, tail_count * sizeof(uint32_t));
+    }
+    return true;
+  }
+  return false;
+}
+
 /* Seam-Verified Multi-Thread Single-Piece Linear BPE (justified by `PtokBpeSpec.theorem_pair_verified_bpe_encode_piece`):
    splits a single `>= 32 KiB` non-homogeneous `BPE_BYTES` piece across `P` workers, verifies every seam
    `(last_tok(c), first_tok(c+1))`, and re-encodes at most a tiny `<= 48`-token bridge at any unmerged seam! */
@@ -3172,7 +3234,7 @@ static bool parallel_try_single_piece_bpe_bytes(
   if (opt_enc != NULL && piece_len <= PTOK_LARGE_CACHE_MAX_KEY) {
     size_t wp = 0U;
     ptok_status_t lst = PTOK_OK;
-    if (large_cache_lookup(opt_enc, piece, piece_len, out_tokens, out_cap, &wp, &lst)) {
+    if (large_cache_lookup(opt_enc, piece, piece_len, out_tokens, out_cap, &wp, &lst, false)) {
       *out_len = wp;
       if (lst != PTOK_OK) {
         *out_status = lst;
@@ -3190,11 +3252,17 @@ static bool parallel_try_single_piece_bpe_bytes(
     if (fast_ok) {
       *out_len = wp;
       if (hst == PTOK_OK && wp <= out_cap) {
-        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, wp);
+        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, wp, true);
       }
       *out_status = (hst != PTOK_OK) ? hst : (wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK);
       return true;
     }
+  }
+  if (try_periodic_bpe_bytes(opt_enc, piece, piece_len, out_tokens, out_cap, out_len, out_status)) {
+    if (*out_status == PTOK_OK) {
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, *out_len, true);
+    }
+    return true;
   }
 
   size_t n_parts = piece_len / 8192U;
@@ -3419,7 +3487,7 @@ static bool parallel_try_single_piece_bpe_bytes(
         wp += bridge_len[c];
       }
     }
-    large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, total_toks);
+    large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, total_toks, true);
   }
 
   free(bridge_pool);
@@ -3445,12 +3513,30 @@ static bool vocab_blocks_parallel_split(const ptok_vocab_t *vocab) {
   return false;
 }
 
+/* CL100K and O200K keep a single space after a comma separate from an ASCII digit run. */
+static size_t find_number_space_split(const uint8_t *text, size_t start, size_t end) {
+  const uint8_t *cur = text + start - 2U;
+  const uint8_t *limit = text + end - 2U;
+  while (cur < limit) {
+    const uint8_t *comma = memchr(cur, ',', (size_t)(limit - cur));
+    if (comma == NULL) {
+      break;
+    }
+    if (comma[1] == ' ' && (uint8_t)(comma[2] - '0') < 10U) {
+      return (size_t)(comma - text) + 2U;
+    }
+    cur = comma + 1U;
+  }
+  return 0U;
+}
+
 static size_t find_parallel_chunks(
   ptok_profile_t prof,
   const uint8_t *text,
   size_t text_len,
   size_t n_threads,
   bool word_spaces,
+  bool allow_alternative,
   size_t *bounds
 ) {
   bounds[0] = 0U;
@@ -3462,6 +3548,19 @@ static size_t find_parallel_chunks(
       continue;
     }
     size_t sp = find_safe_parallel_split(prof, text, text_len, target, text_len - 4096U, word_spaces);
+    if (allow_alternative && (sp == 0U || sp - target > 4096U)) {
+      size_t end = target + 4096U;
+      if (end > text_len - 4096U) {
+        end = text_len - 4096U;
+      }
+      size_t nearby = find_number_space_split(text, target, end);
+      if (nearby == 0U) {
+        nearby = find_safe_parallel_split(prof, text, text_len, target, end, true);
+      }
+      if (nearby != 0U) {
+        sp = nearby;
+      }
+    }
     if (sp == 0U) {
       break;
     }
@@ -3508,10 +3607,20 @@ static ptok_status_t encode_ordinary_parallel_core(
     return st;
   }
 
+  if (text_len <= PTOK_LARGE_CACHE_MAX_KEY) {
+    size_t wp = 0U;
+    ptok_status_t st = PTOK_OK;
+    if (large_cache_lookup(opt_enc, text, text_len, out_tokens, out_cap, &wp, &st, true)) {
+      *out_len = wp;
+      return st == PTOK_OK && wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : st;
+    }
+  }
+
   size_t bounds[PTOK_MAX_PAR_WORKERS + 1U];
-  size_t n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, false, bounds);
-  if (n_chunks == 1U && vocab_allows_word_space_split(vocab)) {
-    n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, true, bounds);
+  bool allow_alternative = vocab_allows_word_space_split(vocab);
+  size_t n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, false, allow_alternative, bounds);
+  if (n_chunks == 1U && allow_alternative) {
+    n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, true, false, bounds);
   }
 
   if (n_chunks <= 1U) {

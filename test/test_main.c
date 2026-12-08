@@ -1112,6 +1112,21 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
              enc_words, big_txt, big_len, 2U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
     assert(ptok_online_cpus() <= 1U || enc_words->pool != NULL);
     assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+    const char numbers[] = "alpha, 123456,  7890,\t42, 63, 9,";
+    for (size_t j = 0U; j < big_len; j++) {
+      big_txt[j] = (uint8_t)numbers[j % (sizeof(numbers) - 1U)];
+    }
+    ptok_encoder_t *enc_numbers = NULL;
+    assert(ptok_encoder_create(v_words, &enc_numbers) == PTOK_OK);
+    assert(ptok_encode_ordinary(v_words, big_txt, big_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+    assert(ptok_encode_ordinary_parallel_reuse(
+             enc_numbers, big_txt, big_len, 4U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
+    assert(enc_numbers->pool != NULL);
+    assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+    ptok_encoder_free(enc_numbers);
+    for (size_t j = 0U; j < big_len; j++) {
+      big_txt[j] = (uint8_t)phrase[j % phrase_len];
+    }
     ptok_encoder_free(enc_words);
     ptok_vocab_free(v_words);
   }
@@ -1654,6 +1669,8 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
   for (size_t i = 0U; i < het_len; i++) {
     het[i] = (uint8_t)pat[i % pat_len];
   }
+  /* Keep the seam and fork fixtures on the worker path rather than the periodic path. */
+  het[1024U] = (uint8_t)'r';
 
   {
     /* Standalone O(N^2) naive greedy reference on 512-byte slice `het[0..512)` (`> 64B`, so `ptok_encode_ordinary`
@@ -1957,6 +1974,37 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     ptok_vocab_free(v_aps_v2);
     free(aps_img);
     ptok_vocab_free(v_aps);
+  }
+  {
+    ptok_encoder_t *periodic_enc = NULL;
+    assert(ptok_encoder_create(v, &periodic_enc) == PTOK_OK);
+    const char tile[] = "qxza";
+    for (size_t i = 0U; i < het_len; i++) {
+      het[i] = (uint8_t)tile[i % (sizeof(tile) - 1U)];
+    }
+    for (size_t shorten = 0U; shorten < 2U; shorten++) {
+      size_t input_len = het_len - shorten;
+      assert(ptok_encode_ordinary(v, het, input_len, t_ref, het_len + 16U, &n_ref) == PTOK_OK);
+      ptok_encoder_clear_cache(periodic_enc);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               periodic_enc, het, input_len, 8U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+      assert(periodic_enc->pool == NULL);
+      assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+
+      t_par[0] = UINT32_MAX;
+      assert(ptok_encode_ordinary_parallel_reuse(
+               periodic_enc, het, input_len, 8U, t_par, n_ref - 1U, &n_par) == PTOK_ERR_BUFFER_TOO_SMALL);
+      assert(n_par == n_ref && t_par[0] == UINT32_MAX);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               periodic_enc, het, input_len, 8U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+      assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+    }
+    het[het_len / 2U + 37U] = (uint8_t)'r';
+    assert(ptok_encode_ordinary(v, het, het_len, t_ref, het_len + 16U, &n_ref) == PTOK_OK);
+    assert(ptok_encode_ordinary_parallel_reuse(
+             periodic_enc, het, het_len, 8U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+    assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+    ptok_encoder_free(periodic_enc);
   }
   free(big_o);
   free(big_p);

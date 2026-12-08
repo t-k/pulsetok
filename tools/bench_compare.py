@@ -478,12 +478,12 @@ def main() -> int:
 
             qt_py_mbs = median_mbs(n_bytes, iters, lambda: t_qt.encode_ordinary(text))
 
-            # Gigatoken cold (fresh Tokenizer with max_cache_bytes=0) & warm (512 MiB persistent worker cache)
+            # Gigatoken floors a zero budget at its vocabulary seed and retains cache entries across calls.
             gt.set_max_cache_bytes(0)
             t_gt_cold = gt.Tokenizer.from_tiktoken(
                 str(raw_tiktoken), pretokenizer=gt_pretok, special_tokens=enc._special_tokens
             )
-            gt_nocache_u32_mbs = median_mbs(n_bytes, max(3, iters // 2), lambda: t_gt_cold.encode(text))
+            gt_min_budget_u32_mbs = median_mbs(n_bytes, max(3, iters // 2), lambda: t_gt_cold.encode(text))
             del t_gt_cold
             gt.set_max_cache_bytes(default_gt_cache)
             _ = t_gt.encode(text)  # populate Gigatoken persistent worker-local cache
@@ -592,7 +592,8 @@ def main() -> int:
                     "splintr_py_warm_mbs": round(sp_warm_mbs, 2),
                     "splintr_raw_warm_mbs": round(sp_raw_mbs, 2),
                     "quicktok_py_mbs": round(qt_py_mbs, 2),
-                    "gigatoken_nocache_u32_mbs": round(gt_nocache_u32_mbs, 2),
+                    "gigatoken_min_budget_u32_mbs": round(gt_min_budget_u32_mbs, 2),
+                    "gigatoken_nocache_u32_mbs": round(gt_min_budget_u32_mbs, 2),  # Legacy JSON key.
                     "gigatoken_warm_u32_mbs": round(gt_warm_u32_mbs, 2),
                     "gigatoken_warm_list_mbs": round(gt_warm_list_mbs, 2),
                     "pulsetok_py_cold_mbs": round(pt_py_cold_mbs, 2),

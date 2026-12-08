@@ -2555,7 +2555,9 @@ static void test_hf_json_untyped_model_inference(void) {
   "\"#\":19,\"##c\":20,\"un\":21,\"##aff\":22,\"##able\":23,\"\\u00df\":24,\"i\":25,\"##\\u0307\":26," \
   "\"A\":27,\"##B\":28,\"B\":29,\"\\u00c9\":30,\"\\u8c48\":31,\"\\u3001\":32,\"##\\u0301\":33,\"E\":34," \
   "\"abc\":35,\"abcd\":36,\"abcde\":37,\"z\":38,\"abcdefgh\":39,\"##abcdefgh\":40,\"##cd\":41,\"##cde\":42," \
-  "\"~\":43,\"f\":44,\"##f\":45}"
+  "\"~\":43,\"f\":44,\"##f\":45,\"\\u304b\":46,\"##\\u304b\":47,\"\\u304b\\u306a\":48,\"##\\u306a\":49," \
+  "\"\\u306a\":50,\"\\u03c9\":51,\"##\\u03c9\":52,\"\\u03c9a\":53,\"\\u304c\":54,\"\\u3002\":55," \
+  "\"##\\u304b\\u306a\\u304b\":56,\"a\\u03c9\":57}"
 #define BERT_EQ_JSON(norm) \
   "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],\"normalizer\":" norm "," \
   "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false}," \
@@ -2600,6 +2602,15 @@ static void test_bert_chunked_path_matches_general_path(void) {
     {"\xf0\x9f\x9a\x80", 4}, /* emoji */
     {"\xff", 1},             /* not UTF-8 */
     {"\xe4\xb8", 2},         /* truncated sequence */
+    {"\xe3\x81\x8b", 3},     /* hiragana ka: in the vocabulary, with and without ## */
+    {"\xe3\x81\xaa", 3},     /* hiragana na */
+    {"\xe3\x81\x8c", 3},     /* hiragana ga: NFD and accent stripping turn it into ka */
+    {"\xce\xa9", 2},         /* capital omega: lower-cases to an entry */
+    {"\xe3\x80\x82", 3},     /* ideographic full stop: punctuation */
+    {"\xe3\x80\x8c", 3},     /* corner bracket: punctuation */
+    {"\xe2\x80\x8b", 3},     /* zero-width space: format character */
+    {"\xef\xac\x81", 3},     /* fi ligature: no canonical decomposition */
+    {"\xce\xa3", 2},         /* capital sigma */
   };
   enum { N_FRAGS = (int)(sizeof(frags) / sizeof(frags[0])), MAX_TEXT = 512, MAX_TOKS = 600 };
   uint8_t text[MAX_TEXT];

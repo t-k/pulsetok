@@ -443,6 +443,23 @@ typedef struct ptok_bert_wp_tables {
   uint8_t max2_cont[65536];
 } ptok_bert_wp_tables_t;
 
+/* Per-code-point result of the BERT normalizer for U+0000..U+FFFF, filled in on first use.
+   `kind` is one of `PTOK_BERT_CP_*`; `bytes`/`len` hold the normalized UTF-8 of a WORD or PUNCT
+   code point (at most 4 bytes). Kept out of the encoder struct, which some paths place on the stack. */
+enum {
+  PTOK_BERT_CP_UNKNOWN = 0,
+  PTOK_BERT_CP_WORD = 1,    /* part of a word; no whitespace, punctuation, or combining mark */
+  PTOK_BERT_CP_SPACE = 2,   /* one whitespace code point: ends the word */
+  PTOK_BERT_CP_PUNCT = 3,   /* one punctuation code point: its own pre-token */
+  PTOK_BERT_CP_DROP = 4,    /* removed by the normalizer without splitting the word */
+  PTOK_BERT_CP_COMPLEX = 5  /* anything else: the chunk takes the general path */
+};
+typedef struct ptok_bert_cp_memo {
+  uint8_t kind[65536];
+  uint8_t len[65536];
+  uint8_t bytes[65536][4];
+} ptok_bert_cp_memo_t;
+
 #define PTOK_SHORT_CACHE_CAP 4096U
 typedef struct ptok_short_piece_slot {
   uint64_t key;
@@ -557,6 +574,7 @@ struct ptok_encoder {
   uint8_t bert_chunk_mode; /* 0 = off, 1 = split at ASCII boundaries, 2 = also at CJK ideographs */
   bool bert_lowercase;
   ptok_bert_wp_tables_t *bert_wp; /* built on the first cache miss */
+  ptok_bert_cp_memo_t *bert_cp; /* built on the first non-ASCII chunk miss */
   int64_t owner_pid;
   ptok_atomic_u32 in_flight_ops;
 #endif
@@ -698,6 +716,7 @@ ptok_status_t ptok_unigram_encode_piece(
 /* Phase 4: Unicode normalization, BERT/Whitespace classification & WordPiece entry points */
 bool ptok_is_rust_ws_cp(uint32_t cp);
 bool ptok_is_bert_punct_cp(uint32_t cp);
+uint8_t ptok_unorm_ccc(uint32_t cp); /* canonical combining class used by NFD */
 bool ptok_is_ws_word_cp(uint32_t cp);
 
 ptok_status_t ptok_normalize_span(

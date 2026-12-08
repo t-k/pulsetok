@@ -105,6 +105,10 @@ static uint8_t lookup_ccc(uint32_t cp) {
   return 0U;
 }
 
+uint8_t ptok_unorm_ccc(uint32_t cp) {
+  return lookup_ccc(cp);
+}
+
 static bool lookup_primary_comp(uint32_t left_cp, uint32_t right_cp, uint32_t *out_cp) {
   uint64_t key = ((uint64_t)left_cp << 32U) | (uint64_t)right_cp;
   size_t lo = 0U;

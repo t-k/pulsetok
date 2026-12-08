@@ -380,6 +380,7 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
     enc->short_cache = (ptok_short_piece_slot_t *)calloc(PTOK_SHORT_CACHE_CAP, sizeof(*enc->short_cache));
   }
   enc->bert_wp = NULL;
+  enc->bert_cp = NULL;
   enc->bert_chunk_mode = bert_chunk_mode_for(vocab);
   if (enc->bert_chunk_mode != 0U) {
     /* The cache is an optimization: without it the encoder uses the general path. */
@@ -453,6 +454,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
   free(enc->bert_chunk_cache);
   free(enc->bert_wide_cache);
   free(enc->bert_wp);
+  free(enc->bert_cp);
 #endif
   for (size_t s = 0U; s < PTOK_LARGE_CACHE_SLOTS; s++) {
     free(enc->large_cache[s].key);
@@ -2755,6 +2757,262 @@ static ptok_status_t bert_wordpiece_ascii_word(
   return bert_emit_tokens(sub_toks, n_sub, out_tokens, out_cap, io_pos);
 }
 
+/* Classify one code point (U+0000..U+FFFF) by running the exact normalizer on it alone. The
+   BERT normalizer steps act on each code point separately, except that NFD reorders combining
+   marks; a code point whose result keeps a mark with a nonzero combining class is COMPLEX, so
+   concatenating per-code-point results equals normalizing the whole chunk. */
+static uint8_t bert_cp_classify(const ptok_vocab_t *vocab, ptok_bert_cp_memo_t *memo, uint32_t cp) {
+  uint8_t src[3];
+  size_t src_len;
+  if (cp < 0x80U) {
+    src[0] = (uint8_t)cp;
+    src_len = 1U;
+  } else if (cp < 0x800U) {
+    src[0] = (uint8_t)(0xC0U | (cp >> 6U));
+    src[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    src_len = 2U;
+  } else {
+    src[0] = (uint8_t)(0xE0U | (cp >> 12U));
+    src[1] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
+    src[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    src_len = 3U;
+  }
+  const uint8_t *norm = NULL;
+  size_t norm_len = 0U;
+  uint8_t *owned = NULL;
+  uint8_t kind = PTOK_BERT_CP_COMPLEX;
+  if (ptok_normalize_span(vocab, NULL, src, src_len, false, &norm, &norm_len, &owned) == PTOK_OK) {
+    if (norm_len == 0U) {
+      kind = PTOK_BERT_CP_DROP;
+    } else if (norm_len <= 4U) {
+      uint32_t cps[4];
+      size_t n_cps = 0U;
+      size_t pos = 0U;
+      bool ok = true;
+      while (pos < norm_len) {
+        uint32_t ocp = 0U;
+        uint32_t win = (uint32_t)(norm_len - pos);
+        uint8_t dlen = PtokWire_utf8_decode_step((uint8_t *)(norm + pos), win > 4U ? 4U : win, 0U, &ocp);
+        if (dlen == 0U) {
+          ok = false;
+          break;
+        }
+        cps[n_cps++] = ocp;
+        pos += (size_t)dlen;
+      }
+      if (ok && n_cps == 1U && ptok_is_rust_ws_cp(cps[0])) {
+        kind = PTOK_BERT_CP_SPACE;
+      } else if (ok && n_cps == 1U && ptok_is_bert_punct_cp(cps[0])) {
+        kind = PTOK_BERT_CP_PUNCT;
+      } else if (ok) {
+        kind = PTOK_BERT_CP_WORD;
+        for (size_t i = 0U; i < n_cps; i++) {
+          if (ptok_is_rust_ws_cp(cps[i]) || ptok_is_bert_punct_cp(cps[i]) || ptok_unorm_ccc(cps[i]) != 0U) {
+            kind = PTOK_BERT_CP_COMPLEX;
+            break;
+          }
+        }
+      }
+      if (kind == PTOK_BERT_CP_WORD || kind == PTOK_BERT_CP_PUNCT) {
+        memcpy(memo->bytes[cp], norm, norm_len);
+        memo->len[cp] = (uint8_t)norm_len;
+      }
+    }
+  }
+  free(owned);
+  memo->kind[cp] = kind;
+  return kind;
+}
+
+enum { BERT_FUSED_MAX_CHUNK = 256 };
+
+/* Greedy longest-match WordPiece on a normalized UTF-8 word, as `ptok_wordpiece_encode_piece`
+   does, but trying only lengths up to the longest vocabulary entry that starts with the same two
+   bytes and ending on a character boundary. */
+static ptok_status_t bert_wordpiece_utf8_word(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *enc,
+  const uint8_t *word,
+  size_t word_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  size_t pfx_len = (size_t)vocab->cont_prefix_len;
+  if (vocab->unk_id == PTOK_RANK_NONE || vocab->unk_id > vocab->max_token_id ||
+      vocab->id_table[vocab->unk_id].off == PTOK_RANK_NONE || pfx_len > PTOK_MAX_AFFIX_BYTES ||
+      word_len > (size_t)BERT_FUSED_MAX_CHUNK * 4U) {
+    return ptok_wordpiece_encode_piece(vocab, word, word_len, out_tokens, out_cap, io_pos);
+  }
+  uint32_t unk = vocab->unk_id;
+  size_t n_chars = 0U;
+  for (size_t i = 0U; i < word_len; i++) {
+    n_chars += (word[i] & 0xC0U) != 0x80U;
+  }
+  if (n_chars > (size_t)vocab->wp_max_chars) {
+    return bert_emit_tokens(&unk, 1U, out_tokens, out_cap, io_pos);
+  }
+  if (enc->bert_wp == NULL) {
+    enc->bert_wp = bert_build_wordpiece_tables(vocab);
+    if (enc->bert_wp == NULL) {
+      return ptok_wordpiece_encode_piece(vocab, word, word_len, out_tokens, out_cap, io_pos);
+    }
+  }
+  const ptok_bert_wp_tables_t *tab = enc->bert_wp;
+  uint32_t sub_toks[BERT_FUSED_MAX_CHUNK * 4U];
+  uint8_t key[PTOK_MAX_AFFIX_BYTES + BERT_FUSED_MAX_CHUNK * 4U];
+  memcpy(key, vocab->cont_prefix, pfx_len);
+  size_t n_sub = 0U;
+  size_t cur = 0U;
+  while (cur < word_len) {
+    size_t need_pfx = cur > 0U ? pfx_len : 0U;
+    size_t rem = word_len - cur;
+    size_t first_len = 1U;
+    while (first_len < rem && (word[cur + first_len] & 0xC0U) == 0x80U) {
+      first_len++;
+    }
+    size_t max_len = rem;
+    if (rem >= 2U) {
+      size_t first2 = (size_t)word[cur] | ((size_t)word[cur + 1U] << 8U);
+      uint8_t bound = cur > 0U ? tab->max2_cont[first2] : tab->max2_init[first2];
+      if (bound != 255U && (size_t)bound < rem) {
+        /* The table covers entries of two or more bytes; the first character is always tried. */
+        max_len = (size_t)bound > first_len ? (size_t)bound : first_len;
+      }
+    }
+    uint32_t matched = PTOK_RANK_NONE;
+    size_t matched_len = 0U;
+    for (size_t slen = max_len; slen >= first_len && slen > 0U; slen--) {
+      if (slen < rem && (word[cur + slen] & 0xC0U) == 0x80U) {
+        continue; /* not a character boundary */
+      }
+      if (need_pfx + slen > (size_t)vocab->max_token_bytes) {
+        continue;
+      }
+      uint32_t cand;
+      if (need_pfx == 0U) {
+        cand = ptok_vocab_lookup_surface_prehashed(vocab, word + cur, slen, ptok_hash_bytes32(word + cur, slen));
+      } else {
+        memcpy(key + pfx_len, word + cur, slen);
+        cand = ptok_vocab_lookup_surface_prehashed(vocab, key, pfx_len + slen, ptok_hash_bytes32(key, pfx_len + slen));
+      }
+      if (cand != PTOK_RANK_NONE) {
+        matched = cand;
+        matched_len = slen;
+        break;
+      }
+    }
+    if (matched == PTOK_RANK_NONE) {
+      return bert_emit_tokens(&unk, 1U, out_tokens, out_cap, io_pos);
+    }
+    sub_toks[n_sub++] = matched;
+    cur += matched_len;
+  }
+  return bert_emit_tokens(sub_toks, n_sub, out_tokens, out_cap, io_pos);
+}
+
+/* WordPiece for one normalized word of the fused path. */
+static ptok_status_t bert_fused_word(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *enc,
+  const uint8_t *word,
+  size_t word_len,
+  bool ascii,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  if (word_len == 0U) {
+    return PTOK_OK;
+  }
+  if (ascii && word_len <= PTOK_PIECE_CACHE_MAX_KEY) {
+    return bert_wordpiece_ascii_word(vocab, enc, word, word_len, out_tokens, out_cap, io_pos);
+  }
+  return bert_wordpiece_utf8_word(vocab, enc, word, word_len, out_tokens, out_cap, io_pos);
+}
+
+/* Tokens of a chunk that is not all ASCII letters and digits, without the general path: each
+   code point is normalized through the memo, words are split at whitespace and punctuation as
+   `BertPreTokenizer` splits the normalized text, and each word goes to WordPiece. Returns false,
+   having written nothing, when some code point needs the general path. */
+static bool bert_encode_chunk_fused(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *enc,
+  const uint8_t *chunk,
+  size_t chunk_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos,
+  ptok_status_t *out_status
+) {
+  if (chunk_len > BERT_FUSED_MAX_CHUNK) {
+    return false;
+  }
+  if (enc->bert_cp == NULL) {
+    enc->bert_cp = (ptok_bert_cp_memo_t *)calloc(1U, sizeof(ptok_bert_cp_memo_t));
+    if (enc->bert_cp == NULL) {
+      return false;
+    }
+  }
+  ptok_bert_cp_memo_t *memo = enc->bert_cp;
+  /* Pass 1: every code point must have a context-free result. */
+  for (size_t pos = 0U; pos < chunk_len;) {
+    uint32_t cp = chunk[pos];
+    uint8_t dlen = 1U;
+    if (cp >= 0x80U) {
+      uint32_t rem = (uint32_t)(chunk_len - pos);
+      dlen = PtokWire_utf8_decode_step((uint8_t *)(chunk + pos), rem > 4U ? 4U : rem, 0U, &cp);
+      if (dlen == 0U || cp > 0xFFFFU) {
+        return false;
+      }
+    }
+    uint8_t kind = memo->kind[cp];
+    if (kind == PTOK_BERT_CP_UNKNOWN) {
+      kind = bert_cp_classify(vocab, memo, cp);
+    }
+    if (kind == PTOK_BERT_CP_COMPLEX) {
+      return false;
+    }
+    pos += (size_t)dlen;
+  }
+  /* Pass 2: build words from the normalized bytes and encode them. */
+  uint8_t word[BERT_FUSED_MAX_CHUNK * 4U];
+  size_t word_len = 0U;
+  bool word_ascii = true;
+  ptok_status_t st = PTOK_OK;
+  for (size_t pos = 0U; pos < chunk_len && st == PTOK_OK;) {
+    uint32_t cp = chunk[pos];
+    uint8_t dlen = 1U;
+    if (cp >= 0x80U) {
+      uint32_t rem = (uint32_t)(chunk_len - pos);
+      dlen = PtokWire_utf8_decode_step((uint8_t *)(chunk + pos), rem > 4U ? 4U : rem, 0U, &cp);
+    }
+    pos += (size_t)dlen;
+    uint8_t kind = memo->kind[cp];
+    if (kind == PTOK_BERT_CP_WORD) {
+      size_t n = (size_t)memo->len[cp];
+      memcpy(word + word_len, memo->bytes[cp], n);
+      for (size_t i = 0U; i < n; i++) {
+        word_ascii = word_ascii && memo->bytes[cp][i] < 0x80U;
+      }
+      word_len += n;
+    } else if (kind == PTOK_BERT_CP_SPACE || kind == PTOK_BERT_CP_PUNCT) {
+      st = bert_fused_word(vocab, enc, word, word_len, word_ascii, out_tokens, out_cap, io_pos);
+      word_len = 0U;
+      word_ascii = true;
+      if (st == PTOK_OK && kind == PTOK_BERT_CP_PUNCT) {
+        st = bert_fused_word(vocab, enc, memo->bytes[cp], (size_t)memo->len[cp], memo->bytes[cp][0] < 0x80U,
+                             out_tokens, out_cap, io_pos);
+      }
+    }
+  }
+  if (st == PTOK_OK) {
+    st = bert_fused_word(vocab, enc, word, word_len, word_ascii, out_tokens, out_cap, io_pos);
+  }
+  *out_status = st;
+  return true;
+}
+
 /* Tokens of a chunk on a cache miss. A chunk of ASCII letters and digits is one word that the
    normalizer at most lower-cases, so it goes straight to the WordPiece matcher. */
 static ptok_status_t bert_encode_chunk_uncached(
@@ -2775,6 +3033,12 @@ static ptok_status_t bert_encode_chunk_uncached(
       word[i] = (lower && b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32U) : b;
     }
     return bert_wordpiece_ascii_word(vocab, enc, word, chunk_len, out_tokens, out_cap, io_pos);
+  }
+  if (!ascii_alnum) {
+    ptok_status_t st = PTOK_OK;
+    if (bert_encode_chunk_fused(vocab, enc, chunk, chunk_len, out_tokens, out_cap, io_pos, &st)) {
+      return st;
+    }
   }
   return encode_span_norm_general(vocab, enc, chunk, chunk_len, 0U, out_tokens, out_cap, io_pos);
 }

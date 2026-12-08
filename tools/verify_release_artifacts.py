@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Verify completeness, CRC/stream integrity, version/tag exactness, and archive contents of all PyPI and GitHub release artifacts."""
+"""Verify completeness, CRC/trailer integrity, version/tag exactness, and archive contents of all PyPI and GitHub release artifacts."""
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import io
 import pathlib
+import re
 import tarfile
 import tempfile
+import warnings
 import zipfile
 
 EXPECTED_CPYTHONS = ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314")
@@ -20,16 +23,33 @@ NATIVE_TARGETS = (
     ("windows-arm64", True),
 )
 
+WHEEL_PYD_RE = re.compile(r"^_pulsetok_pyext(?:\.[A-Za-z0-9_-]+)?\.pyd$")
+WHEEL_SO_RE = re.compile(r"^_pulsetok_pyext(?:\.[A-Za-z0-9_-]+)?\.so$")
+LINUX_SHLIB_RE = re.compile(r"^libpulsetok\.so(?:\.[0-9]+)*$")
+MACOS_DYLIB_RE = re.compile(r"^libpulsetok(?:\.[0-9]+)*\.dylib$")
+
 
 def _inspect_archive_files(archive_path: pathlib.Path) -> dict[str, int]:
-    """Verify full archive decompression & CRC integrity and return {member_path: byte_size}."""
+    """Verify full archive decompression, gzip trailer / per-entry ZIP CRC-32, and duplicate-free member map."""
     if archive_path.stat().st_size == 0:
         raise AssertionError(f"Empty archive file: {archive_path}")
+
     if archive_path.name.endswith(".tar.gz"):
         sizes: dict[str, int] = {}
         try:
+            # 1. Drain the entire gzip stream to EOF so Python verifies the 8-byte gzip CRC-32 + ISIZE trailer
+            #    after tar's trailing 1024-byte zero blocks (and any concatenated gzip members).
+            with gzip.open(archive_path, "rb") as gzf:
+                while gzf.read(65536):
+                    pass
+            # 2. Inspect every tar member, rejecting duplicates and truncated streams.
             with tarfile.open(archive_path, "r:gz") as tf:
                 for m in tf.getmembers():
+                    if m.isdir():
+                        continue
+                    norm = pathlib.PurePosixPath(m.name).as_posix().lstrip("./")
+                    if norm in sizes:
+                        raise AssertionError(f"Duplicate tar member {norm} in {archive_path}")
                     if not m.isfile():
                         continue
                     fobj = tf.extractfile(m)
@@ -45,8 +65,8 @@ def _inspect_archive_files(archive_path: pathlib.Path) -> dict[str, int]:
                         raise AssertionError(
                             f"Truncated member {m.name} in {archive_path} ({total} != {m.size})"
                         )
-                    sizes[m.name.lstrip("./")] = total
-        except (tarfile.TarError, OSError, EOFError) as exc:
+                    sizes[norm] = total
+        except (tarfile.TarError, gzip.BadGzipFile, OSError, EOFError) as exc:
             raise AssertionError(f"Corrupted tar.gz archive {archive_path}: {exc}") from exc
         return sizes
 
@@ -54,16 +74,25 @@ def _inspect_archive_files(archive_path: pathlib.Path) -> dict[str, int]:
         sizes = {}
         try:
             with zipfile.ZipFile(archive_path, "r") as zf:
-                bad_member = zf.testzip()
-                if bad_member is not None:
-                    raise AssertionError(
-                        f"CRC-32 mismatch on member {bad_member} inside {archive_path}"
-                    )
                 for zi in zf.infolist():
                     if zi.is_dir():
                         continue
-                    norm = zi.filename.replace("\\", "/").lstrip("./")
-                    sizes[norm] = zi.file_size
+                    norm = pathlib.PurePosixPath(zi.filename.replace("\\", "/")).as_posix().lstrip("./")
+                    if norm in sizes:
+                        raise AssertionError(f"Duplicate ZIP member {norm} in {archive_path}")
+                    # Open by ZipInfo object directly (not filename) so every entry's CRC-32 is verified.
+                    total = 0
+                    with zf.open(zi, "r") as zmember:
+                        while True:
+                            chunk = zmember.read(65536)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                    if total != zi.file_size:
+                        raise AssertionError(
+                            f"Uncompressed size mismatch on {norm} in {archive_path} ({total} != {zi.file_size})"
+                        )
+                    sizes[norm] = total
         except (zipfile.BadZipFile, OSError, EOFError) as exc:
             raise AssertionError(f"Corrupted zip/wheel archive {archive_path}: {exc}") from exc
         return sizes
@@ -123,23 +152,24 @@ def verify_release_trees(version: str, pypi_dir: pathlib.Path, github_dir: pathl
         w_members = _inspect_archive_files(pypi_dir / w)
         _require_nonempty(w_members, f"pulsetok-{version}.dist-info/METADATA", w)
         _require_nonempty(w_members, "pulsetok/__init__.py", w)
-        expected_ext_suffix = ".pyd" if plat_tag.startswith("win") else ".so"
-        wrong_ext_suffix = ".so" if plat_tag.startswith("win") else ".pyd"
-        if any(
-            m.startswith("pulsetok/_pulsetok_pyext.") and m.endswith(wrong_ext_suffix)
-            for m in w_members
-        ):
-            raise AssertionError(
-                f"Wrong OS extension suffix ({wrong_ext_suffix}) packaged inside wheel {w}"
-            )
-        matching_exts = [
-            (m, sz)
+
+        is_win_whl = plat_tag.startswith("win")
+        good_re = WHEEL_PYD_RE if is_win_whl else WHEEL_SO_RE
+        bad_re = WHEEL_SO_RE if is_win_whl else WHEEL_PYD_RE
+
+        direct_pkg_files = [
+            (pathlib.PurePosixPath(m).name, sz)
             for m, sz in w_members.items()
-            if m.startswith("pulsetok/_pulsetok_pyext.") and m.endswith(expected_ext_suffix)
+            if pathlib.PurePosixPath(m).parent == pathlib.PurePosixPath("pulsetok")
+        ]
+        if any(bad_re.match(name) is not None for name, _ in direct_pkg_files):
+            raise AssertionError(f"Wrong OS extension binary packaged inside wheel {w}")
+        matching_exts = [
+            (name, sz) for name, sz in direct_pkg_files if good_re.match(name) is not None
         ]
         if len(matching_exts) != 1 or matching_exts[0][1] <= 0:
             raise AssertionError(
-                f"Expected exactly 1 non-empty _pulsetok_pyext*{expected_ext_suffix} inside wheel {w}"
+                f"Expected exactly 1 non-empty top-level pulsetok/_pulsetok_pyext binary inside wheel {w}"
             )
         parsed_wheels.append((py_tag, abi_tag, plat_tag))
 
@@ -190,10 +220,14 @@ def verify_release_trees(version: str, pypi_dir: pathlib.Path, github_dir: pathl
         for req in ("include/pulsetok.h", "LICENSE", "README.md", "CHANGELOG.md", "VERIFICATION.md"):
             _require_nonempty(members, prefix + req, arch_name)
 
+        allowed_lib_parents = {
+            pathlib.PurePosixPath(f"pulsetok-c11-v{version}-{tgt}/lib"),
+            pathlib.PurePosixPath(f"pulsetok-c11-v{version}-{tgt}/lib64"),
+        }
         lib_files = [
             (pathlib.PurePosixPath(m).name, sz)
             for m, sz in members.items()
-            if m.startswith((prefix + "lib/", prefix + "lib64/"))
+            if pathlib.PurePosixPath(m).parent in allowed_lib_parents
         ]
         if is_win:
             _require_nonempty(members, prefix + "bin/ptok_cli.exe", arch_name)
@@ -208,18 +242,8 @@ def verify_release_trees(version: str, pypi_dir: pathlib.Path, github_dir: pathl
             _require_nonempty(members, prefix + "bin/ptok_cli", arch_name)
             if not any(name == "libpulsetok.a" and sz > 0 for name, sz in lib_files):
                 raise AssertionError(f"Missing non-empty static library lib/libpulsetok.a in {arch_name}")
-            if tgt.startswith("macos-"):
-                has_shlib = any(
-                    (name == "libpulsetok.dylib" or (name.startswith("libpulsetok.") and name.endswith(".dylib")))
-                    and sz > 0
-                    for name, sz in lib_files
-                )
-            else:
-                has_shlib = any(
-                    (name == "libpulsetok.so" or name.startswith("libpulsetok.so.")) and sz > 0
-                    for name, sz in lib_files
-                )
-            if not has_shlib:
+            shlib_re = MACOS_DYLIB_RE if tgt.startswith("macos-") else LINUX_SHLIB_RE
+            if not any(shlib_re.match(name) is not None and sz > 0 for name, sz in lib_files):
                 raise AssertionError(f"Missing non-empty shared library libpulsetok in {arch_name}")
 
 
@@ -255,8 +279,9 @@ def _run_self_test() -> None:
         pypi_dir.mkdir()
         gh_dir.mkdir()
 
+        sdist_path = pypi_dir / f"pulsetok-{ver}.tar.gz"
         _write_tar_gz(
-            pypi_dir / f"pulsetok-{ver}.tar.gz",
+            sdist_path,
             [
                 f"pulsetok-{ver}/{r}"
                 for r in (
@@ -325,7 +350,17 @@ def _run_self_test() -> None:
         # 1. Valid matrix passes
         verify_release_trees(ver, pypi_dir, gh_dir)
 
-        # 2. Wrong-version wheel must be rejected
+        # 2. Gzip trailer CRC-32 corruption on sdist must be rejected
+        saved_sdist = sdist_path.read_bytes()
+        try:
+            corrupt_gz = bytearray(saved_sdist)
+            corrupt_gz[-8] ^= 0xFF  # Flip byte inside 8-byte gzip CRC32+ISIZE trailer
+            sdist_path.write_bytes(bytes(corrupt_gz))
+            _expect_fail("gzip trailer CRC corruption", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
+        finally:
+            sdist_path.write_bytes(saved_sdist)
+
+        # 3. Wrong-version wheel must be rejected
         rogue = pypi_dir / "pulsetok-0.1.9-cp312-cp312-win_amd64.whl"
         _write_zip(rogue, ["pulsetok-0.1.9.dist-info/METADATA", "pulsetok/__init__.py", "pulsetok/_pulsetok_pyext.pyd"])
         try:
@@ -333,7 +368,7 @@ def _run_self_test() -> None:
         finally:
             rogue.unlink()
 
-        # 3. Windows wheel with .so instead of .pyd must be rejected
+        # 4. Windows wheel with .so, nested .pyd, duplicate entry, or corrupted CRC must be rejected
         win_whl = pypi_dir / f"pulsetok-{ver}-cp312-cp312-win_amd64.whl"
         saved_whl = win_whl.read_bytes()
         try:
@@ -343,17 +378,37 @@ def _run_self_test() -> None:
             )
             _expect_fail("windows wheel with .so", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
 
-            # 4. Corrupted wheel bytes (CRC mismatch) must be rejected
+            _write_zip(
+                win_whl,
+                [
+                    f"pulsetok-{ver}.dist-info/METADATA",
+                    "pulsetok/__init__.py",
+                    "pulsetok/_pulsetok_pyext.other/nested.pyd",
+                ],
+            )
+            _expect_fail("nested subdirectory .pyd", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                _write_zip(
+                    win_whl,
+                    [
+                        f"pulsetok-{ver}.dist-info/METADATA",
+                        "pulsetok/__init__.py",
+                        "pulsetok/_pulsetok_pyext.cp312.pyd",
+                        "pulsetok/_pulsetok_pyext.cp312.pyd",
+                    ],
+                )
+            _expect_fail("duplicate ZIP member", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
+
             ba = bytearray(saved_whl)
-            idx = ba.find(b"pulsetok/__init__.py")
-            assert idx > 40
             ba[35] ^= 0xFF
             win_whl.write_bytes(bytes(ba))
             _expect_fail("corrupted wheel payload/CRC", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
         finally:
             win_whl.write_bytes(saved_whl)
 
-        # 5. Linux archive replacing libpulsetok.so.0 with lib/unrelated.so.txt must be rejected
+        # 5. Linux archive replacing libpulsetok.so.0 with lib/libpulsetok.so.txt must be rejected
         lin_tgz = gh_dir / f"pulsetok-c11-v{ver}-linux-x86_64.tar.gz"
         lp = f"pulsetok-c11-v{ver}-linux-x86_64/"
         _write_tar_gz(
@@ -366,10 +421,10 @@ def _run_self_test() -> None:
                 lp + "VERIFICATION.md",
                 lp + "bin/ptok_cli",
                 lp + "lib/libpulsetok.a",
-                lp + "lib/unrelated.so.txt",
+                lp + "lib/libpulsetok.so.txt",
             ],
         )
-        _expect_fail("linux fake .so.txt", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
+        _expect_fail("linux fake libpulsetok.so.txt", lambda: verify_release_trees(ver, pypi_dir, gh_dir))
         write_valid_native_bundles()
 
         # 6. Windows archive missing pulsetok_static.lib must be rejected
@@ -403,7 +458,7 @@ def main() -> int:
 
     if args.self_test:
         _run_self_test()
-        print("[verify-release-artifacts] self-test OK (positive + 5 negative cases passed).")
+        print("[verify-release-artifacts] self-test OK (positive + 8 negative cases passed).")
         return 0
 
     if not args.version or not args.pypi_dir or not args.github_dir:

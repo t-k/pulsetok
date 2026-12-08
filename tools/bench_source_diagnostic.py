@@ -12,7 +12,7 @@ import quicktok
 import tiktoken
 from tiktoken.load import read_file_cached
 
-baseline, candidate, scheduling = (Path(arg).resolve() for arg in sys.argv[1:4])
+baseline, candidate = (Path(arg).resolve() for arg in sys.argv[1:3])
 bench_source = baseline / "tools/bench_compare.py"
 corpus_fn = next(
     node for node in ast.parse(bench_source.read_text()).body
@@ -20,7 +20,7 @@ corpus_fn = next(
 )
 scope = {"ROOT": baseline}
 exec(compile(ast.Module(body=[corpus_fn], type_ignores=[]), str(bench_source), "exec"), scope)
-corpus_index = int(sys.argv[4])
+corpus_index = int(sys.argv[3])
 name, text, _ = scope["build_corpora"]()[corpus_index]
 raw = text.encode()
 print(f"# {name}: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}")
@@ -48,10 +48,10 @@ for profile, preset in (("cl100k_base", "gpt4"), ("o200k_base", "o200k")):
     methods = {
         "Quicktok single thread": (lambda: qu.encode_ordinary(text), None),
         "Gigatoken zero budget repeated": (lambda: low_budget.encode(text), None),
-        "Gigatoken zero budget first document": (lambda: None, new_gigatoken),
+        "Gigatoken zero budget first document": (lambda engine: engine.encode(text), new_gigatoken),
     }
     retained = []
-    for label, checkout in (("baseline", baseline), ("candidate", candidate), ("yield", scheduling)):
+    for label, checkout in (("baseline", baseline), ("candidate", candidate)):
         lib = ct.CDLL(str(checkout / "build/libpulsetok.dylib"))
         lib.ptok_vocab_mmap_image_file.argtypes = [ct.c_char_p, ct.c_bool, ct.POINTER(ptr)]
         lib.ptok_encoder_create.argtypes = [ptr, ct.POINTER(ptr)]
@@ -76,6 +76,19 @@ for profile, preset in (("cl100k_base", "gpt4"), ("o200k_base", "o200k")):
 
             assert cold_call() == 0 and list(out[:length.value]) == expected
             methods[f"{label} C cold {threads}T"] = (cold_call, None)
+            if threads == 8:
+                def new_first_c(lib=lib, vocab=vocab, out=out, length=length):
+                    fresh_ctx = ptr()
+                    assert lib.ptok_encoder_create(vocab, ct.byref(fresh_ctx)) == 0
+                    return lib, fresh_ctx, out, length
+
+                def first_c(handle):
+                    library, fresh_ctx, fresh_out, fresh_length = handle
+                    return library.ptok_encode_ordinary_parallel_reuse(
+                        fresh_ctx, raw, len(raw), 8, fresh_out, len(fresh_out), ct.byref(fresh_length)
+                    )
+
+                methods[f"{label} C first document 8T"] = (first_c, new_first_c)
     trials = {label: [] for label in methods}
     for index in range(41 if corpus_index == 1 else 21):
         labels = list(methods)
@@ -84,9 +97,13 @@ for profile, preset in (("cl100k_base", "gpt4"), ("o200k_base", "o200k")):
             timed, constructor = methods[label]
             fresh = constructor() if constructor is not None else None
             start = time.perf_counter()
-            result = timed() if fresh is None else fresh.encode(text)
+            result = timed() if fresh is None else timed(fresh)
             elapsed = time.perf_counter() - start
-            if fresh is not None:
+            if isinstance(fresh, tuple):
+                library, fresh_ctx, fresh_out, fresh_length = fresh
+                assert result == 0 and list(fresh_out[:fresh_length.value]) == expected
+                library.ptok_encoder_free(fresh_ctx)
+            elif fresh is not None:
                 assert result.tolist() == expected
             trials[label].append(len(raw) / 2**20 / elapsed)
     for label, values in trials.items():

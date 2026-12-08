@@ -26,17 +26,15 @@ jobs:
         run: |
           set -o pipefail
           baseline="$RUNNER_TEMP/pulsetok-baseline"
-          scheduling="$RUNNER_TEMP/pulsetok-scheduling"
-          mkdir -p "$baseline" "$scheduling" build
+          candidate="$RUNNER_TEMP/pulsetok-candidate"
+          mkdir -p "$baseline" "$candidate" build
           git archive fa63b9d628d42ca562ec9ddc4346cd360ab5f2a2 | tar -x -C "$baseline"
-          git archive HEAD | tar -x -C "$scheduling"
-          (cd "$scheduling" && git apply tools/source-scheduling.patch)
-          make -C "$scheduling" build/libpulsetok.dylib
+          git archive 6b4213c | tar -x -C "$candidate"
           make -C "$baseline" build/libpulsetok.dylib
-          make build/ptok_cli build/libpulsetok.dylib
+          make -C "$candidate" build/ptok_cli build/libpulsetok.dylib
           python -m pip install --only-binary=:all: uv==0.13.10
           for corpus in 0 1 2 3 4; do
-            uv run --no-project --python 3.12 --no-build --with tiktoken==0.14.0 --with gigatoken==0.11.0 --with quicktok-v1==0.4.0 python tools/bench_source_diagnostic.py "$baseline" "$PWD" "$scheduling" "$corpus" | tee "build/cold-$corpus.tsv"
+            uv run --no-project --python 3.12 --no-build --with tiktoken==0.14.0 --with gigatoken==0.11.0 --with quicktok-v1==0.4.0 python tools/bench_source_diagnostic.py "$baseline" "$candidate" "$corpus" | tee "build/cold-$corpus.tsv"
           done
       - uses: actions/upload-artifact@v4.6.2
         with:

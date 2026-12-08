@@ -2,7 +2,7 @@
 
 This document defines the release configuration and step-by-step release sequence for `pulsetok`.
 
-## 1. One-Time Setup Before First Release (`v0.2.0`)
+## 1. One-Time Setup Before First Release
 
 1. **Create the GitHub Repository, Tag Ruleset, and `pypi` Environment**:
    - Create the GitHub repository and configure a repository **Tag Ruleset** (**Settings → Rules → Rulesets → New tag ruleset**) protecting `refs/tags/v*` (restricting tag creation, updates, and deletion to maintainers, and enabling **Require signed commits** so only signed commits can be tagged). *(Note: GitHub's ruleset verifies commit signatures on the tagged commit; use `git tag -s` locally so the annotated tag object itself also carries your maintainer GPG signature on GitHub.)*

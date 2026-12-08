@@ -92,6 +92,9 @@ bool ptok_bpe_heap_entry_is_valid(
 
 #include <stdlib.h>
 #include <string.h>
+#ifndef PTOK_CBMC
+#include "ptok_simd.h"
+#endif
 #ifdef PTOK_CBMC
 #undef memcpy
 #undef memmove
@@ -245,10 +248,16 @@ static uint8_t bert_chunk_mode_for(const ptok_vocab_t *vocab) {
   return isolates_cjk ? 2U : 1U;
 }
 
-/* Record, per first byte, the longest vocabulary entry the WordPiece matcher could find. */
-static void bert_init_wordpiece_bounds(ptok_encoder_t *enc, const ptok_vocab_t *vocab) {
-  memset(enc->bert_wp_max_init, 0, sizeof(enc->bert_wp_max_init));
-  memset(enc->bert_wp_max_cont, 0, sizeof(enc->bert_wp_max_cont));
+/* Build the lookup tables of `bert_wordpiece_ascii_word` from the vocabulary's surface table. */
+static ptok_bert_wp_tables_t *bert_build_wordpiece_tables(const ptok_vocab_t *vocab) {
+  ptok_bert_wp_tables_t *tab = (ptok_bert_wp_tables_t *)malloc(sizeof(*tab));
+  if (tab == NULL) {
+    return NULL;
+  }
+  memset(tab->single_init, 0xFF, sizeof(tab->single_init));
+  memset(tab->single_cont, 0xFF, sizeof(tab->single_cont));
+  memset(tab->max2_init, 0, sizeof(tab->max2_init));
+  memset(tab->max2_cont, 0, sizeof(tab->max2_cont));
   size_t pfx_len = (size_t)vocab->cont_prefix_len;
   for (uint32_t i = 0U; vocab->hash_slots != NULL && i < vocab->hash_cap; i++) {
     const ptok_hash_slot_t *slot = &vocab->hash_slots[i];
@@ -257,24 +266,40 @@ static void bert_init_wordpiece_bounds(ptok_encoder_t *enc, const ptok_vocab_t *
     }
     const uint8_t *tok = vocab->blob + slot->off;
     size_t len = (size_t)slot->len;
-    uint8_t capped = len >= 255U ? 255U : (uint8_t)len;
-    if (enc->bert_wp_max_init[tok[0]] < capped) {
-      enc->bert_wp_max_init[tok[0]] = capped;
+    if (len == 1U) {
+      tab->single_init[tok[0]] = slot->rank;
+    } else {
+      uint8_t *max2 = &tab->max2_init[(size_t)tok[0] | ((size_t)tok[1] << 8U)];
+      uint8_t capped = len >= 255U ? 255U : (uint8_t)len;
+      if (*max2 < capped) {
+        *max2 = capped;
+      }
     }
-    if (len > pfx_len && memcmp(tok, vocab->cont_prefix, pfx_len) == 0) {
-      size_t rest = len - pfx_len;
-      uint8_t rest_capped = rest >= 255U ? 255U : (uint8_t)rest;
-      if (enc->bert_wp_max_cont[tok[pfx_len]] < rest_capped) {
-        enc->bert_wp_max_cont[tok[pfx_len]] = rest_capped;
+    if (len <= pfx_len || memcmp(tok, vocab->cont_prefix, pfx_len) != 0) {
+      continue;
+    }
+    const uint8_t *rest = tok + pfx_len;
+    size_t rest_len = len - pfx_len;
+    if (rest_len == 1U) {
+      tab->single_cont[rest[0]] = slot->rank;
+    } else {
+      uint8_t *max2 = &tab->max2_cont[(size_t)rest[0] | ((size_t)rest[1] << 8U)];
+      uint8_t capped = rest_len >= 255U ? 255U : (uint8_t)rest_len;
+      if (*max2 < capped) {
+        *max2 = capped;
       }
     }
   }
-  enc->bert_lowercase = false;
+  return tab;
+}
+
+static bool bert_normalizer_lowercases(const ptok_vocab_t *vocab) {
   for (size_t s = 0U; s < PTOK_MAX_NORM_STEPS && vocab->norm_steps[s] != PTOK_NORM_OP_NONE; s++) {
     if (vocab->norm_steps[s] == PTOK_NORM_OP_LOWERCASE) {
-      enc->bert_lowercase = true;
+      return true;
     }
   }
+  return false;
 }
 
 static void bert_chunk_cache_reset(ptok_encoder_t *enc) {
@@ -286,7 +311,36 @@ static void bert_chunk_cache_reset(ptok_encoder_t *enc) {
       enc->bert_wide_cache[s].gen = 0U;
     }
   }
-  memset(enc->bert_punct, 0, sizeof(enc->bert_punct));
+}
+
+static ptok_status_t encode_span_norm_general(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *text,
+  size_t text_len,
+  bool is_first_span,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+);
+
+/* Look up the token of every ASCII punctuation character once. Returns false when one of them
+   does not encode to exactly one token, in which case the chunked path is not used. */
+static bool bert_init_punct_tokens(ptok_encoder_t *enc, const ptok_vocab_t *vocab) {
+  memset(enc->bert_sep_tok, 0, sizeof(enc->bert_sep_tok));
+  for (uint32_t b = 33U; b < 127U; b++) {
+    if (!ptok_is_bert_punct_cp(b)) {
+      continue;
+    }
+    uint8_t byte = (uint8_t)b;
+    uint32_t tok[2] = {0U, 0U};
+    size_t n = 0U;
+    if (encode_span_norm_general(vocab, NULL, &byte, 1U, false, tok, 2U, &n) != PTOK_OK || n != 1U) {
+      return false;
+    }
+    enc->bert_sep_tok[b] = tok[0];
+  }
+  return true;
 }
 #endif
 
@@ -325,6 +379,7 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
       (vocab->profile == PTOK_PROFILE_CL100K || vocab->profile == PTOK_PROFILE_O200K)) {
     enc->short_cache = (ptok_short_piece_slot_t *)calloc(PTOK_SHORT_CACHE_CAP, sizeof(*enc->short_cache));
   }
+  enc->bert_wp = NULL;
   enc->bert_chunk_mode = bert_chunk_mode_for(vocab);
   if (enc->bert_chunk_mode != 0U) {
     /* The cache is an optimization: without it the encoder uses the general path. */
@@ -332,7 +387,10 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
       (ptok_bert_chunk_slot_t *)calloc(PTOK_BERT_CHUNK_CACHE_CAP, sizeof(*enc->bert_chunk_cache));
     enc->bert_wide_cache =
       (ptok_piece_cache_slot_t *)calloc(PTOK_BERT_WIDE_CACHE_CAP, sizeof(*enc->bert_wide_cache));
-    bert_init_wordpiece_bounds(enc, vocab);
+    enc->bert_lowercase = bert_normalizer_lowercases(vocab);
+    if (!bert_init_punct_tokens(enc, vocab)) {
+      enc->bert_chunk_mode = 0U;
+    }
   }
   enc->owner_pid = ptok_getpid();
   ptok_atomic_u32_init(&enc->in_flight_ops, 0U);
@@ -394,6 +452,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
   free(enc->short_cache);
   free(enc->bert_chunk_cache);
   free(enc->bert_wide_cache);
+  free(enc->bert_wp);
 #endif
   for (size_t s = 0U; s < PTOK_LARGE_CACHE_SLOTS; s++) {
     free(enc->large_cache[s].key);
@@ -2561,6 +2620,7 @@ static ptok_status_t encode_span_norm_general(
 
 #ifndef PTOK_CBMC
 enum {
+  /* The two separator classes are numbered by how many tokens the byte produces. */
   BERT_BYTE_WS = 0,    /* space, tab, LF, CR: separates words and produces no token */
   BERT_BYTE_PUNCT = 1, /* ASCII punctuation: always a piece of its own */
   BERT_BYTE_ALNUM = 2, /* ASCII letter or digit */
@@ -2618,11 +2678,11 @@ static inline ptok_status_t bert_emit_tokens(
 }
 
 /* Greedy longest-match-first WordPiece for a word of ASCII letters and digits, where every
-   character is one byte. Same result as `ptok_wordpiece_encode_piece`; candidates longer than any
-   vocabulary entry with the same first byte are skipped. */
+   character is one byte. Same result as `ptok_wordpiece_encode_piece`; the tables rule out
+   candidates that cannot be in the vocabulary before any lookup. */
 static ptok_status_t bert_wordpiece_ascii_word(
   const ptok_vocab_t *vocab,
-  const ptok_encoder_t *enc,
+  ptok_encoder_t *enc,
   const uint8_t *word,
   size_t word_len,
   uint32_t *out_tokens,
@@ -2639,6 +2699,13 @@ static ptok_status_t bert_wordpiece_ascii_word(
   if (word_len > (size_t)vocab->wp_max_chars) {
     return bert_emit_tokens(&unk, 1U, out_tokens, out_cap, io_pos);
   }
+  if (enc->bert_wp == NULL) {
+    enc->bert_wp = bert_build_wordpiece_tables(vocab);
+    if (enc->bert_wp == NULL) {
+      return ptok_wordpiece_encode_piece(vocab, word, word_len, out_tokens, out_cap, io_pos);
+    }
+  }
+  const ptok_bert_wp_tables_t *tab = enc->bert_wp;
   uint32_t sub_toks[PTOK_PIECE_CACHE_MAX_KEY];
   uint8_t key[PTOK_MAX_AFFIX_BYTES + PTOK_PIECE_CACHE_MAX_KEY];
   memcpy(key, vocab->cont_prefix, pfx_len);
@@ -2646,34 +2713,36 @@ static ptok_status_t bert_wordpiece_ascii_word(
   size_t cur = 0U;
   while (cur < word_len) {
     size_t need_pfx = cur > 0U ? pfx_len : 0U;
-    uint8_t bound = cur > 0U ? enc->bert_wp_max_cont[word[cur]] : enc->bert_wp_max_init[word[cur]];
-    size_t max_len = word_len - cur;
-    if (bound != 255U && cur == 0U && (size_t)bound < max_len) {
-      max_len = (size_t)bound;
-    }
-    if (bound != 255U && cur > 0U && (size_t)bound < max_len) {
-      max_len = (size_t)bound;
-    }
+    size_t rem = word_len - cur;
     uint32_t matched = PTOK_RANK_NONE;
     size_t matched_len = 0U;
-    for (size_t slen = max_len; slen > 0U; slen--) {
-      if (need_pfx + slen > (size_t)vocab->max_token_bytes) {
-        continue;
+    if (rem >= 2U) {
+      size_t first2 = (size_t)word[cur] | ((size_t)word[cur + 1U] << 8U);
+      uint8_t bound = cur > 0U ? tab->max2_cont[first2] : tab->max2_init[first2];
+      size_t max_len = (bound != 255U && (size_t)bound < rem) ? (size_t)bound : rem;
+      for (size_t slen = max_len; slen >= 2U; slen--) {
+        if (need_pfx + slen > (size_t)vocab->max_token_bytes) {
+          continue;
+        }
+        uint32_t cand = PTOK_RANK_NONE;
+        if (need_pfx == 0U) {
+          cand = ptok_vocab_lookup_surface_prehashed(
+            vocab, word + cur, slen, ptok_hash_bytes32(word + cur, slen));
+        } else {
+          memcpy(key + pfx_len, word + cur, slen);
+          cand = ptok_vocab_lookup_surface_prehashed(
+            vocab, key, pfx_len + slen, ptok_hash_bytes32(key, pfx_len + slen));
+        }
+        if (cand != PTOK_RANK_NONE) {
+          matched = cand;
+          matched_len = slen;
+          break;
+        }
       }
-      uint32_t cand = PTOK_RANK_NONE;
-      if (need_pfx == 0U) {
-        cand = ptok_vocab_lookup_surface_prehashed(
-          vocab, word + cur, slen, ptok_hash_bytes32(word + cur, slen));
-      } else {
-        memcpy(key + pfx_len, word + cur, slen);
-        cand = ptok_vocab_lookup_surface_prehashed(
-          vocab, key, pfx_len + slen, ptok_hash_bytes32(key, pfx_len + slen));
-      }
-      if (cand != PTOK_RANK_NONE) {
-        matched = cand;
-        matched_len = slen;
-        break;
-      }
+    }
+    if (matched == PTOK_RANK_NONE) {
+      matched = cur > 0U ? tab->single_cont[word[cur]] : tab->single_init[word[cur]];
+      matched_len = 1U;
     }
     if (matched == PTOK_RANK_NONE) {
       return bert_emit_tokens(&unk, 1U, out_tokens, out_cap, io_pos);
@@ -2708,70 +2777,91 @@ static ptok_status_t bert_encode_chunk_uncached(
   return encode_span_norm_general(vocab, enc, chunk, chunk_len, false, out_tokens, out_cap, io_pos);
 }
 
-/* Encode one chunk with the general path, remembering the result. Small chunks use a compact
-   slot; chunks with a longer key or more tokens use the wide tier. */
-static ptok_status_t bert_encode_chunk(
+/* Reading 16 bytes at offset `16 - n` gives a mask that keeps the first `n` bytes in memory. */
+static const uint8_t k_bert_keep_bytes[32] = {
+  0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+  0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
+  0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U
+};
+
+#if !defined(C2PULSE) && !defined(__AARCH64EB__) && \
+    (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) && \
+    (!defined(_MSC_VER) || defined(__clang__) || defined(_M_X64) || defined(_M_ARM64))
+#define PTOK_BERT_WORD_SCAN_SWAR 1
+/* 0x80 in every byte of `w` that is not an ASCII letter or digit, and 0 in the other bytes.
+   For a byte below 0x80, `(b + 0x80 - lo) & ~(b + 0x7F - hi)` has its top bit set exactly when
+   `lo <= b <= hi`, and neither sum carries into the next byte. */
+static inline uint64_t bert_non_alnum_bytes(uint64_t w) {
+  const uint64_t ones = 0x0101010101010101ULL;
+  const uint64_t tops = 0x8080808080808080ULL;
+  uint64_t low7 = w & ~tops;
+  uint64_t folded = low7 | (0x20ULL * ones); /* upper-case letters onto lower-case */
+  uint64_t letter = (folded + (0x80ULL - 'a') * ones) & ~(folded + (0x7FULL - 'z') * ones);
+  uint64_t digit = (low7 + (0x80ULL - '0') * ones) & ~(low7 + (0x7FULL - '9') * ones);
+  return ~((letter | digit) & ~w) & tops;
+}
+#endif
+
+/* Load a chunk of at most 16 bytes as two zero-padded words. */
+static inline void bert_chunk_key(const uint8_t *chunk, size_t chunk_len, bool readable_16, uint64_t key[2]) {
+  if (readable_16) {
+    /* 16 input bytes are readable from `chunk`: load two words and keep `chunk_len` bytes. */
+    uint64_t mask[2];
+    memcpy(key, chunk, 16U);
+    memcpy(mask, k_bert_keep_bytes + (16U - chunk_len), 16U);
+    key[0] &= mask[0];
+    key[1] &= mask[1];
+  } else {
+    key[0] = 0ULL;
+    key[1] = 0ULL;
+    memcpy(key, chunk, chunk_len);
+  }
+}
+
+/* The two-slot set a small chunk belongs to. */
+static inline ptok_bert_chunk_slot_t *bert_chunk_set(ptok_encoder_t *enc, const uint64_t key[2], size_t chunk_len) {
+  uint64_t h = (key[0] ^ ((uint64_t)chunk_len * 0x9E3779B97F4A7C15ULL)) * 0x94D049BB133111EBULL;
+  h ^= h >> 29U;
+  h = (h ^ key[1]) * 0xBF58476D1CE4E5B9ULL;
+  h ^= h >> 32U;
+  return &enc->bert_chunk_cache[((size_t)h & (PTOK_BERT_CHUNK_CACHE_CAP / 2U - 1U)) * 2U];
+}
+
+/* The slot of `set` that holds the chunk, or NULL. Both slots are compared without branching. */
+static inline const ptok_bert_chunk_slot_t *bert_chunk_find(
+  const ptok_bert_chunk_slot_t *set,
+  const uint64_t key[2],
+  size_t chunk_len,
+  uint32_t gen
+) {
+  unsigned hit0 = (unsigned)(set[0].key[0] == key[0]) & (unsigned)(set[0].key[1] == key[1]) &
+                  (unsigned)(set[0].gen == gen) & (unsigned)((size_t)set[0].key_len == chunk_len);
+  unsigned hit1 = (unsigned)(set[1].key[0] == key[0]) & (unsigned)(set[1].key[1] == key[1]) &
+                  (unsigned)(set[1].gen == gen) & (unsigned)((size_t)set[1].key_len == chunk_len);
+  const ptok_bert_chunk_slot_t *cand = &set[hit0 ^ 1U];
+  return (hit0 | hit1) != 0U ? cand : NULL;
+}
+
+/* Encode a chunk that has no tokens in the small tier, and remember the result. `set` is the
+   chunk's small-tier set, or NULL when the key is too long for it; `in_wide` tells whether the
+   small tier says the tokens are in the wide tier. */
+static ptok_status_t bert_encode_chunk_miss(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *enc,
   const uint8_t *chunk,
   size_t chunk_len,
   bool ascii_alnum,
-  bool readable_16,
+  const uint64_t key[2],
+  ptok_bert_chunk_slot_t *set,
+  bool in_wide,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
 ) {
-  if (chunk_len > PTOK_PIECE_CACHE_MAX_KEY) {
-    return encode_span_norm_general(vocab, enc, chunk, chunk_len, false, out_tokens, out_cap, io_pos);
-  }
   uint32_t gen = enc->cache_gen;
-  uint64_t key[PTOK_BERT_CHUNK_MAX_KEY / 8U] = {0ULL, 0ULL, 0ULL, 0ULL};
-  uint32_t h32 = 0U;
-  ptok_bert_chunk_slot_t *slot = NULL;
-  if (chunk_len <= PTOK_BERT_CHUNK_MAX_KEY) {
-    if (readable_16 && chunk_len <= 16U) {
-      /* 16 input bytes are readable from `chunk`: load two words and keep `chunk_len` bytes. */
-      static const uint8_t k_keep[32] = {
-        0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-        0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU,
-        0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U
-      };
-      uint64_t mask[2];
-      memcpy(key, chunk, 16U);
-      memcpy(mask, k_keep + (16U - chunk_len), 16U);
-      key[0] &= mask[0];
-      key[1] &= mask[1];
-    } else {
-      memcpy(key, chunk, chunk_len);
-    }
-    uint64_t h = (key[0] ^ ((uint64_t)chunk_len * 0x9E3779B97F4A7C15ULL)) * 0x94D049BB133111EBULL;
-    h ^= h >> 31U;
-    if (chunk_len > 8U) {
-      h = (h ^ key[1]) * 0xBF58476D1CE4E5B9ULL;
-      h ^= h >> 29U;
-      h = (h ^ key[2]) * 0x94D049BB133111EBULL;
-      h ^= h >> 31U;
-      h = (h ^ key[3]) * 0xBF58476D1CE4E5B9ULL;
-      h ^= h >> 29U;
-    }
-    h32 = (uint32_t)(h >> 32U);
-    /* Two-slot set: a hit in the second slot stays there; a new entry replaces the second
-       slot's occupant only after moving the first slot's entry into it. */
-    ptok_bert_chunk_slot_t *set = &enc->bert_chunk_cache[(h32 & (PTOK_BERT_CHUNK_CACHE_CAP / 2U - 1U)) * 2U];
-    for (size_t way = 0U; way < 2U; way++) {
-      const ptok_bert_chunk_slot_t *cand = &set[way];
-      if (cand->gen == gen && cand->hash32 == h32 && (size_t)cand->key_len == chunk_len &&
-          cand->key[0] == key[0] && cand->key[1] == key[1] && cand->key[2] == key[2] &&
-          cand->key[3] == key[3]) {
-        return bert_emit_tokens(cand->toks, (size_t)cand->n_toks, out_tokens, out_cap, io_pos);
-      }
-    }
-    slot = set;
-  }
-
   ptok_piece_cache_slot_t *wide = NULL;
   uint32_t wide_h32 = 0U;
-  if (enc->bert_wide_cache != NULL) {
+  if (enc->bert_wide_cache != NULL && (set == NULL || in_wide)) {
     wide_h32 = ptok_hash_bytes32(chunk, chunk_len);
     wide = &enc->bert_wide_cache[wide_h32 & (PTOK_BERT_WIDE_CACHE_CAP - 1U)];
     if (wide->gen == gen && wide->hash32 == wide_h32 && (size_t)wide->key_len == chunk_len &&
@@ -2792,22 +2882,26 @@ static ptok_status_t bert_encode_chunk(
     return bert_encode_chunk_uncached(
       vocab, enc, chunk, chunk_len, ascii_alnum, out_tokens, out_cap, io_pos);
   }
-  if (slot != NULL && n_tmp <= PTOK_BERT_CHUNK_MAX_TOKS) {
-    if (slot[0].gen == gen) {
-      slot[1] = slot[0];
+  bool fits_small = (n_tmp <= PTOK_BERT_CHUNK_MAX_TOKS);
+  if (set != NULL && !in_wide) {
+    /* The newest entry takes the first slot and the previous one moves to the second. */
+    if (set[0].gen == gen) {
+      set[1] = set[0];
     }
-    slot->key[0] = key[0];
-    slot->key[1] = key[1];
-    slot->key[2] = key[2];
-    slot->key[3] = key[3];
-    slot->gen = gen;
-    slot->hash32 = h32;
-    slot->key_len = (uint8_t)chunk_len;
-    slot->n_toks = (uint8_t)n_tmp;
-    for (size_t i = 0U; i < n_tmp; i++) {
-      slot->toks[i] = tmp[i];
+    set[0].key[0] = key[0];
+    set[0].key[1] = key[1];
+    set[0].gen = gen;
+    set[0].key_len = (uint8_t)chunk_len;
+    set[0].n_toks = fits_small ? (uint8_t)n_tmp : (uint8_t)PTOK_BERT_CHUNK_IN_WIDE;
+    for (size_t i = 0U; i < PTOK_BERT_CHUNK_MAX_TOKS; i++) {
+      set[0].toks[i] = (fits_small && i < n_tmp) ? tmp[i] : 0U;
     }
-  } else if (wide != NULL) {
+  }
+  if ((set == NULL || !fits_small) && enc->bert_wide_cache != NULL) {
+    if (wide == NULL) {
+      wide_h32 = ptok_hash_bytes32(chunk, chunk_len);
+      wide = &enc->bert_wide_cache[wide_h32 & (PTOK_BERT_WIDE_CACHE_CAP - 1U)];
+    }
     wide->gen = gen;
     wide->hash32 = wide_h32;
     wide->key_len = (uint16_t)chunk_len;
@@ -2820,41 +2914,87 @@ static ptok_status_t bert_encode_chunk(
   return bert_emit_tokens(tmp, n_tmp, out_tokens, out_cap, io_pos);
 }
 
-static ptok_status_t bert_encode_ascii_punct(
+/* Encode one chunk through the cache. Chunks of at most 16 bytes and 10 tokens use a
+   one-cache-line slot; other chunks of at most 128 bytes use the wide tier. */
+static ptok_status_t bert_encode_chunk(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *enc,
-  const uint8_t *punct,
+  const uint8_t *chunk,
+  size_t chunk_len,
+  bool ascii_alnum,
+  bool readable_16,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
 ) {
-  ptok_bert_punct_slot_t *slot = &enc->bert_punct[*punct];
-  if (slot->gen != enc->cache_gen) {
-    uint32_t tmp[2];
-    size_t n_tmp = 0U;
-    ptok_status_t st = encode_span_norm_general(vocab, enc, punct, 1U, false, tmp, 2U, &n_tmp);
-    if (st != PTOK_OK) {
-      return st;
-    }
-    if (n_tmp != 1U) {
-      return encode_span_norm_general(vocab, enc, punct, 1U, false, out_tokens, out_cap, io_pos);
-    }
-    slot->tok = tmp[0];
-    slot->gen = enc->cache_gen;
+  if (chunk_len > PTOK_PIECE_CACHE_MAX_KEY) {
+    return encode_span_norm_general(vocab, enc, chunk, chunk_len, false, out_tokens, out_cap, io_pos);
   }
-  return bert_emit_tokens(&slot->tok, 1U, out_tokens, out_cap, io_pos);
+  uint64_t key[2] = {0ULL, 0ULL};
+  ptok_bert_chunk_slot_t *set = NULL;
+  bool in_wide = false;
+  if (chunk_len <= PTOK_BERT_CHUNK_MAX_KEY) {
+    bert_chunk_key(chunk, chunk_len, readable_16, key);
+    set = bert_chunk_set(enc, key, chunk_len);
+    const ptok_bert_chunk_slot_t *hit = bert_chunk_find(set, key, chunk_len, enc->cache_gen);
+    if (hit != NULL && hit->n_toks != PTOK_BERT_CHUNK_IN_WIDE) {
+      return bert_emit_tokens(hit->toks, (size_t)hit->n_toks, out_tokens, out_cap, io_pos);
+    }
+    in_wide = (hit != NULL);
+  }
+  return bert_encode_chunk_miss(
+    vocab, enc, chunk, chunk_len, ascii_alnum, key, set, in_wide, out_tokens, out_cap, io_pos);
 }
 
-/* Encode a span of raw text for the BERT profile by splitting it into chunks that the general path
-   would tokenize independently, and encoding each chunk on its own.
+/* End of the chunk that starts at `start`, which must not be a separator byte. The chunk runs to
+   the next ASCII whitespace or punctuation byte, and with `split_cjk` an ideograph is a chunk of
+   its own. `*out_ascii_alnum` tells whether the chunk is only ASCII letters and digits. */
+static inline size_t bert_chunk_end(
+  const uint8_t *text,
+  size_t text_len,
+  size_t start,
+  bool split_cjk,
+  bool *out_ascii_alnum
+) {
+  size_t pos = start;
+  bool ascii_alnum = true;
+  while (pos < text_len) {
+    uint8_t cls = bert_byte_class(text[pos]);
+    if (cls == BERT_BYTE_ALNUM) {
+      pos++;
+      continue;
+    }
+    if (cls <= BERT_BYTE_PUNCT) {
+      break;
+    }
+    ascii_alnum = false;
+    if (cls == BERT_BYTE_OTHER || !split_cjk) {
+      pos++;
+      continue;
+    }
+    size_t rem = text_len - pos;
+    uint32_t win = rem > 4U ? 4U : (uint32_t)rem;
+    uint32_t cp = 0U;
+    uint8_t dlen = PtokWire_utf8_decode_step((uint8_t *)(text + pos), win, 0U, &cp);
+    if (dlen == 0U) {
+      pos++;
+      continue;
+    }
+    if (ptok_is_bert_cjk_cp(cp)) {
+      if (pos == start) {
+        pos += (size_t)dlen;
+      }
+      break;
+    }
+    pos += (size_t)dlen;
+  }
+  *out_ascii_alnum = ascii_alnum;
+  return pos;
+}
 
-   A chunk boundary is placed only where the general path always has a piece boundary:
-   - at an ASCII space, tab, LF, or CR, which every allowed normalizer step keeps as whitespace;
-   - around an ASCII punctuation character, which no step changes and the pre-tokenizer isolates;
-   - around an ideograph, when the normalizer surrounds ideographs with spaces.
-   Everything else, including control characters, accents, and malformed UTF-8, stays inside a
-   chunk. A chunk is encoded by the general path unless it is a plain ASCII word. */
-static ptok_status_t encode_span_bert_chunked(
+/* Chunked encoding that makes no assumption about the output buffer: it counts tokens when
+   there is no buffer and keeps counting past the end of a short one. */
+static ptok_status_t encode_span_bert_chunked_any_buffer(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *enc,
   const uint8_t *text,
@@ -2872,67 +3012,132 @@ static ptok_status_t encode_span_bert_chunked(
       continue;
     }
     if (cls == BERT_BYTE_PUNCT) {
-      ptok_status_t pst = bert_encode_ascii_punct(vocab, enc, text + pos, out_tokens, out_cap, io_pos);
+      ptok_status_t pst = bert_emit_tokens(&enc->bert_sep_tok[text[pos]], 1U, out_tokens, out_cap, io_pos);
       if (pst != PTOK_OK) {
         return pst;
       }
       pos++;
       continue;
     }
-
-    size_t start = pos;
-    size_t cjk_len = 0U;
-    bool ascii_alnum = true;
-    while (pos < text_len) {
-      cls = bert_byte_class(text[pos]);
-      if (cls == BERT_BYTE_ALNUM) {
-        pos++;
-        continue;
-      }
-      if (cls == BERT_BYTE_OTHER) {
-        ascii_alnum = false;
-        pos++;
-        continue;
-      }
-      if (cls != BERT_BYTE_HIGH) {
-        break;
-      }
-      ascii_alnum = false;
-      if (!split_cjk) {
-        pos++;
-        continue;
-      }
-      size_t rem = text_len - pos;
-      uint32_t win = rem > 4U ? 4U : (uint32_t)rem;
-      uint32_t cp = 0U;
-      uint8_t dlen = PtokWire_utf8_decode_step((uint8_t *)(text + pos), win, 0U, &cp);
-      if (dlen == 0U) {
-        pos++;
-        continue;
-      }
-      if (ptok_is_bert_cjk_cp(cp)) {
-        cjk_len = (size_t)dlen;
-        break;
-      }
-      pos += (size_t)dlen;
+    bool ascii_alnum = false;
+    size_t end = bert_chunk_end(text, text_len, pos, split_cjk, &ascii_alnum);
+    ptok_status_t cst = bert_encode_chunk(
+      vocab, enc, text + pos, end - pos, ascii_alnum, text_len - pos >= 16U, out_tokens, out_cap, io_pos);
+    if (cst != PTOK_OK) {
+      return cst;
     }
-    if (pos > start) {
-      ptok_status_t cst = bert_encode_chunk(
-        vocab, enc, text + start, pos - start, ascii_alnum, text_len - start >= 16U,
-        out_tokens, out_cap, io_pos);
-      if (cst != PTOK_OK) {
-        return cst;
-      }
-    }
-    if (cjk_len > 0U) {
-      ptok_status_t jst = bert_encode_chunk(
-        vocab, enc, text + pos, cjk_len, false, text_len - pos >= 16U, out_tokens, out_cap, io_pos);
-      if (jst != PTOK_OK) {
-        return jst;
-      }
-      pos += cjk_len;
-    }
+    pos = end;
   }
+  return PTOK_OK;
+}
+
+/* Encode a span of raw text for the BERT profile by splitting it into chunks that the general path
+   would tokenize independently, and encoding each chunk on its own.
+
+   A chunk boundary is placed only where the general path always has a piece boundary:
+   - at an ASCII space, tab, LF, or CR, which every allowed normalizer step keeps as whitespace;
+   - around an ASCII punctuation character, which no step changes and the pre-tokenizer isolates;
+   - around an ideograph, when the normalizer surrounds ideographs with spaces.
+   Everything else, including control characters, accents, and malformed UTF-8, stays inside a
+   chunk. A chunk is encoded by the general path unless it is a plain ASCII word.
+
+   While the output buffer has room for one token per remaining input byte plus one full cache
+   slot, separators and cache hits are written without per-token bounds checks. */
+static ptok_status_t encode_span_bert_chunked(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *enc,
+  const uint8_t *text,
+  size_t text_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  bool split_cjk = (enc->bert_chunk_mode == 2U);
+  const uint32_t *sep_tok = enc->bert_sep_tok;
+  uint32_t gen = enc->cache_gen;
+  size_t pos = 0U;
+  size_t wp = *io_pos;
+  while (pos < text_len) {
+    if (out_tokens == NULL || wp > out_cap ||
+        out_cap - wp < (text_len - pos) + PTOK_BERT_CHUNK_MAX_TOKS) {
+      *io_pos = wp;
+      return encode_span_bert_chunked_any_buffer(
+        vocab, enc, text + pos, text_len - pos, out_tokens, out_cap, io_pos);
+    }
+    /* A separator byte stores its token and advances the output by its class: 0 or 1. */
+    uint8_t cls = bert_byte_class(text[pos]);
+    while (cls <= BERT_BYTE_PUNCT) {
+      out_tokens[wp] = sep_tok[text[pos]];
+      wp += (size_t)cls;
+      pos++;
+      if (pos == text_len) {
+        *io_pos = wp;
+        return PTOK_OK;
+      }
+      cls = bert_byte_class(text[pos]);
+    }
+
+    bool ascii_alnum = false;
+    bool readable_16 = (text_len - pos >= 16U);
+    size_t end = 0U;
+    uint64_t key[2] = {0ULL, 0ULL};
+    bool have_key = false;
+#ifdef PTOK_BERT_WORD_SCAN_SWAR
+    if (readable_16) {
+      /* Find the end of a run of ASCII letters and digits in the next 16 bytes at once. */
+      uint64_t w[2];
+      memcpy(w, text + pos, 16U);
+      uint64_t stop0 = bert_non_alnum_bytes(w[0]);
+      uint64_t stop1 = bert_non_alnum_bytes(w[1]);
+      size_t run = stop0 != 0ULL
+        ? (size_t)(ptok_simd_ctz64(stop0) >> 3U)
+        : 8U + (stop1 != 0ULL ? (size_t)(ptok_simd_ctz64(stop1) >> 3U) : 8U);
+      if (run < 16U && bert_byte_class(text[pos + run]) <= BERT_BYTE_PUNCT) {
+        /* The run ends at a separator, so it is the whole chunk (`run > 0` because the byte at
+           `pos` is not a separator). */
+        uint64_t keep[2];
+        memcpy(keep, k_bert_keep_bytes + (16U - run), 16U);
+        key[0] = w[0] & keep[0];
+        key[1] = w[1] & keep[1];
+        end = pos + run;
+        ascii_alnum = true;
+        have_key = true;
+      }
+    }
+#endif
+    if (!have_key) {
+      end = bert_chunk_end(text, text_len, pos, split_cjk, &ascii_alnum);
+      if (end - pos <= PTOK_BERT_CHUNK_MAX_KEY) {
+        bert_chunk_key(text + pos, end - pos, readable_16, key);
+        have_key = true;
+      }
+    }
+    size_t chunk_len = end - pos;
+    ptok_bert_chunk_slot_t *set = NULL;
+    bool in_wide = false;
+    if (have_key) {
+      set = bert_chunk_set(enc, key, chunk_len);
+      const ptok_bert_chunk_slot_t *hit = bert_chunk_find(set, key, chunk_len, gen);
+      if (hit != NULL && hit->n_toks != PTOK_BERT_CHUNK_IN_WIDE) {
+        memcpy(out_tokens + wp, hit->toks, sizeof(hit->toks));
+        wp += (size_t)hit->n_toks;
+        pos = end;
+        continue;
+      }
+      in_wide = (hit != NULL);
+    }
+    *io_pos = wp;
+    ptok_status_t st = chunk_len > PTOK_PIECE_CACHE_MAX_KEY
+      ? encode_span_norm_general(vocab, enc, text + pos, chunk_len, false, out_tokens, out_cap, io_pos)
+      : bert_encode_chunk_miss(
+          vocab, enc, text + pos, chunk_len, ascii_alnum, key, set, in_wide, out_tokens, out_cap, io_pos);
+    if (st != PTOK_OK) {
+      return st;
+    }
+    wp = *io_pos;
+    pos = end;
+  }
+  *io_pos = wp;
   return PTOK_OK;
 }
 #endif

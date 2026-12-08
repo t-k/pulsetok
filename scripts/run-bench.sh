@@ -13,6 +13,7 @@ mkdir -p build
 case "$(uname -s)" in
   Darwin)
     CC_BENCH=/usr/bin/clang
+    OPT_BENCH=-O2
     CXX_BENCH=/usr/bin/clang++
     EXT_LINK="-bundle -undefined dynamic_lookup"
     STRIP_LINK="-Wl,-dead_strip,-x"
@@ -24,6 +25,7 @@ case "$(uname -s)" in
     ;;
   Linux)
     CC_BENCH=${CC:-cc}
+    OPT_BENCH=-O3
     CXX_BENCH=${CXX:-c++}
     EXT_LINK="-shared"
     STRIP_LINK="-Wl,--gc-sections,-s"
@@ -39,9 +41,10 @@ case "$(uname -s)" in
     ;;
 esac
 
-# Use the wheel's optimization and visibility settings for the CPython extension.
+# Use the wheel's optimization (setup.py: -O2 on macOS, -O3 on Linux) and visibility settings for the
+# CPython extension.
 # shellcheck disable=SC2086
-"$CC_BENCH" -std=c11 -Os -flto -fvisibility=hidden $SECTION_FLAGS -Wall -Wextra -Werror \
+"$CC_BENCH" -std=c11 $OPT_BENCH -flto -fvisibility=hidden $SECTION_FLAGS -Wall -Wextra -Werror \
   $EXT_LINK -fPIC \
   -Inative/runtime -Inative/include -Inative/generated -Inative/src -I"$PYINC" \
   native/generated/PtokWire.c \

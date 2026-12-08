@@ -38,6 +38,9 @@ except ImportError:  # pragma: no cover - repo-checkout fallback when `build/` i
             raise
 
 __version__ = "0.2.2"
+# Part of every cached `.ptok` file name. Raise it whenever loading the same source can give a different
+# image or be rejected, so that images written by an earlier version are not reused.
+_PTOK_CACHE_TAG = "v3r4"
 
 _SPECIAL_DISALLOW_ALL = 0
 _SPECIAL_ALLOW_ALL = 1
@@ -1393,7 +1396,7 @@ def get_encoding(encoding_name: str) -> Encoding:
 
     url, expected_sha256 = _TIKTOKEN_BLOBS[encoding_name]
     cache_dir = _get_cache_dir()
-    ptok_cache_path = cache_dir / f"{encoding_name}.v3r3_{expected_sha256[:32]}.ptok"
+    ptok_cache_path = cache_dir / f"{encoding_name}.{_PTOK_CACHE_TAG}_{expected_sha256[:32]}.ptok"
 
     core = None
     try:
@@ -1725,7 +1728,7 @@ class Tokenizer:
         if cache_ptok:
             digest = hashlib.sha256(raw).hexdigest()[:32]
             cache_dir = _get_cache_dir()
-            ptok_path = cache_dir / f"hf_{digest}.v3r3.ptok"
+            ptok_path = cache_dir / f"hf_{digest}.{_PTOK_CACHE_TAG}.ptok"
             try:
                 if _is_trusted_cache_file(ptok_path):
                     return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem)

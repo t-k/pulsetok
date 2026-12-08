@@ -2265,6 +2265,7 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   size_t n_raw_merges = 0U, cap_raw_merges = 0U;
 
   bool parse_ok = false;
+  bool saw_decoder_object = false;
   if (json_consume_char(&cur, '{')) {
     if (json_consume_char(&cur, '}')) {
       parse_ok = false;
@@ -2281,6 +2282,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         } else if (key_eq(key, klen, "pre_tokenizer")) {
           field_ok = inspect_pipeline_node(&cur, &st, 1);
         } else if (key_eq(key, klen, "decoder")) {
+          json_skip_ws(&cur);
+          saw_decoder_object = (cur.pos < cur.len && cur.buf[cur.pos] == (uint8_t)'{');
           field_ok = inspect_pipeline_node(&cur, &st, 2);
         } else if (key_eq(key, klen, "post_processor")) {
           field_ok = inspect_post_processor_node(&cur, &st);
@@ -2355,6 +2358,12 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
 
   /* Finalize profile, ByteLevel, Metaspace, affixes, normalizers, and decoder flags */
   bool is_byte_level = (st.saw_byte_level_pretok || st.saw_byte_level_decoder);
+  /* One flag drives ByteLevel on both sides, so a file with ByteLevel on only one side would
+     encode or decode differently from Hugging Face; such files are rejected. */
+  bool byte_level_one_sided = (st.saw_byte_level_pretok != st.saw_byte_level_decoder);
+  if (!saw_decoder_object) {
+    st.v3_dec_flags |= PTOK_V3_DEC_JOIN_SPACE;
+  }
   bool has_byte_fallback = st.model_byte_fallback;
   bool decode_byte_fallback = st.saw_byte_fallback_decoder;
   ptok_profile_t final_profile = st.profile;
@@ -2362,7 +2371,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
 
   if ((st.saw_individual_digits && st.profile != PTOK_PROFILE_QWEN2) ||
       (st.saw_qwen2_nodigit_split && !st.saw_individual_digits) ||
-      (is_byte_level && (st.model_byte_fallback || st.saw_byte_fallback_decoder))) {
+      (is_byte_level && (st.model_byte_fallback || st.saw_byte_fallback_decoder)) ||
+      byte_level_one_sided) {
     free(raw_str_arena.data);
     free(added);
     free(raw_vocab);

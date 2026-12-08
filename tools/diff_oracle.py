@@ -615,6 +615,7 @@ def build_hf_edge_models(bl_str) -> list[tuple[str, str]]:
                         "trim_offsets": True,
                         "use_regex": False,
                     },
+                    "decoder": {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False},
                     "model": {"type": "BPE", "unk_token": None, "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
                 }
             ),
@@ -2296,6 +2297,63 @@ def verify_id_token_mapping() -> int:
     return checks
 
 
+def verify_decoder_edge_configs() -> int:
+    """Decode with no decoder, with an empty WordPiece prefix, and reject one-sided ByteLevel, as HuggingFace does."""
+    import json
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    def spec(model: dict[str, object], decoder: object, pre: object = None, added: list[object] | None = None) -> str:
+        return json.dumps({"version": "1.0", "truncation": None, "padding": None, "added_tokens": added or [],
+                           "normalizer": None, "pre_tokenizer": pre, "post_processor": None, "decoder": decoder,
+                           "model": model})
+
+    unk = {"id": 0, "content": "[UNK]", "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
+           "special": True}
+    models = [
+        ("bpe-null", spec({"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                           "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+                           "vocab": {"a": 0, "b": 1, "ab": 2, "<0x41>": 3}, "merges": ["a b"]}, None)),
+        ("unigram-null", spec({"type": "Unigram", "unk_id": 0, "byte_fallback": False,
+                               "vocab": [["<unk>", 0.0], ["▁a", -1.0], ["b", -1.5], ["▁", -2.0]]}, None,
+                              {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "always", "split": True})),
+        ("wordpiece-null", spec({"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+                                 "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "a": 1, "##b": 2, "b": 3}},
+                                None, {"type": "BertPreTokenizer"}, [unk])),
+        ("wordpiece-empty-prefix", spec({"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "",
+                                         "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "a": 1, "b": 2}},
+                                        {"type": "WordPiece", "prefix": "", "cleanup": False},
+                                        {"type": "BertPreTokenizer"}, [unk])),
+    ]
+    rng = random.Random(20261209)
+    checks = 0
+    for name, js in models:
+        hf = HFTokenizer.from_str(js)
+        ours = pt.Tokenizer.from_str(js)
+        n_ids = hf.get_vocab_size(with_added_tokens=True)
+        seqs = [[], [0], [1, 2], [2, 1, 0]] + [[rng.randrange(n_ids) for _ in range(rng.randint(1, 6))] for _ in range(200)]
+        for ids in seqs:
+            want = hf.decode(ids, skip_special_tokens=False)
+            got = ours.decode(ids, skip_special_tokens=False)
+            assert got == want, f"{name}: decode({ids}) = {got!r}, HuggingFace {want!r}"
+            checks += 1
+    bl_model = {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+                "vocab": {"a": 0, "b": 1, "Ġ": 2}, "merges": []}
+    for decoder, pre in [({"type": "ByteLevel"}, None), (None, {"type": "ByteLevel", "add_prefix_space": False})]:
+        try:
+            pt.Tokenizer.from_str(spec(bl_model, decoder, pre))
+        except ValueError:
+            checks += 1
+        else:
+            raise AssertionError(f"one-sided ByteLevel was accepted: decoder={decoder} pre={pre}")
+    print(f"[diff-oracle] decoder edge configurations: {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2313,6 +2371,7 @@ def main() -> int:
     total += verify_bert_chunked_path()
     total += verify_span_prefix_rules()
     total += verify_id_token_mapping()
+    total += verify_decoder_edge_configs()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

@@ -854,7 +854,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       const size_t v3off = PTOK_IMAGE_HEADER_BYTES + PTOK_V2_EXT_HDR_BYTES;
       wp_max_chars = ptok_read_le32(image, image_len, v3off + 0U);
       v3_dec_flags = ptok_read_le32(image, image_len, v3off + 4U);
-      if (v3_dec_flags > 31U) {
+      if (v3_dec_flags > PTOK_V3_DEC_FLAGS_MAX) {
         return PTOK_ERR_CORRUPT_VOCAB;
       }
       memcpy(norm_steps, image + v3off + 8U, PTOK_MAX_NORM_STEPS);
@@ -2725,7 +2725,10 @@ ptok_status_t ptok_decode_text(
       const uint8_t *src = blob + id_tbl[tid].off;
       size_t slen = (size_t)id_tbl[tid].len;
       bool has_pfx = false;
-      if (i > 0U && pfx_len > 0U && slen >= pfx_len) {
+      if (i > 0U && pfx_len == 0U) {
+        /* An empty prefix matches every later token, as in Hugging Face: no space is added. */
+        has_pfx = true;
+      } else if (i > 0U && slen >= pfx_len) {
 #ifdef PTOK_CBMC
         has_pfx = true;
         for (size_t pi = 0U; pi < pfx_len; pi++) {
@@ -2805,6 +2808,31 @@ ptok_status_t ptok_decode_text(
   }
 
   /* BPEDecoder (`end_of_word_suffix` e.g. `"</w>"` -> `" "` on `i < n - 1`, `""` on `i == n - 1`) */
+  /* No decoder: Hugging Face joins the token strings with one space. */
+  if ((df & PTOK_V3_DEC_JOIN_SPACE) != 0U) {
+    size_t pos = 0U;
+    for (size_t i = 0U; i < n_tokens; i++) {
+      uint32_t tid = tokens[i];
+      if (tid > max_id || id_tbl[tid].off == PTOK_RANK_NONE) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      const uint8_t *src = blob + id_tbl[tid].off;
+      size_t slen = (size_t)id_tbl[tid].len;
+      if (i > 0U && !decode_emit_byte_ex(0x20U, &sc, out_bytes, out_cap, &pos)) {
+        *out_len = (size_t)-1;
+        return PTOK_ERR_BUFFER_TOO_SMALL;
+      }
+      for (size_t j = 0U; j < slen; j++) {
+        if (!decode_emit_byte_ex(src[j], &sc, out_bytes, out_cap, &pos)) {
+          *out_len = (size_t)-1;
+          return PTOK_ERR_BUFFER_TOO_SMALL;
+        }
+      }
+    }
+    *out_len = pos;
+    return pos > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
+  }
+
   if ((df & PTOK_V3_DEC_BPE_SUFFIX) != 0U) {
     size_t pos = 0U;
     size_t sfx_len = (size_t)vocab->end_suffix_len;

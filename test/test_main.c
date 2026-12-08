@@ -1294,7 +1294,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
     {
       size_t bp = (size_t)snprintf(
         bl_json, 16384U,
-        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},"
+        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},\"decoder\":{\"type\":\"ByteLevel\"},"
         "\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"byte_fallback\":false,\"vocab\":[[\"<unk>\",0.0]");
       for (uint32_t b = 0U; b < 256U; b++) {
         bp += (size_t)snprintf(bl_json + bp, 16384U - bp, ",[\"\\u%04X\",-1.0]", k_b2u_test[b]);
@@ -1468,7 +1468,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
        1. Sparse ByteLevel BPE `{"a": 0}` with `unk_token=null` (`"ab" -> [0]`, `"b" -> []`) + PTOK v2 round-trip */
     {
       const char *sparse_bl =
-        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},"
+        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},\"decoder\":{\"type\":\"ByteLevel\"},"
         "\"model\":{\"type\":\"BPE\",\"unk_token\":null,\"vocab\":{\"a\":0},\"merges\":[]}}";
       ptok_vocab_t *v_sp = NULL;
       assert(ptok_vocab_load_hf_json_mem((const uint8_t *)sparse_bl, strlen(sparse_bl), &v_sp) == PTOK_OK);
@@ -1568,7 +1568,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
 
       /* Sparse ByteLevel + `fuse_unk=true` (`{"a":0,"<unk>":1}` on `"bb" -> [1]`) */
       const char *sbl_fuse =
-        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},"
+        "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},\"decoder\":{\"type\":\"ByteLevel\"},"
         "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"fuse_unk\":true,\"vocab\":{\"a\":0,\"<unk>\":1},\"merges\":[]}}";
       assert(ptok_vocab_load_hf_json_mem((const uint8_t *)sbl_fuse, strlen(sbl_fuse), &v_uf) == PTOK_OK);
       assert(ptok_encode_ordinary(v_uf, (const uint8_t *)"bb", 2U, toks, 8U, &nt) == PTOK_OK &&
@@ -2954,6 +2954,58 @@ static void test_added_token_ids_follow_hf_assignment(void) {
 #undef ADDID_JSON
 }
 
+/* Decoder settings that Hugging Face `tokenizers` treats differently from a plain byte join. */
+static void test_decoder_null_bytelevel_pairing_and_empty_prefix(void) {
+  /* ByteLevel on only one side is rejected: one flag drives both encoding and decoding. */
+  static const char *one_sided[] = {
+    "{\"decoder\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"\\u0120\":2},\"merges\":[]}}",
+    "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"decoder\":null,"
+    "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"\\u0120\":2},\"merges\":[]}}",
+  };
+  for (size_t i = 0U; i < 2U; i++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)one_sided[i], strlen(one_sided[i]), &v) ==
+           PTOK_ERR_CORRUPT_VOCAB);
+    assert(v == NULL);
+  }
+
+  /* `decoder: null` (or no decoder key): token strings joined by one space. */
+  static const char *no_decoder[] = {
+    "{\"decoder\":null,\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"bc\":1},\"merges\":[]}}",
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"bc\":1},\"merges\":[]}}",
+  };
+  for (size_t i = 0U; i < 2U; i++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)no_decoder[i], strlen(no_decoder[i]), &v) == PTOK_OK);
+    const uint32_t ids[3] = {0U, 1U, 0U};
+    uint8_t out[16];
+    size_t n = 0U;
+    assert(ptok_decode_text(v, ids, 3U, out, sizeof(out), &n) == PTOK_OK);
+    assert(n == 6U && memcmp(out, "a bc a", 6U) == 0);
+    assert(ptok_decode_text(v, ids, 3U, NULL, 0U, &n) == PTOK_ERR_BUFFER_TOO_SMALL && n == 6U);
+    assert(ptok_decode_text(v, ids, 3U, out, 5U, &n) == PTOK_ERR_BUFFER_TOO_SMALL);
+    assert(ptok_decode_text(v, ids, 1U, out, sizeof(out), &n) == PTOK_OK && n == 1U && out[0] == 'a');
+    assert(ptok_decode_text(v, ids, 0U, out, sizeof(out), &n) == PTOK_OK && n == 0U);
+    ptok_vocab_free(v);
+  }
+
+  /* A WordPiece decoder with an empty prefix joins every token without a space. */
+  const char *wp_empty =
+    "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],"
+    "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},"
+    "\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"\",\"cleanup\":false},"
+    "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"\","
+    "\"vocab\":{\"[UNK]\":0,\"a\":1,\"b\":2}}}";
+  ptok_vocab_t *v_wp = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)wp_empty, strlen(wp_empty), &v_wp) == PTOK_OK);
+  const uint32_t wp_ids[3] = {1U, 2U, 1U};
+  uint8_t wp_out[16];
+  size_t wp_n = 0U;
+  assert(ptok_decode_text(v_wp, wp_ids, 3U, wp_out, sizeof(wp_out), &wp_n) == PTOK_OK);
+  assert(wp_n == 3U && memcmp(wp_out, "aba", 3U) == 0);
+  ptok_vocab_free(v_wp);
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -2969,6 +3021,7 @@ int main(void) {
   test_bert_chunk_cache_tiers_and_reuse();
   test_prefix_rules_after_special_tokens();
   test_added_token_ids_follow_hf_assignment();
+  test_decoder_null_bytelevel_pairing_and_empty_prefix();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

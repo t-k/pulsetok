@@ -239,6 +239,8 @@ enum {
 #define PTOK_V3_DEC_BPE_SUFFIX     (1U << 2U)
 #define PTOK_V3_DEC_STRIP          (1U << 3U)
 #define PTOK_V3_DEC_META_BEFORE_BF (1U << 4U)
+#define PTOK_V3_DEC_JOIN_SPACE     (1U << 5U) /* `decoder: null`: token strings joined by one space */
+#define PTOK_V3_DEC_FLAGS_MAX      63U
 
 typedef struct ptok_v3_ext_hdr {
   uint32_t wp_max_chars;

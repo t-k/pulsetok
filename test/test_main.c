@@ -1962,7 +1962,138 @@ static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
   assert(nt == 3U && toks[1] == 370U);
   assert(ptok_encode_bitset(v_many, (const uint8_t *)"a<|sp_071|>b", 12U, &bopts, toks, 32U, &nt, &err_off) ==
          PTOK_ERR_DISALLOWED_SPECIAL && err_off == 1U);
+
+  /* 5. Corrupt `.ptok` special token ID (`max_token_id + 1` and `UINT32_MAX`) with valid CRC32C:
+        must return `PTOK_ERR_CORRUPT_VOCAB` without indexing `id_table[tid]` out of bounds! */
+  {
+    uint8_t *sp_img = NULL;
+    size_t sp_img_len = 0U;
+    assert(ptok_vocab_save_image_mem(v_many, &sp_img, &sp_img_len) == PTOK_OK);
+    uint8_t sp_hexp = sp_img[6U];
+    uint32_t sp_hcap = 1U << sp_hexp;
+    uint32_t sp_max_id = ptok_read_le32(sp_img, sp_img_len, 16U);
+    uint32_t sp_has_p2 = ptok_read_le32(sp_img, sp_img_len, 28U);
+    size_t off_spec = 64U + 1024U + (sp_has_p2 ? 65536U * 4U : 0U) +
+                      (size_t)sp_hcap * sizeof(ptok_hash_slot_t) +
+                      ((size_t)sp_max_id + 1U) * sizeof(ptok_id_entry_t);
+    ptok_special_entry_t *sp_tbl = (ptok_special_entry_t *)(void *)(sp_img + off_spec);
+    uint32_t orig_tid = sp_tbl[0].token_id;
+    ptok_vocab_t *v_bad_sp = NULL;
+
+    #define RECOMPUTE_TEST_CRC(buf_p, total_n) do { \
+      uint32_t c_ = 0xFFFFFFFFU; \
+      for (size_t i_ = 0U; i_ < 36U; i_++) c_ = ptok_crc32c_byte_sw(c_, (buf_p)[i_]); \
+      for (size_t i_ = 64U; i_ < (total_n); i_++) c_ = ptok_crc32c_byte_sw(c_, (buf_p)[i_]); \
+      ptok_write_le32((buf_p), (total_n), 36U, ~c_); \
+    } while (0)
+
+    sp_tbl[0].token_id = sp_max_id + 1U;
+    RECOMPUTE_TEST_CRC(sp_img, sp_img_len);
+    assert(ptok_vocab_from_image_borrowed(sp_img, sp_img_len, true, &v_bad_sp) == PTOK_ERR_CORRUPT_VOCAB);
+    assert(ptok_vocab_from_image_borrowed(sp_img, sp_img_len, false, &v_bad_sp) == PTOK_ERR_CORRUPT_VOCAB);
+
+    sp_tbl[0].token_id = 0xFFFFFFFFU;
+    RECOMPUTE_TEST_CRC(sp_img, sp_img_len);
+    assert(ptok_vocab_from_image_borrowed(sp_img, sp_img_len, true, &v_bad_sp) == PTOK_ERR_CORRUPT_VOCAB);
+    assert(ptok_vocab_from_image_borrowed(sp_img, sp_img_len, false, &v_bad_sp) == PTOK_ERR_CORRUPT_VOCAB);
+
+    #undef RECOMPUTE_TEST_CRC
+
+    sp_tbl[0].token_id = orig_tid;
+    free(sp_img);
+  }
   ptok_vocab_free(v_many);
+
+  /* 6. Pre-normalizer `AddedToken("abc", special=false, normalized=false)` vs `AddedToken("bc", special=true)`
+        unified leftmost-longest priority + `post_processor` `.ptok` v3 roundtrip + O(N) combining-mark sort */
+  {
+    const char *prio_json =
+      "{"
+      "\"added_tokens\":["
+        "{\"id\":3,\"content\":\"abc\",\"special\":false,\"normalized\":false},"
+        "{\"id\":4,\"content\":\"bc\",\"special\":true,\"normalized\":false},"
+        "{\"id\":5,\"content\":\"[CLS]\",\"special\":true},"
+        "{\"id\":6,\"content\":\"[SEP]\",\"special\":true}"
+      "],"
+      "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFC\"},{\"type\":\"Lowercase\"}]},"
+      "\"pre_tokenizer\":{\"type\":\"Whitespace\"},"
+      "\"post_processor\":{\"type\":\"BertProcessing\",\"sep\":[\"[SEP]\",6],\"cls\":[\"[CLS]\",5]},"
+      "\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2},\"merges\":[]}"
+      "}";
+    ptok_vocab_t *v_prio = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)prio_json, strlen(prio_json), &v_prio) == PTOK_OK);
+
+    ptok_encode_opts_t allow_all = {PTOK_SPECIAL_ALLOW_ALL, 0ULL, 0ULL, false};
+    assert(ptok_encode(v_prio, (const uint8_t *)"abc", 3U, &allow_all, toks, 32U, &nt, NULL) == PTOK_OK);
+    assert(nt == 1U && toks[0] == 3U);
+
+    ptok_encode_opts_t dis_all = {PTOK_SPECIAL_DISALLOW_ALL, 0ULL, 0ULL, false};
+    assert(ptok_encode(v_prio, (const uint8_t *)"abc", 3U, &dis_all, toks, 32U, &nt, NULL) == PTOK_OK);
+    assert(nt == 1U && toks[0] == 3U);
+    assert(ptok_encode(v_prio, (const uint8_t *)"abc bc", 6U, &dis_all, toks, 32U, &nt, &err_off) ==
+           PTOK_ERR_DISALLOWED_SPECIAL && err_off == 4U);
+
+    /* Verify `post_processor` survives `.ptok` v3 save + reload */
+    uint8_t *pimg = NULL;
+    size_t pimg_len = 0U;
+    assert(ptok_vocab_save_image_mem(v_prio, &pimg, &pimg_len) == PTOK_OK);
+    ptok_vocab_t *v_prio_rel = NULL;
+    assert(ptok_vocab_from_image_borrowed(pimg, pimg_len, true, &v_prio_rel) == PTOK_OK);
+    bool unsup = true;
+    const uint32_t *pre_ids = NULL, *suf_ids = NULL;
+    size_t n_pre = 0U, n_suf = 0U;
+    assert(ptok_vocab_post_processor(v_prio_rel, &unsup, &pre_ids, &n_pre, &suf_ids, &n_suf) == PTOK_OK);
+    assert(!unsup && n_pre == 1U && pre_ids[0] == 5U && n_suf == 1U && suf_ids[0] == 6U);
+
+    /* Exercise `run_len > 32` O(N) 256-bucket stable counting sort on 80 combining marks (`U+0301` CCC=230 before `U+0327` CCC=202) */
+    uint8_t comb_in[1 + 80 * 2];
+    comb_in[0] = 'a';
+    for (size_t k = 0U; k < 40U; k++) {
+      comb_in[1U + k * 2U] = 0xCCU; comb_in[2U + k * 2U] = 0x81U; /* U+0301 CCC=230 */
+    }
+    for (size_t k = 40U; k < 80U; k++) {
+      comb_in[1U + k * 2U] = 0xCCU; comb_in[2U + k * 2U] = 0xA7U; /* U+0327 CCC=202 */
+    }
+    const uint8_t *nptr = NULL;
+    size_t nlen = 0U;
+    uint8_t *nowned = NULL;
+    assert(ptok_normalize_span(v_prio_rel, NULL, comb_in, sizeof(comb_in), true, &nptr, &nlen, &nowned) == PTOK_OK);
+    /* `a` + 40 `U+0327` (CCC=202) + first `U+0301` (CCC=230 > 202, unblocked!) composes `a + U+0301` into
+       `á` (`U+00E1` = `0xC3 0xA1`), followed by 40 `U+0327` (`0xCC 0xA7`) and 39 `U+0301` (`0xCC 0x81`)! */
+    assert(nlen == 2U + 40U * 2U + 39U * 2U);
+    assert(nptr[0] == 0xC3U && nptr[1] == 0xA1U);
+    assert(nptr[2] == 0xCCU && nptr[3] == 0xA7U);
+    assert(nptr[2U + 40U * 2U] == 0xCCU && nptr[3U + 40U * 2U] == 0x81U);
+    free(nowned);
+
+    ptok_vocab_free(v_prio_rel);
+    free(pimg);
+    ptok_vocab_free(v_prio);
+
+    /* `Sequence([WordPiece(cleanup=false), Strip(" ", 1, 0)])` without `Fuse` MUST be rejected,
+       while `Sequence([WordPiece(cleanup=false), Fuse, Strip(" ", 1, 0)])` MUST succeed! */
+    const char *wp_strip_nofuse =
+      "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
+        "{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false},"
+        "{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}]},"
+      "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"a\":1,\"b\":2}}}";
+    ptok_vocab_t *v_nofuse = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)wp_strip_nofuse, strlen(wp_strip_nofuse), &v_nofuse) ==
+           PTOK_ERR_CORRUPT_VOCAB);
+
+    const char *wp_strip_fuse =
+      "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
+        "{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false},"
+        "{\"type\":\"Fuse\"},"
+        "{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}]},"
+      "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"a\":1,\"b\":2}}}";
+    ptok_vocab_t *v_fuse_ok = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)wp_strip_fuse, strlen(wp_strip_fuse), &v_fuse_ok) == PTOK_OK);
+    const uint32_t ab_ids[2] = {1U, 2U};
+    assert(ptok_decode_text(v_fuse_ok, ab_ids, 2U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
+    assert(dec_len == 3U && memcmp(dec_buf, "a b", 3U) == 0);
+    ptok_vocab_free(v_fuse_ok);
+  }
 }
 
 int main(void) {

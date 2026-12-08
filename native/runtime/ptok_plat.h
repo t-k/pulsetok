@@ -71,9 +71,7 @@ typedef struct { volatile PVOID v; } ptok_atomic_ptr;
 
 static inline void ptok_atomic_u32_init(ptok_atomic_u32 *a, uint32_t val) { a->v = (LONG)val; }
 static inline uint32_t ptok_atomic_u32_load_acq(const ptok_atomic_u32 *a) {
-  LONG r = a->v;
-  _ReadWriteBarrier();
-  return (uint32_t)r;
+  return (uint32_t)InterlockedCompareExchange((volatile LONG *)&a->v, 0L, 0L);
 }
 static inline void ptok_atomic_u32_store_rel(ptok_atomic_u32 *a, uint32_t val) {
   InterlockedExchange(&a->v, (LONG)val);
@@ -103,12 +101,10 @@ static inline uint64_t ptok_atomic_u64_fetch_sub(ptok_atomic_u64 *a, uint64_t d)
 }
 
 static inline void *ptok_atomic_ptr_load_acq(const ptok_atomic_ptr *a) {
-  void *p = a->v;
-  _ReadWriteBarrier();
-  return p;
+  return InterlockedCompareExchangePointer((volatile PVOID *)&a->v, NULL, NULL);
 }
 static inline void *ptok_atomic_ptr_load_rlx(const ptok_atomic_ptr *a) {
-  return a->v;
+  return InterlockedCompareExchangePointer((volatile PVOID *)&a->v, NULL, NULL);
 }
 static inline bool ptok_atomic_ptr_cas_null(ptok_atomic_ptr *a, void *desired, void **out_actual) {
   void *prev = InterlockedCompareExchangePointer(&a->v, desired, NULL);

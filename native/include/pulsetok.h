@@ -185,6 +185,15 @@ ptok_status_t ptok_vocab_special_info(
 );
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
 ptok_model_kind_t ptok_vocab_model_kind(const ptok_vocab_t *vocab);
+bool ptok_vocab_is_byte_level(const ptok_vocab_t *vocab);
+ptok_status_t ptok_vocab_post_processor(
+  const ptok_vocab_t *vocab,
+  bool *out_unsupported,
+  const uint32_t **out_prefix_ids,
+  size_t *out_n_prefix,
+  const uint32_t **out_suffix_ids,
+  size_t *out_n_suffix
+);
 
 /* Reusable zero-allocation scratch & direct-mapped piece-cache encoder context.
  *

@@ -12,9 +12,11 @@ import hashlib
 import os
 import pathlib
 import re
+import stat
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import AbstractSet, Any, Collection, Literal, Mapping, Sequence
@@ -146,39 +148,169 @@ MODEL_TO_ENCODING: dict[str, str] = {
 
 _ENCODING_CACHE: dict[str, "Encoding"] = {}
 _CACHE_LOCK = threading.Lock()
+_ZERO_BITSET_BYTES = bytes(_BITSET_BYTES)
+
+_R50K_PAT_STR = (
+    r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s"""
+)
+_CL100K_PAT_STR = (
+    r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s"""
+)
+_O200K_PAT_STR = "|".join(
+    [
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+        r"""[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?""",
+        r"""\p{N}{1,3}""",
+        r""" ?[^\s\p{L}\p{N}]+[\r\n/]*""",
+        r"""\s*[\r\n]+""",
+        r"""\s+(?!\S)""",
+        r"""\s+""",
+    ]
+)
+
+_PRESET_PAT_STR: dict[str, str] = {
+    "gpt2": _R50K_PAT_STR,
+    "r50k_base": _R50K_PAT_STR,
+    "p50k_base": _R50K_PAT_STR,
+    "p50k_edit": _R50K_PAT_STR,
+    "cl100k_base": _CL100K_PAT_STR,
+    "o200k_base": _O200K_PAT_STR,
+    "o200k_harmony": _O200K_PAT_STR,
+}
+
+_KNOWN_PAT_STR_TO_PRESET: dict[str, str] = {
+    _R50K_PAT_STR: "r50k_base",
+    r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""": "r50k_base",
+    r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""": "r50k_base",
+    _CL100K_PAT_STR: "cl100k_base",
+    r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+$|\s*[\r\n]+|\s+(?!\S)|\s+""": "cl100k_base",
+    r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s+$|\s*[\r\n]+|\s+(?!\S)|\s+""": "cl100k_base",
+    _O200K_PAT_STR: "o200k_base",
+}
+
+
+def _build_gpt2_byte_unicode_tables() -> tuple[list[str], dict[str, int]]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    b2c = [""] * 256
+    c2b: dict[str, int] = {}
+    for b, c in zip(bs, cs):
+        ch = chr(c)
+        b2c[b] = ch
+        c2b[ch] = b
+    return b2c, c2b
+
+
+_GPT2_BYTE_TO_CHAR, _GPT2_CHAR_TO_BYTE = _build_gpt2_byte_unicode_tables()
+
+
+def _reset_locks_after_fork() -> None:
+    global _CACHE_LOCK
+    _CACHE_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_locks_after_fork)
+
+
+def _atomic_write_bytes(target: pathlib.Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".ptok_tmp_")
+    try:
+        mv = memoryview(data)
+        off = 0
+        while off < len(mv):
+            off += os.write(fd, mv[off:])
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_save_ptok(core: Any, target: pathlib.Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".ptok_img_", suffix=".ptok")
+    os.close(fd)
+    try:
+        core.save_ptok(tmp_name)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _verify_private_cache_dir(cand: pathlib.Path, *, strict_mode: bool) -> bool:
+    try:
+        cand.mkdir(parents=True, exist_ok=True, mode=0o700)
+        st = os.lstat(cand)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return False
+        if hasattr(os, "geteuid"):
+            if st.st_uid != os.geteuid():
+                return False
+            if strict_mode and (st.st_mode & 0o077) != 0:
+                os.chmod(cand, 0o700)
+                st = os.lstat(cand)
+                if (st.st_mode & 0o077) != 0:
+                    return False
+        fd, tmp_name = tempfile.mkstemp(dir=str(cand), prefix=".probe_")
+        os.close(fd)
+        os.unlink(tmp_name)
+        return True
+    except OSError:
+        return False
 
 
 def _get_cache_dir() -> pathlib.Path:
     env_dir = os.environ.get("PULSETOK_CACHE_DIR")
     if env_dir:
         p = pathlib.Path(env_dir)
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        if _verify_private_cache_dir(p, strict_mode=False):
+            return p
+        raise PermissionError(f"Invalid or unowned PULSETOK_CACHE_DIR: {p}")
 
-    candidates: list[pathlib.Path] = []
+    candidates: list[tuple[pathlib.Path, bool]] = []
     if sys.platform == "win32":
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
-            candidates.append(pathlib.Path(local_app) / "pulsetok" / "Cache")
+            candidates.append((pathlib.Path(local_app) / "pulsetok" / "Cache", False))
     xdg_cache = os.environ.get("XDG_CACHE_HOME")
     if xdg_cache:
-        candidates.append(pathlib.Path(xdg_cache) / "pulsetok")
+        candidates.append((pathlib.Path(xdg_cache) / "pulsetok", False))
     try:
-        candidates.append(pathlib.Path.home() / ".cache" / "pulsetok")
+        candidates.append((pathlib.Path.home() / ".cache" / "pulsetok", False))
     except RuntimeError:
         pass
-    candidates.append(pathlib.Path(tempfile.gettempdir()) / "pulsetok-cache")
+    uid_suffix = str(os.geteuid()) if hasattr(os, "geteuid") else str(os.getpid())
+    candidates.append((pathlib.Path(tempfile.gettempdir()) / f"pulsetok-cache-{uid_suffix}", True))
 
-    for cand in candidates:
-        try:
-            cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / f".probe_{os.getpid()}"
-            probe.write_bytes(b"")
-            probe.unlink(missing_ok=True)
+    for cand, strict_mode in candidates:
+        if _verify_private_cache_dir(cand, strict_mode=strict_mode):
             return cand
-        except OSError:
-            continue
-    return pathlib.Path(tempfile.gettempdir())
+    return pathlib.Path(tempfile.mkdtemp(prefix="pulsetok-cache-"))
 
 
 def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pathlib.Path) -> bytes:
@@ -197,10 +329,13 @@ def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pat
 
     for d in search_dirs:
         cand = d / url_sha1
-        if cand.is_file():
-            data = cand.read_bytes()
-            if hashlib.sha256(data).hexdigest() == expected_sha256:
-                return data
+        try:
+            if cand.is_file():
+                data = cand.read_bytes()
+                if hashlib.sha256(data).hexdigest() == expected_sha256:
+                    return data
+        except OSError:
+            continue
 
     req = urllib.request.Request(url, headers={"User-Agent": f"pulsetok/{__version__}"})
     with urllib.request.urlopen(req, timeout=30) as resp:
@@ -211,26 +346,20 @@ def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pat
             f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual_sha256}"
         )
 
-    blob_dir = cache_dir / "tiktoken_blobs"
     try:
-        blob_dir.mkdir(parents=True, exist_ok=True)
-        tmp = blob_dir / f".tmp_{url_sha1}_{os.getpid()}_{threading.get_ident()}"
-        tmp.write_bytes(data)
-        os.replace(tmp, blob_dir / url_sha1)
+        _atomic_write_bytes(cache_dir / "tiktoken_blobs" / url_sha1, data)
     except OSError:
         pass
     return data
 
 
 def _classify_pat_str_to_preset(pat_str: str) -> str:
-    if "Lu" in pat_str and "Ll" in pat_str:
-        return "o200k_base"
-    if "{1,3}" in pat_str:
-        return "cl100k_base"
-    if r"\p{L}" in pat_str:
-        return "r50k_base"
+    preset = _KNOWN_PAT_STR_TO_PRESET.get(pat_str)
+    if preset is not None:
+        return preset
     raise ValueError(
-        f"Unsupported custom pat_str {pat_str!r}; pulsetok supports r50k/gpt2, cl100k, and o200k patterns."
+        f"Unsupported custom pat_str {pat_str!r}; pulsetok only accepts exact official "
+        "r50k/gpt2/p50k, cl100k_base, or o200k_base regex patterns."
     )
 
 
@@ -291,11 +420,22 @@ class Encoding:
 
         self.max_token_value: int = int(self._core.max_token_value())
         if explicit_n_vocab is not None:
-            self.n_vocab: int = int(explicit_n_vocab)
+            exp_nv = int(explicit_n_vocab)
+            if _core is None and mergeable_ranks is not None:
+                n_total = len(mergeable_ranks) + len(special_tokens or {})
+                if n_total != exp_nv:
+                    raise ValueError(
+                        f"explicit_n_vocab ({exp_nv}) != len(mergeable_ranks) + len(special_tokens) ({n_total})"
+                    )
+                if self.max_token_value != exp_nv - 1:
+                    raise ValueError(
+                        f"max_token_value ({self.max_token_value}) != explicit_n_vocab - 1 ({exp_nv - 1})"
+                    )
+            self.n_vocab: int = exp_nv
         else:
             self.n_vocab = self.max_token_value + 1
 
-        self._pat_str = pat_str
+        self._pat_str = pat_str or _PRESET_PAT_STR.get(name, "")
         self._special_tokens: dict[str, int] = {}
         self._special_str_to_indices: dict[str, list[int]] = {}
         self._special_token_ids: set[int] = set()
@@ -382,6 +522,35 @@ class Encoding:
                 best_len = len(cb)
         _raise_disallowed_token_msg(matched)
 
+    def _check_disallowed_on_raw_str(self, raw_text: str, disallowed_set: AbstractSet[str]) -> None:
+        if not disallowed_set:
+            return
+        best_pos: int | None = None
+        best_match = ""
+        for cand in disallowed_set:
+            if not cand:
+                continue
+            idx = raw_text.find(cand)
+            if idx >= 0 and (
+                best_pos is None
+                or idx < best_pos
+                or (idx == best_pos and len(cand) > len(best_match))
+            ):
+                best_pos = idx
+                best_match = cand
+        if best_pos is not None:
+            _raise_disallowed_token_msg(best_match)
+
+    @staticmethod
+    def _post_surrogate_policy(
+        mode: int, allow_b: bytes | None
+    ) -> tuple[int, bytes | None, bytes | None, bool]:
+        if mode == _SPECIAL_DISALLOW_ALL:
+            return (_SPECIAL_IGNORE_ALL, None, None, False)
+        if mode == _SPECIAL_ALLOW_MASK:
+            return (_SPECIAL_ALLOW_MASK, allow_b, _ZERO_BITSET_BYTES, True)
+        return (mode, allow_b, None, False)
+
     def encode_ordinary(self, text: str) -> list[int]:
         try:
             if len(text) >= 131072:
@@ -412,8 +581,10 @@ class Encoding:
         try:
             res = self._core.encode_bitset(text, mode, allow_b, dis_b, custom_dis)
         except UnicodeEncodeError:
-            text = _clean_surrogates(text)
-            res = self._core.encode_bitset(text, mode, allow_b, dis_b, custom_dis)
+            self._check_disallowed_on_raw_str(text, dis_set)
+            cleaned = _clean_surrogates(text)
+            cmode, callow, cdis, ccustom = self._post_surrogate_policy(mode, allow_b)
+            res = self._core.encode_bitset(cleaned, cmode, callow, cdis, ccustom)
         if type(res) is tuple:
             self._raise_disallowed_special(text, res[0], dis_set)
         return res
@@ -437,19 +608,22 @@ class Encoding:
         try:
             raw = self._core.encode_to_u32_bytes(text, mode, allow_b, dis_b, custom_dis)
         except UnicodeEncodeError:
-            text = _clean_surrogates(text)
-            raw = self._core.encode_to_u32_bytes(text, mode, allow_b, dis_b, custom_dis)
+            self._check_disallowed_on_raw_str(text, dis_set)
+            cleaned = _clean_surrogates(text)
+            cmode, callow, cdis, ccustom = self._post_surrogate_policy(mode, allow_b)
+            raw = self._core.encode_to_u32_bytes(cleaned, cmode, callow, cdis, ccustom)
         if type(raw) is tuple:
             self._raise_disallowed_special(text, raw[0], dis_set)
         return np.frombuffer(raw, dtype=np.uint32).copy()
 
     def encode_ordinary_batch(self, text: Sequence[str], *, num_threads: int = 8) -> list[list[int]]:
+        docs = tuple(text)
         try:
             return self._core.encode_batch_c(
-                text, num_threads, _SPECIAL_IGNORE_ALL, None, None, False, False
+                docs, num_threads, _SPECIAL_IGNORE_ALL, None, None, False, False
             )
         except UnicodeEncodeError:
-            cleaned = [_clean_surrogates(t) for t in text]
+            cleaned = tuple(_clean_surrogates(t) for t in docs)
             return self._core.encode_batch_c(
                 cleaned, num_threads, _SPECIAL_IGNORE_ALL, None, None, False, False
             )
@@ -462,26 +636,30 @@ class Encoding:
         allowed_special: Literal["all"] | AbstractSet[str] = set(),
         disallowed_special: Literal["all"] | Collection[str] = "all",
     ) -> list[list[int]]:
+        docs = tuple(text)
         mode, allow_b, dis_b, custom_dis, dis_set, extra_rx = self._resolve_special_policy(
             allowed_special, disallowed_special
         )
         if extra_rx is not None:
-            for doc in text:
+            for doc in docs:
                 m = extra_rx.search(doc)
                 if m is not None:
                     _raise_disallowed_token_msg(m.group(0))
         try:
             res = self._core.encode_batch_c(
-                text, num_threads, mode, allow_b, dis_b, custom_dis, False
+                docs, num_threads, mode, allow_b, dis_b, custom_dis, False
             )
         except UnicodeEncodeError:
-            text = [_clean_surrogates(t) for t in text]
+            for doc in docs:
+                self._check_disallowed_on_raw_str(doc, dis_set)
+            cleaned = tuple(_clean_surrogates(t) for t in docs)
+            cmode, callow, cdis, ccustom = self._post_surrogate_policy(mode, allow_b)
             res = self._core.encode_batch_c(
-                text, num_threads, mode, allow_b, dis_b, custom_dis, False
+                cleaned, num_threads, cmode, callow, cdis, ccustom, False
             )
         if type(res) is tuple:
             doc_idx, err_off = res
-            self._raise_disallowed_special(text[doc_idx], err_off, dis_set)
+            self._raise_disallowed_special(docs[doc_idx], err_off, dis_set)
         return res
 
     def count(
@@ -503,8 +681,10 @@ class Encoding:
         try:
             res = self._core.count_bitset(text, mode, allow_b, dis_b, custom_dis)
         except UnicodeEncodeError:
-            text = _clean_surrogates(text)
-            res = self._core.count_bitset(text, mode, allow_b, dis_b, custom_dis)
+            self._check_disallowed_on_raw_str(text, dis_set)
+            cleaned = _clean_surrogates(text)
+            cmode, callow, cdis, ccustom = self._post_surrogate_policy(mode, allow_b)
+            res = self._core.count_bitset(cleaned, cmode, callow, cdis, ccustom)
         if type(res) is tuple:
             self._raise_disallowed_special(text, res[0], dis_set)
         return int(res)
@@ -528,26 +708,30 @@ class Encoding:
         allowed_special: Literal["all"] | AbstractSet[str] = set(),
         disallowed_special: Literal["all"] | Collection[str] = "all",
     ) -> list[int]:
+        docs = tuple(text)
         mode, allow_b, dis_b, custom_dis, dis_set, extra_rx = self._resolve_special_policy(
             allowed_special, disallowed_special
         )
         if extra_rx is not None:
-            for doc in text:
+            for doc in docs:
                 m = extra_rx.search(doc)
                 if m is not None:
                     _raise_disallowed_token_msg(m.group(0))
         try:
             res = self._core.encode_batch_c(
-                text, num_threads, mode, allow_b, dis_b, custom_dis, True
+                docs, num_threads, mode, allow_b, dis_b, custom_dis, True
             )
         except UnicodeEncodeError:
-            text = [_clean_surrogates(t) for t in text]
+            for doc in docs:
+                self._check_disallowed_on_raw_str(doc, dis_set)
+            cleaned = tuple(_clean_surrogates(t) for t in docs)
+            cmode, callow, cdis, ccustom = self._post_surrogate_policy(mode, allow_b)
             res = self._core.encode_batch_c(
-                text, num_threads, mode, allow_b, dis_b, custom_dis, True
+                cleaned, num_threads, cmode, callow, cdis, ccustom, True
             )
         if type(res) is tuple:
             doc_idx, err_off = res
-            self._raise_disallowed_special(text[doc_idx], err_off, dis_set)
+            self._raise_disallowed_special(docs[doc_idx], err_off, dis_set)
         return res
 
     def encode_single_token(self, text_or_bytes: str | bytes) -> int:
@@ -618,33 +802,22 @@ def get_encoding(encoding_name: str) -> Encoding:
 
     url, expected_sha256 = _TIKTOKEN_BLOBS[encoding_name]
     cache_dir = _get_cache_dir()
-    ptok_cache_path = cache_dir / f"{encoding_name}.v3_{expected_sha256[:12]}.ptok"
+    ptok_cache_path = cache_dir / f"{encoding_name}.v3_{expected_sha256[:32]}.ptok"
 
     core = None
-    if ptok_cache_path.is_file():
-        try:
-            core = _cext.Encoder(str(ptok_cache_path), True, False)
-        except ValueError:
-            core = None
-
-    if core is None:
-        # Also check repo `build/vocab/{encoding_name}.ptok` for offline tests
-        repo_ptok = pathlib.Path(__file__).resolve().parents[2] / "build" / "vocab" / f"{encoding_name}.ptok"
-        if repo_ptok.is_file():
-            try:
-                core = _cext.Encoder(str(repo_ptok), True, False)
-            except ValueError:
-                core = None
+    try:
+        if ptok_cache_path.is_file() and not ptok_cache_path.is_symlink():
+            core = _cext.Encoder(str(ptok_cache_path), True, True)
+    except (OSError, ValueError):
+        core = None
 
     if core is None:
         raw_bytes = _find_or_fetch_tiktoken_bytes(url, expected_sha256, cache_dir)
         core = _cext.Encoder.from_tiktoken_mem(encoding_name, raw_bytes)
         try:
-            tmp_ptok = cache_dir / f".tmp_{encoding_name}_{os.getpid()}_{threading.get_ident()}.ptok"
-            core.save_ptok(str(tmp_ptok))
-            os.replace(tmp_ptok, ptok_cache_path)
-            core = _cext.Encoder(str(ptok_cache_path), True, False)
-        except OSError:
+            _atomic_save_ptok(core, ptok_cache_path)
+            core = _cext.Encoder(str(ptok_cache_path), True, True)
+        except (OSError, ValueError):
             pass
 
     enc = Encoding(encoding_name, _core=core)
@@ -672,20 +845,65 @@ def encoding_for_model(model_name: str) -> Encoding:
     return get_encoding(encoding_name_for_model(model_name))
 
 
+class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strips `Authorization` header on cross-origin redirects and rejects non-HTTPS redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        orig = urllib.parse.urlsplit(req.full_url)
+        dest = urllib.parse.urlsplit(newurl)
+        if dest.scheme.lower() != "https":
+            raise urllib.error.URLError(f"Refusing non-HTTPS redirect to {newurl!r}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if (dest.scheme.lower(), dest.netloc.lower()) != (orig.scheme.lower(), orig.netloc.lower()):
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for k in list(hdr_dict.keys()):
+                    if k.lower() == "authorization":
+                        del hdr_dict[k]
+        return new_req
+
+
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _validate_hf_repo_and_revision(identifier: str, revision: str) -> None:
+    if not identifier or "\\" in identifier or identifier.startswith("/") or identifier.endswith("/"):
+        raise ValueError(f"Invalid HuggingFace repository identifier: {identifier!r}")
+    parts = identifier.split("/")
+    if len(parts) > 2 or any(not p or p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid HuggingFace repository identifier: {identifier!r}")
+    if not revision or "\\" in revision or revision.startswith("/") or revision.endswith("/"):
+        raise ValueError(f"Invalid HuggingFace revision: {revision!r}")
+    rev_parts = revision.split("/")
+    if any(not p or p in (".", "..") for p in rev_parts):
+        raise ValueError(f"Invalid HuggingFace revision: {revision!r}")
+
+
 class HFEncoding:
     """Lightweight `tokenizers.Encoding`-compatible result object."""
 
-    __slots__ = ("ids", "_enc")
+    __slots__ = ("ids", "_tok")
 
-    def __init__(self, ids: list[int], enc: Encoding) -> None:
+    def __init__(self, ids: list[int], tok: "Tokenizer") -> None:
         self.ids = ids
-        self._enc = enc
+        self._tok = tok
 
     @property
     def tokens(self) -> list[str]:
-        return [
-            b.decode("utf-8", errors="replace") for b in self._enc.decode_tokens_bytes(self.ids)
-        ]
+        out: list[str] = []
+        for tid in self.ids:
+            s = self._tok.id_to_token(tid)
+            out.append(s if s is not None else "")
+        return out
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -700,15 +918,15 @@ class HFTokenizerAdapter:
     def __init__(self, tok: "Tokenizer") -> None:
         self._tok = tok
 
-    def encode(self, sequence: str, add_special_tokens: bool = False) -> HFEncoding:
+    def encode(self, sequence: str, add_special_tokens: bool = True) -> HFEncoding:
         ids = self._tok.encode(sequence, add_special_tokens=add_special_tokens)
-        return HFEncoding(ids, self._tok._enc)
+        return HFEncoding(ids, self._tok)
 
     def encode_batch(
-        self, input: Sequence[str], add_special_tokens: bool = False
+        self, input: Sequence[str], add_special_tokens: bool = True
     ) -> list[HFEncoding]:
         batch_ids = self._tok.encode_batch(input, add_special_tokens=add_special_tokens)
-        return [HFEncoding(ids, self._tok._enc) for ids in batch_ids]
+        return [HFEncoding(ids, self._tok) for ids in batch_ids]
 
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)
@@ -734,6 +952,28 @@ class Tokenizer:
     def __init__(self, _core: Any, *, name: str = "hf_tokenizer") -> None:
         self._core = _core
         self._enc = Encoding(name, _core=_core, _use_text_decoder=True)
+        self._is_byte_level: bool = bool(_core.is_byte_level())
+        unsup, pre_ids, suf_ids = _core.post_processor_info()
+        self._post_unsupported: bool = bool(unsup)
+        self._post_prefix_ids: list[int] = [int(x) for x in pre_ids]
+        self._post_suffix_ids: list[int] = [int(x) for x in suf_ids]
+        self._added_id_to_str: dict[int, str] = {}
+        self._added_str_to_id: dict[str, int] = {}
+        for raw_bytes, tid, _is_spec in _core.special_tokens_list():
+            s = raw_bytes.decode("utf-8", errors="surrogatepass")
+            itid = int(tid)
+            self._added_str_to_id[s] = itid
+            if itid not in self._added_id_to_str:
+                self._added_id_to_str[itid] = s
+
+    def _apply_post_processor(self, ids: list[int]) -> list[int]:
+        if self._post_unsupported:
+            raise ValueError(
+                "Unsupported HuggingFace post_processor for add_special_tokens=True"
+            )
+        if not self._post_prefix_ids and not self._post_suffix_ids:
+            return ids
+        return [*self._post_prefix_ids, *ids, *self._post_suffix_ids]
 
     @classmethod
     def from_file(cls, path: str | os.PathLike[str], *, cache_ptok: bool = True) -> "Tokenizer":
@@ -741,25 +981,23 @@ class Tokenizer:
         if not p.is_file():
             raise FileNotFoundError(f"Tokenizer file not found: {p}")
         if p.suffix == ".ptok":
-            return cls(_cext.Encoder(str(p), True, False), name=p.stem)
+            return cls(_cext.Encoder(str(p), True, True), name=p.stem)
 
         raw = p.read_bytes()
         if cache_ptok:
-            digest = hashlib.sha256(raw).hexdigest()[:20]
+            digest = hashlib.sha256(raw).hexdigest()[:32]
             cache_dir = _get_cache_dir()
-            ptok_path = cache_dir / f"hf_{digest}.v3.ptok"
-            if ptok_path.is_file():
-                try:
-                    return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem)
-                except ValueError:
-                    pass
+            ptok_path = cache_dir / f"hf_{digest}.v3r2.ptok"
+            try:
+                if ptok_path.is_file() and not ptok_path.is_symlink():
+                    return cls(_cext.Encoder(str(ptok_path), True, True), name=p.stem)
+            except (OSError, ValueError):
+                pass
             core = _cext.Encoder.from_hf_json_str(raw.decode("utf-8"))
             try:
-                tmp = cache_dir / f".tmp_hf_{digest}_{os.getpid()}_{threading.get_ident()}.ptok"
-                core.save_ptok(str(tmp))
-                os.replace(tmp, ptok_path)
-                core = _cext.Encoder(str(ptok_path), True, False)
-            except OSError:
+                _atomic_save_ptok(core, ptok_path)
+                core = _cext.Encoder(str(ptok_path), True, True)
+            except (OSError, ValueError):
                 pass
             return cls(core, name=p.stem)
 
@@ -788,7 +1026,10 @@ class Tokenizer:
         if local_candidate.is_dir() and (local_candidate / "tokenizer.json").is_file():
             return cls.from_file(local_candidate / "tokenizer.json")
 
-        # Check local HuggingFace Hub cache first for zero-network offline loads
+        _validate_hf_repo_and_revision(identifier, revision)
+        is_immutable_commit = bool(_COMMIT_SHA_RE.match(revision))
+
+        # Check local HuggingFace Hub cache first for exact revision match (never arbitrary snapshot)
         hf_hub_dirs: list[pathlib.Path] = []
         for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
             if os.environ.get(env_key):
@@ -804,26 +1045,52 @@ class Tokenizer:
         model_dir_name = "models--" + identifier.replace("/", "--")
         for hub_dir in hf_hub_dirs:
             mroot = hub_dir / model_dir_name
-            ref_file = mroot / "refs" / revision
-            if ref_file.is_file():
-                commit = ref_file.read_text(encoding="utf-8").strip()
-                snap_tok = mroot / "snapshots" / commit / "tokenizer.json"
+            if is_immutable_commit:
+                snap_tok = mroot / "snapshots" / revision / "tokenizer.json"
                 if snap_tok.is_file():
-                    return cls.from_file(snap_tok)
-            snaps = mroot / "snapshots"
-            if snaps.is_dir():
-                for child in sorted(snaps.iterdir(), reverse=True):
-                    if (child / "tokenizer.json").is_file():
-                        return cls.from_file(child / "tokenizer.json")
+                    inst = cls.from_file(snap_tok)
+                    inst._enc.name = identifier
+                    return inst
+            else:
+                refs_root = mroot / "refs"
+                ref_file = refs_root / revision
+                try:
+                    if (
+                        refs_root.is_dir()
+                        and ref_file.is_file()
+                        and refs_root.resolve() in ref_file.resolve().parents
+                    ):
+                        commit = ref_file.read_text(encoding="utf-8").strip()
+                        if _COMMIT_SHA_RE.match(commit):
+                            snap_tok = mroot / "snapshots" / commit / "tokenizer.json"
+                            if snap_tok.is_file():
+                                inst = cls.from_file(snap_tok)
+                                inst._enc.name = identifier
+                                return inst
+                except OSError:
+                    pass
 
-        cdir = pathlib.Path(cache_dir) if cache_dir is not None else (_get_cache_dir() / "hf_hub")
-        safe_key = hashlib.sha256(f"{identifier}@{revision}".encode("utf-8")).hexdigest()[:20]
+        if cache_dir is not None:
+            cdir = pathlib.Path(cache_dir)
+            if not _verify_private_cache_dir(cdir, strict_mode=False):
+                raise PermissionError(f"Invalid or unowned cache_dir: {cdir}")
+        else:
+            cdir = _get_cache_dir() / "hf_hub"
+            cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        safe_key = hashlib.sha256(f"{identifier}@{revision}".encode("utf-8")).hexdigest()[:32]
         cached_json = cdir / f"{safe_key}_tokenizer.json"
-        if not cached_json.is_file():
+        etag_path = cdir / f"{safe_key}_tokenizer.etag"
+
+        need_fetch = True
+        if is_immutable_commit and cached_json.is_file() and not cached_json.is_symlink():
+            need_fetch = False
+
+        if need_fetch:
             quoted_id = "/".join(urllib.parse.quote(part, safe="") for part in identifier.split("/"))
-            quoted_rev = urllib.parse.quote(revision, safe="")
+            quoted_rev = "/".join(urllib.parse.quote(part, safe="") for part in revision.split("/"))
             url = f"https://huggingface.co/{quoted_id}/resolve/{quoted_rev}/tokenizer.json"
-            headers = {"User-Agent": f"pulsetok/{__version__}"}
+            headers: dict[str, str] = {"User-Agent": f"pulsetok/{__version__}"}
             tok = (
                 auth_token
                 or os.environ.get("HF_TOKEN")
@@ -831,13 +1098,33 @@ class Tokenizer:
             )
             if tok:
                 headers["Authorization"] = f"Bearer {tok}"
+            if not is_immutable_commit and cached_json.is_file() and etag_path.is_file():
+                try:
+                    prev_etag = etag_path.read_text(encoding="utf-8").strip()
+                    if prev_etag:
+                        headers["If-None-Match"] = prev_etag
+                except OSError:
+                    pass
+            opener = urllib.request.build_opener(_SafeHFRedirectHandler())
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read()
-            cdir.mkdir(parents=True, exist_ok=True)
-            tmp = cdir / f".tmp_{safe_key}_{os.getpid()}.json"
-            tmp.write_bytes(data)
-            os.replace(tmp, cached_json)
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    data = resp.read()
+                    new_etag = resp.headers.get("ETag") or resp.headers.get("X-Repo-Commit") or ""
+                _atomic_write_bytes(cached_json, data)
+                if new_etag:
+                    try:
+                        _atomic_write_bytes(etag_path, new_etag.encode("utf-8"))
+                    except OSError:
+                        pass
+            except urllib.error.HTTPError as exc:
+                if exc.code == 304 and cached_json.is_file() and not cached_json.is_symlink():
+                    pass
+                else:
+                    raise
+            except urllib.error.URLError:
+                if not (cached_json.is_file() and not cached_json.is_symlink()):
+                    raise
 
         inst = cls.from_file(cached_json)
         inst._enc.name = identifier
@@ -856,8 +1143,14 @@ class Tokenizer:
         add_special_tokens: bool = False,
         allowed_special: Literal["all"] | AbstractSet[str] = "all",
     ) -> list[int]:
-        _ = add_special_tokens
-        return self._enc.encode(text, allowed_special=allowed_special, disallowed_special=())
+        if add_special_tokens and self._post_unsupported:
+            raise ValueError(
+                "Unsupported HuggingFace post_processor for add_special_tokens=True"
+            )
+        ids = self._enc.encode(text, allowed_special=allowed_special, disallowed_special=())
+        if add_special_tokens:
+            return self._apply_post_processor(ids)
+        return ids
 
     def encode_ordinary(self, text: str) -> list[int]:
         return self._enc.encode_ordinary(text)
@@ -870,18 +1163,43 @@ class Tokenizer:
         add_special_tokens: bool = False,
         allowed_special: Literal["all"] | AbstractSet[str] = "all",
     ) -> list[list[int]]:
-        _ = add_special_tokens
-        return self._enc.encode_batch(
+        if add_special_tokens and self._post_unsupported:
+            raise ValueError(
+                "Unsupported HuggingFace post_processor for add_special_tokens=True"
+            )
+        batch = self._enc.encode_batch(
             texts, num_threads=num_threads, allowed_special=allowed_special, disallowed_special=()
         )
+        if add_special_tokens and (self._post_prefix_ids or self._post_suffix_ids):
+            pre = self._post_prefix_ids
+            suf = self._post_suffix_ids
+            return [[*pre, *row, *suf] for row in batch]
+        return batch
 
-    def count(self, text: str) -> int:
-        return self._enc.count(text, allowed_special="all", disallowed_special=())
+    def count(self, text: str, *, add_special_tokens: bool = False) -> int:
+        if add_special_tokens and self._post_unsupported:
+            raise ValueError(
+                "Unsupported HuggingFace post_processor for add_special_tokens=True"
+            )
+        base = self._enc.count(text, allowed_special="all", disallowed_special=())
+        if add_special_tokens:
+            base += len(self._post_prefix_ids) + len(self._post_suffix_ids)
+        return base
 
-    def count_batch(self, texts: Sequence[str], *, num_threads: int = 8) -> list[int]:
-        return self._enc.count_batch(
+    def count_batch(
+        self, texts: Sequence[str], *, num_threads: int = 8, add_special_tokens: bool = False
+    ) -> list[int]:
+        if add_special_tokens and self._post_unsupported:
+            raise ValueError(
+                "Unsupported HuggingFace post_processor for add_special_tokens=True"
+            )
+        counts = self._enc.count_batch(
             texts, num_threads=num_threads, allowed_special="all", disallowed_special=()
         )
+        if add_special_tokens and (self._post_prefix_ids or self._post_suffix_ids):
+            extra = len(self._post_prefix_ids) + len(self._post_suffix_ids)
+            return [c + extra for c in counts]
+        return counts
 
     def decode(self, ids: Sequence[int], *, skip_special_tokens: bool = False) -> str:
         if skip_special_tokens and self._enc._special_token_ids:
@@ -895,20 +1213,40 @@ class Tokenizer:
         return [self.decode(seq, skip_special_tokens=skip_special_tokens) for seq in sequences]
 
     def token_to_id(self, token: str | bytes) -> int | None:
+        if isinstance(token, str):
+            added_hit = self._added_str_to_id.get(token)
+            if added_hit is not None:
+                return added_hit
+            if self._is_byte_level:
+                try:
+                    raw = bytes(_GPT2_CHAR_TO_BYTE[ch] for ch in token)
+                except KeyError:
+                    return None
+                try:
+                    tid = self._enc.encode_single_token(raw)
+                except KeyError:
+                    return None
+                return None if tid in self._added_id_to_str else tid
         try:
             return self._enc.encode_single_token(token)
         except KeyError:
             return None
 
     def id_to_token(self, token_id: int) -> str | None:
+        added_str = self._added_id_to_str.get(int(token_id))
+        if added_str is not None:
+            return added_str
         try:
-            return self._enc.decode_single_token_bytes(token_id).decode("utf-8", errors="replace")
+            raw = self._enc.decode_single_token_bytes(token_id)
         except KeyError:
             return None
+        if self._is_byte_level:
+            return "".join(_GPT2_BYTE_TO_CHAR[b] for b in raw)
+        return raw.decode("utf-8", errors="replace")
 
     def get_vocab_size(self, with_added_tokens: bool = True) -> int:
         if with_added_tokens:
-            return int(self._core.mergeable_count()) + len(self._core.special_tokens_list())
+            return int(self._core.mergeable_count()) + len(self._added_id_to_str)
         return int(self._core.mergeable_count())
 
 

@@ -1295,6 +1295,191 @@ def verify_phase4_hf_and_dropin_oracle() -> int:
         assert pe.encode_batch(corpus, num_threads=4) == te.encode_batch(corpus, num_threads=4)
         checks += 1
 
+    # 5. Round-1 Review Regression Suite:
+    #    - Concurrent list mutation during GIL-free `encode_batch`
+    #    - Re-entrant `__index__()` list mutation & `Encoder.__init__` guard in `decode_tokens_bytes`
+    #    - HF `post_processor` (`BertProcessing`, `TemplateProcessing`) + `.as_hf()` + `.ptok` reload
+    #    - HF ByteLevel `id_to_token` / `token_to_id` / `decode` with `AddedToken("Ġx")` & `"🚀"`
+    #    - Lone surrogate + `disallowed_special={"\ufffd"}` ordering matching `tiktoken` 0.14.0
+    #    - Custom `Encoding` exact `pat_str` & `explicit_n_vocab` validation
+    #    - Cross-origin `_SafeHFRedirectHandler` `Authorization` stripping & HF Hub revision checks
+    import threading
+    from tokenizers import processors
+
+    cl_pe = pt.get_encoding("cl100k_base")
+    mut_list = ["hello world " * 200 for _ in range(32)]
+    exp_mut = cl_pe.encode_batch(list(mut_list), num_threads=4)
+    stop_mut = threading.Event()
+
+    def _mutator() -> None:
+        while not stop_mut.is_set():
+            mut_list[:] = ["x"]
+            mut_list.clear()
+            mut_list.extend(["hello world " * 200 for _ in range(32)])
+
+    mth = threading.Thread(target=_mutator, daemon=True)
+    mth.start()
+    try:
+        for _ in range(25):
+            snap = ["hello world " * 200 for _ in range(32)]
+            mut_list[:] = snap
+            got_b = cl_pe.encode_batch(list(snap), num_threads=4)
+            assert got_b == exp_mut
+            # Also pass a live list being concurrently cleared by another thread
+            live = ["hello world " * 200 for _ in range(32)]
+
+            def _clear_live(lst: list[str] = live) -> None:
+                lst.clear()
+                lst.extend(["z" * 17 for _ in range(5)])
+
+            cth = threading.Thread(target=_clear_live)
+            cth.start()
+            _ = cl_pe.encode_batch(live, num_threads=4)
+            cth.join()
+            checks += 1
+    finally:
+        stop_mut.set()
+        mth.join()
+
+    # Re-entrant `__index__()` mutating input list & attempting `__init__` in `decode_tokens_bytes`
+    reent_tokens: list[Any] = []
+
+    class MutatingIdx:
+        def __index__(self) -> int:
+            reent_tokens.clear()
+            try:
+                cl_pe._core.__init__("/nonexistent.ptok", True, True)
+                raise AssertionError("Expected RuntimeError on active re-entrant __init__")
+            except RuntimeError:
+                pass
+            return 15339  # "hello" in cl100k_base
+
+    reent_tokens[:] = [MutatingIdx(), 1917]
+    assert cl_pe.decode_tokens_bytes(reent_tokens) == [b"hello", b" world"]
+    checks += 1
+
+    # HF `post_processor` (`BertProcessing` & `TemplateProcessing`) + `.ptok` roundtrip
+    hf_pp = HFTokenizer(
+        models.WordPiece(
+            vocab={"[UNK]": 0, "[CLS]": 1, "[SEP]": 2, "hello": 3, "world": 4, "##s": 5},
+            unk_token="[UNK]",
+        )
+    )
+    hf_pp.normalizer = normalizers.Lowercase()
+    hf_pp.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+    hf_pp.decoder = decoders.WordPiece(prefix="##", cleanup=True)
+    hf_pp.add_special_tokens(
+        [AddedToken("[UNK]", special=True), AddedToken("[CLS]", special=True), AddedToken("[SEP]", special=True)]
+    )
+    hf_pp.post_processor = processors.BertProcessing(("[SEP]", 2), ("[CLS]", 1))
+    with tempfile.TemporaryDirectory() as td:
+        jpath = pathlib.Path(td) / "bert_pp.json"
+        jpath.write_text(hf_pp.to_str(), encoding="utf-8")
+        for tok_inst in (
+            pt.Tokenizer.from_str(hf_pp.to_str()),
+            pt.Tokenizer.from_file(jpath, cache_ptok=True),
+            pt.Tokenizer.from_file(jpath, cache_ptok=True),  # second call hits cached `.ptok`!
+        ):
+            for sample in ("", "Hello worlds"):
+                for add_sp in (False, True):
+                    assert tok_inst.encode(sample, add_special_tokens=add_sp) == hf_pp.encode(
+                        sample, add_special_tokens=add_sp
+                    ).ids
+                    assert tok_inst.as_hf().encode(sample, add_special_tokens=add_sp).ids == hf_pp.encode(
+                        sample, add_special_tokens=add_sp
+                    ).ids
+                    checks += 2
+            # `.as_hf().encode(sample)` default must be `add_special_tokens=True` matching HF!
+            assert tok_inst.as_hf().encode("Hello worlds").ids == [1, 3, 4, 5, 2]
+            assert tok_inst.encode_batch(["", "Hello worlds"], add_special_tokens=True) == [
+                [1, 2],
+                [1, 3, 4, 5, 2],
+            ]
+            checks += 2
+
+    # HF ByteLevel `id_to_token`, `token_to_id`, and `decode` with `AddedToken("Ġx")` and `"🚀"`
+    hf_bl_tok = HFTokenizer(
+        models.BPE(vocab={"a": 0, "Ġ": 1, "Ġa</w>": 2}, merges=[], end_of_word_suffix="</w>")
+    )
+    hf_bl_tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    hf_bl_tok.decoder = decoders.ByteLevel()
+    hf_bl_tok.add_special_tokens([AddedToken("Ġx", special=True), AddedToken("🚀", special=True)])
+    pt_bl_tok = pt.Tokenizer.from_str(hf_bl_tok.to_str())
+    for tid in range(5):
+        assert pt_bl_tok.id_to_token(tid) == hf_bl_tok.id_to_token(tid)
+        assert pt_bl_tok.decode([tid]) == hf_bl_tok.decode([tid], skip_special_tokens=False)
+        checks += 2
+    for tstr in ("a", "Ġ", "Ġa</w>", " a</w>", "Ġx", " x", "🚀"):
+        assert pt_bl_tok.token_to_id(tstr) == hf_bl_tok.token_to_id(tstr)
+        checks += 1
+
+    # Lone surrogate + `disallowed_special={"\ufffd"}` ordering matching `tiktoken` 0.14.0
+    base_ranks = {bytes([i]): i for i in range(256)}
+    te_surr = tiktoken.Encoding(
+        "surr_test",
+        pat_str=te._pat_str,
+        mergeable_ranks=base_ranks,
+        special_tokens={"\ufffd": 256},
+    )
+    pe_surr = pt.Encoding(
+        "surr_test",
+        pat_str=pe._pat_str,
+        mergeable_ranks=base_ranks,
+        special_tokens={"\ufffd": 256},
+        explicit_n_vocab=257,
+    )
+    assert pe_surr.encode("a\ud800b") == te_surr.encode("a\ud800b")
+    assert pe_surr.encode_batch(["a\ud800b", "xy"]) == te_surr.encode_batch(["a\ud800b", "xy"])
+    for bad_s in ("a\ufffdb", "a\ud800\ufffdb"):
+        try:
+            pe_surr.encode(bad_s)
+            raise AssertionError(f"Expected ValueError on {bad_s!r}")
+        except ValueError:
+            pass
+    try:
+        pt.Encoding("bad_pat", pat_str=r"\p{L}+", mergeable_ranks=base_ranks, special_tokens={})
+        raise AssertionError("Expected ValueError on partial custom pat_str")
+    except ValueError:
+        pass
+    try:
+        pt.Encoding(
+            "bad_nvocab",
+            pat_str=pe._pat_str,
+            mergeable_ranks=base_ranks,
+            special_tokens={},
+            explicit_n_vocab=999,
+        )
+        raise AssertionError("Expected ValueError on mismatched explicit_n_vocab")
+    except ValueError:
+        pass
+    checks += 6
+
+    # Cross-origin redirect `Authorization` header stripping & HF Hub revision traversal rejection
+    import urllib.request as _ureq
+
+    rh = pt._SafeHFRedirectHandler()
+    orig_req = _ureq.Request(
+        "https://huggingface.co/org/model/resolve/main/tokenizer.json",
+        headers={"Authorization": "Bearer secret_hf_tok", "User-Agent": "pulsetok"},
+    )
+    cross_req = rh.redirect_request(
+        orig_req, None, 302, "Found", {}, "https://cdn-lfs.hf.co/blob/123?sig=abc"
+    )
+    assert cross_req is not None
+    assert not any(k.lower() == "authorization" for k in cross_req.headers)
+    assert not any(k.lower() == "authorization" for k in cross_req.unredirected_hdrs)
+    same_req = rh.redirect_request(
+        orig_req, None, 302, "Found", {}, "https://huggingface.co/org/model2/resolve/main/tokenizer.json"
+    )
+    assert same_req is not None and same_req.get_header("Authorization") == "Bearer secret_hf_tok"
+    for bad_id, bad_rev in (("../etc", "main"), ("org/repo", "../snapshots/other"), ("org/repo", "a\\b")):
+        try:
+            pt.Tokenizer.from_pretrained(bad_id, revision=bad_rev)
+            raise AssertionError("Expected ValueError on invalid HF repo/revision")
+        except ValueError:
+            pass
+    checks += 5
+
     print(f"[diff-oracle] Phase 4 HF (WordPiece/CLIP/NFC-NFKD/AddedToken) & drop-in tiktoken: {checks} checks passed (0 divergences)")
     return checks
 

@@ -199,7 +199,7 @@ static inline bool cp_vec_push(cp_vec_t *v, uint32_t cp) {
   return true;
 }
 
-static void canonical_order_in_place(uint32_t *cps, size_t n) {
+static bool canonical_order_in_place(uint32_t *cps, size_t n) {
   size_t i = 0U;
   while (i < n) {
     uint8_t c = lookup_ccc(cps[i]);
@@ -212,18 +212,53 @@ static void canonical_order_in_place(uint32_t *cps, size_t n) {
     while (i < n && lookup_ccc(cps[i]) > 0U) {
       i++;
     }
-    /* Stable insertion sort on non-starter run `[run_start .. i)` */
-    for (size_t a = run_start + 1U; a < i; a++) {
-      uint32_t key_cp = cps[a];
-      uint8_t key_c = lookup_ccc(key_cp);
-      size_t b = a;
-      while (b > run_start && lookup_ccc(cps[b - 1U]) > key_c) {
-        cps[b] = cps[b - 1U];
-        b--;
+    size_t run_len = i - run_start;
+    if (run_len <= 32U) {
+      /* Fast L1-resident stable insertion sort for short combining-mark runs */
+      for (size_t a = run_start + 1U; a < i; a++) {
+        uint32_t key_cp = cps[a];
+        uint8_t key_c = lookup_ccc(key_cp);
+        size_t b = a;
+        while (b > run_start && lookup_ccc(cps[b - 1U]) > key_c) {
+          cps[b] = cps[b - 1U];
+          b--;
+        }
+        cps[b] = key_cp;
       }
-      cps[b] = key_cp;
+    } else {
+      /* Strictly O(N) stable 256-bucket counting sort for adversarial combining-mark runs */
+      uint32_t *tmp = (uint32_t *)malloc(run_len * sizeof(uint32_t));
+      if (tmp == NULL) {
+        return false;
+      }
+      uint8_t *cccs = (uint8_t *)malloc(run_len);
+      if (cccs == NULL) {
+        free(tmp);
+        return false;
+      }
+      size_t counts[256];
+      memset(counts, 0, sizeof(counts));
+      for (size_t k = 0U; k < run_len; k++) {
+        uint8_t kc = lookup_ccc(cps[run_start + k]);
+        cccs[k] = kc;
+        counts[kc]++;
+      }
+      size_t pos = 0U;
+      for (size_t b = 0U; b < 256U; b++) {
+        size_t cnt = counts[b];
+        counts[b] = pos;
+        pos += cnt;
+      }
+      for (size_t k = 0U; k < run_len; k++) {
+        uint8_t kc = cccs[k];
+        tmp[counts[kc]++] = cps[run_start + k];
+      }
+      memcpy(cps + run_start, tmp, run_len * sizeof(uint32_t));
+      free(cccs);
+      free(tmp);
     }
   }
+  return true;
 }
 
 static size_t canonical_compose_in_place(uint32_t *cps, size_t n) {
@@ -314,7 +349,9 @@ static bool apply_decompose_step(const cp_vec_t *src, cp_vec_t *dst, bool compat
       if (!cp_vec_push(dst, cp)) return false;
     }
   }
-  canonical_order_in_place(dst->data, dst->len);
+  if (!canonical_order_in_place(dst->data, dst->len)) {
+    return false;
+  }
   if (compose) {
     dst->len = canonical_compose_in_place(dst->data, dst->len);
   }

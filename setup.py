@@ -44,6 +44,17 @@ ext_modules = [
             "native/generated",
             "native/src",
         ],
+        depends=[
+            "native/generated/PtokWire.h",
+            "native/include/pulsetok.h",
+            "native/runtime/pal.h",
+            "native/runtime/ptok_krml_runtime.h",
+            "native/runtime/ptok_plat.h",
+            "native/runtime/ptok_simd.h",
+            "native/src/ptok_internal.h",
+            "native/src/ptok_ucat_table.h",
+            "native/src/ptok_unorm_table.h",
+        ],
     )
 ]
 

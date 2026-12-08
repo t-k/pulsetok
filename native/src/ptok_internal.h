@@ -206,10 +206,11 @@ typedef struct ptok_v2_ext_hdr {
   uint64_t unk_log_score_bits;
 } ptok_v2_ext_hdr_t;
 
-/* 64-byte v3 extended descriptor placed at offset 96 (`64 + 32`) when `ver == 3` */
-#define PTOK_V3_EXT_HDR_BYTES 64U
+/* 96-byte v3 extended descriptor placed at offset 96 (`64 + 32`) when `ver == 3` */
+#define PTOK_V3_EXT_HDR_BYTES 96U
 #define PTOK_MAX_NORM_STEPS   8U
 #define PTOK_MAX_AFFIX_BYTES  15U
+#define PTOK_MAX_POST_IDS     4U
 
 enum {
   PTOK_NORM_OP_NONE               = 0U,
@@ -245,9 +246,14 @@ typedef struct ptok_v3_ext_hdr {
   uint8_t dec_strip_start;
   uint8_t dec_strip_stop;
   uint8_t has_nonspecial_added;
-  uint8_t reserved_pad[10];
+  uint8_t post_flags;
+  uint8_t post_n_prefix;
+  uint8_t post_n_suffix;
+  uint8_t reserved_pad[7];
   uint8_t cont_prefix[16];
   uint8_t end_suffix[16];
+  uint32_t post_prefix_ids[PTOK_MAX_POST_IDS];
+  uint32_t post_suffix_ids[PTOK_MAX_POST_IDS];
 } ptok_v3_ext_hdr_t;
 
 struct ptok_vocab {
@@ -316,8 +322,13 @@ struct ptok_vocab {
   uint8_t dec_strip_start;
   uint8_t dec_strip_stop;
   bool has_nonspecial_added;
+  bool post_unsupported;
+  uint8_t post_n_prefix;
+  uint8_t post_n_suffix;
   uint8_t cont_prefix[16];
   uint8_t end_suffix[16];
+  uint32_t post_prefix_ids[PTOK_MAX_POST_IDS];
+  uint32_t post_suffix_ids[PTOK_MAX_POST_IDS];
 
   /* Owned backing allocations when loaded from `.tiktoken` / `tokenizer.json` */
   uint8_t *owned_slab;
@@ -530,6 +541,8 @@ typedef struct ptok_build_tok {
 typedef struct ptok_build_spec {
   uint32_t off;
   uint32_t len;
+  uint32_t decoded_off; /* Optional separate decoded bytes slice (`decoded_len > 0U`) for ByteLevel AddedToken */
+  uint32_t decoded_len;
   uint32_t token_id;
   uint8_t added_kind; /* 0 = special, 1 = non-special raw (pre-norm), 2 = non-special normalized (post-norm) */
 } ptok_build_spec_t;
@@ -577,8 +590,13 @@ typedef struct ptok_vocab_build_desc {
   uint8_t dec_strip_start;
   uint8_t dec_strip_stop;
   bool has_nonspecial_added;
+  bool post_unsupported;
+  uint8_t post_n_prefix;
+  uint8_t post_n_suffix;
   uint8_t cont_prefix[16];
   uint8_t end_suffix[16];
+  uint32_t post_prefix_ids[PTOK_MAX_POST_IDS];
+  uint32_t post_suffix_ids[PTOK_MAX_POST_IDS];
 } ptok_vocab_build_desc_t;
 
 ptok_status_t ptok_vocab_build_from_desc(

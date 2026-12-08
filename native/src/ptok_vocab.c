@@ -796,10 +796,17 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   uint8_t dec_strip_start = 0U;
   uint8_t dec_strip_stop = 0U;
   bool has_nonspecial_added = false;
+  bool post_unsupported = false;
+  uint8_t post_n_prefix = 0U;
+  uint8_t post_n_suffix = 0U;
   uint8_t cont_prefix[16];
   uint8_t end_suffix[16];
+  uint32_t post_prefix_ids[PTOK_MAX_POST_IDS];
+  uint32_t post_suffix_ids[PTOK_MAX_POST_IDS];
   memset(cont_prefix, 0, sizeof(cont_prefix));
   memset(end_suffix, 0, sizeof(end_suffix));
+  memset(post_prefix_ids, 0, sizeof(post_prefix_ids));
+  memset(post_suffix_ids, 0, sizeof(post_suffix_ids));
 
   if (ver >= 2U) {
     size_t min_hdr = PTOK_IMAGE_HEADER_BYTES + PTOK_V2_EXT_HDR_BYTES +
@@ -854,11 +861,18 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       dec_strip_start = image[v3off + 19U];
       dec_strip_stop = image[v3off + 20U];
       uint8_t ns_flag = image[v3off + 21U];
-      if (cont_prefix_len > PTOK_MAX_AFFIX_BYTES || end_suffix_len > PTOK_MAX_AFFIX_BYTES || ns_flag > 1U) {
+      uint8_t p_flags = image[v3off + 22U];
+      post_n_prefix = image[v3off + 23U];
+      post_n_suffix = image[v3off + 24U];
+      if (cont_prefix_len > PTOK_MAX_AFFIX_BYTES || end_suffix_len > PTOK_MAX_AFFIX_BYTES ||
+          ns_flag > 1U || p_flags > 1U ||
+          post_n_prefix > PTOK_MAX_POST_IDS || post_n_suffix > PTOK_MAX_POST_IDS ||
+          (p_flags != 0U && (post_n_prefix != 0U || post_n_suffix != 0U))) {
         return PTOK_ERR_CORRUPT_VOCAB;
       }
       has_nonspecial_added = (ns_flag != 0U);
-      for (size_t rp = 22U; rp < 32U; rp++) {
+      post_unsupported = (p_flags != 0U);
+      for (size_t rp = 25U; rp < 32U; rp++) {
         if (image[v3off + rp] != 0U) return PTOK_ERR_CORRUPT_VOCAB;
       }
       memcpy(cont_prefix, image + v3off + 32U, 16U);
@@ -868,6 +882,14 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       }
       for (size_t z = end_suffix_len; z < 16U; z++) {
         if (end_suffix[z] != 0U) return PTOK_ERR_CORRUPT_VOCAB;
+      }
+      for (size_t pk = 0U; pk < PTOK_MAX_POST_IDS; pk++) {
+        post_prefix_ids[pk] = ptok_read_le32(image, image_len, v3off + 64U + pk * 4U);
+        post_suffix_ids[pk] = ptok_read_le32(image, image_len, v3off + 80U + pk * 4U);
+        if ((pk >= (size_t)post_n_prefix && post_prefix_ids[pk] != 0U) ||
+            (pk >= (size_t)post_n_suffix && post_suffix_ids[pk] != 0U)) {
+          return PTOK_ERR_CORRUPT_VOCAB;
+        }
       }
     }
 
@@ -942,17 +964,20 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       : NULL;
   const uint8_t *blob = image + offs.off_blob;
 
-  /* Always validate special tokens (<= PTOK_MAX_SPECIAL_TOKENS) */
+  /* Always validate special tokens (<= PTOK_MAX_SPECIAL_TOKENS) and v3 post_processor IDs */
   for (uint32_t s = 0U; s < n_specials; s++) {
     uint32_t off = specials[s].off;
     uint32_t len = specials[s].len;
     uint32_t tid = specials[s].token_id;
     uint8_t max_pad0 = (ver == 3U && has_nonspecial_added) ? 2U : 0U;
+    if (tid > max_token_id ||
+        len == 0U || len > max_token_bytes || off > blob_len || blob_len - off < len) {
+      return PTOK_ERR_CORRUPT_VOCAB;
+    }
     bool id_match = (ver == 3U)
       ? (id_table[tid].off != PTOK_RANK_NONE)
       : (id_table[tid].off == off && id_table[tid].len == len);
-    if (len == 0U || len > max_token_bytes || off > blob_len || blob_len - off < len ||
-        tid > max_token_id || !id_match ||
+    if (!id_match ||
         specials[s].first_byte != blob[off] ||
         specials[s].pad[0] > max_pad0 || specials[s].pad[1] != 0U || specials[s].pad[2] != 0U) {
       return PTOK_ERR_CORRUPT_VOCAB;
@@ -961,6 +986,18 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       if (blob[off + j] == 0U) {
         return PTOK_ERR_CORRUPT_VOCAB;
       }
+    }
+  }
+  for (size_t pk = 0U; pk < (size_t)post_n_prefix; pk++) {
+    uint32_t pid = post_prefix_ids[pk];
+    if (pid > max_token_id || id_table[pid].off == PTOK_RANK_NONE) {
+      return PTOK_ERR_CORRUPT_VOCAB;
+    }
+  }
+  for (size_t sk = 0U; sk < (size_t)post_n_suffix; sk++) {
+    uint32_t sid = post_suffix_ids[sk];
+    if (sid > max_token_id || id_table[sid].off == PTOK_RANK_NONE) {
+      return PTOK_ERR_CORRUPT_VOCAB;
     }
   }
 
@@ -988,7 +1025,8 @@ ptok_status_t ptok_vocab_from_image_borrowed(
     for (uint32_t s = 0U; s < n_specials; s++) {
       uint32_t tid = specials[s].token_id;
       if (id_kind[tid] == 0U) {
-        if (id_table[tid].off != specials[s].off || id_table[tid].len != specials[s].len) {
+        if ((ver < 3U || !is_byte_level) &&
+            (id_table[tid].off != specials[s].off || id_table[tid].len != specials[s].len)) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
@@ -1383,8 +1421,13 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   v->dec_strip_start = dec_strip_start;
   v->dec_strip_stop = dec_strip_stop;
   v->has_nonspecial_added = has_nonspecial_added;
+  v->post_unsupported = post_unsupported;
+  v->post_n_prefix = post_n_prefix;
+  v->post_n_suffix = post_n_suffix;
   memcpy(v->cont_prefix, cont_prefix, 16U);
   memcpy(v->end_suffix, end_suffix, 16U);
+  memcpy(v->post_prefix_ids, post_prefix_ids, sizeof(post_prefix_ids));
+  memcpy(v->post_suffix_ids, post_suffix_ids, sizeof(post_suffix_ids));
   populate_special_masks(v);
   *out_vocab = v;
   return PTOK_OK;
@@ -1399,8 +1442,14 @@ ptok_status_t ptok_vocab_build_from_desc(
   }
   *out_vocab = NULL;
   bool has_spec_id_alias = false;
-  for (size_t s = 0U; s < desc->n_specials && !has_spec_id_alias; s++) {
-    for (size_t prev = 0U; prev < s; prev++) {
+  bool has_spec_decoded_diff = false;
+  for (size_t s = 0U; s < desc->n_specials; s++) {
+    if (desc->specials[s].decoded_len > 0U &&
+        (desc->specials[s].decoded_off != desc->specials[s].off ||
+         desc->specials[s].decoded_len != desc->specials[s].len)) {
+      has_spec_decoded_diff = true;
+    }
+    for (size_t prev = 0U; prev < s && !has_spec_id_alias; prev++) {
       if (desc->specials[prev].token_id == desc->specials[s].token_id) {
         has_spec_id_alias = true;
         break;
@@ -1414,8 +1463,12 @@ ptok_status_t ptok_vocab_build_from_desc(
                   desc->end_suffix_len > 0U ||
                   desc->v3_dec_flags != 0U ||
                   desc->has_nonspecial_added ||
+                  desc->post_unsupported ||
+                  desc->post_n_prefix > 0U ||
+                  desc->post_n_suffix > 0U ||
                   desc->n_specials > 1024U ||
-                  has_spec_id_alias);
+                  has_spec_id_alias ||
+                  has_spec_decoded_diff);
   bool emit_v1 = (!need_v3 &&
                   desc->model_kind == PTOK_MODEL_BPE_BYTES &&
                   desc->profile >= PTOK_PROFILE_R50K &&
@@ -1451,13 +1504,18 @@ ptok_status_t ptok_vocab_build_from_desc(
   }
   for (size_t s = 0U; s < desc->n_specials; s++) {
     const ptok_build_spec_t *sp = &desc->specials[s];
+    uint32_t doff = sp->decoded_len > 0U ? sp->decoded_off : sp->off;
+    uint32_t dlen = sp->decoded_len > 0U ? sp->decoded_len : sp->len;
     if (sp->token_id == PTOK_RANK_NONE || sp->token_id > 2097152U ||
         sp->len == 0U || sp->len > PTOK_MAX_TOKEN_BYTES ||
-        (size_t)sp->off > desc->blob_len || desc->blob_len - (size_t)sp->off < (size_t)sp->len) {
+        dlen == 0U || dlen > PTOK_MAX_TOKEN_BYTES ||
+        (size_t)sp->off > desc->blob_len || desc->blob_len - (size_t)sp->off < (size_t)sp->len ||
+        (size_t)doff > desc->blob_len || desc->blob_len - (size_t)doff < (size_t)dlen) {
       return PTOK_ERR_CORRUPT_VOCAB;
     }
     if (sp->token_id > max_id) max_id = sp->token_id;
     if (sp->len > max_tok_bytes) max_tok_bytes = sp->len;
+    if (dlen > max_tok_bytes) max_tok_bytes = dlen;
   }
 
   uint8_t hash_exp = 9U;
@@ -1610,8 +1668,8 @@ ptok_status_t ptok_vocab_build_from_desc(
       return PTOK_ERR_CORRUPT_VOCAB;
     }
     if (!alias_prev) {
-      id_table[tid].off = soff;
-      id_table[tid].len = slen;
+      id_table[tid].off = desc->specials[s].decoded_len > 0U ? desc->specials[s].decoded_off : soff;
+      id_table[tid].len = desc->specials[s].decoded_len > 0U ? desc->specials[s].decoded_len : slen;
     }
     spec_table[s].off = soff;
     spec_table[s].len = slen;
@@ -1696,11 +1754,22 @@ ptok_status_t ptok_vocab_build_from_desc(
       img[v3off + 19U] = desc->dec_strip_start;
       img[v3off + 20U] = desc->dec_strip_stop;
       img[v3off + 21U] = desc->has_nonspecial_added ? 1U : 0U;
+      img[v3off + 22U] = desc->post_unsupported ? 1U : 0U;
+      img[v3off + 23U] = desc->post_unsupported ? 0U : desc->post_n_prefix;
+      img[v3off + 24U] = desc->post_unsupported ? 0U : desc->post_n_suffix;
       if (desc->cont_prefix_len > 0U) {
         memcpy(img + v3off + 32U, desc->cont_prefix, desc->cont_prefix_len);
       }
       if (desc->end_suffix_len > 0U) {
         memcpy(img + v3off + 48U, desc->end_suffix, desc->end_suffix_len);
+      }
+      if (!desc->post_unsupported) {
+        for (size_t pk = 0U; pk < (size_t)desc->post_n_prefix && pk < PTOK_MAX_POST_IDS; pk++) {
+          ptok_write_le32(img, offs.total, v3off + 64U + pk * 4U, desc->post_prefix_ids[pk]);
+        }
+        for (size_t sk = 0U; sk < (size_t)desc->post_n_suffix && sk < PTOK_MAX_POST_IDS; sk++) {
+          ptok_write_le32(img, offs.total, v3off + 80U + sk * 4U, desc->post_suffix_ids[sk]);
+        }
       }
     }
   }
@@ -1788,9 +1857,9 @@ ptok_status_t ptok_vocab_load_tiktoken_mem(
     return PTOK_ERR_CORRUPT_VOCAB;
   }
 
-  ptok_build_tok_t *items = (ptok_build_tok_t *)malloc(est_lines * sizeof(ptok_build_tok_t));
+  ptok_build_tok_t *items = (ptok_build_tok_t *)calloc(est_lines, sizeof(ptok_build_tok_t));
   ptok_build_spec_t *spec_items =
-    n_specials > 0U ? (ptok_build_spec_t *)malloc(n_specials * sizeof(ptok_build_spec_t)) : NULL;
+    n_specials > 0U ? (ptok_build_spec_t *)calloc(n_specials, sizeof(ptok_build_spec_t)) : NULL;
   uint8_t *temp_blob = (uint8_t *)malloc(blob_cap);
   if (items == NULL || (n_specials > 0U && spec_items == NULL) || temp_blob == NULL) {
     free(items);
@@ -1857,7 +1926,10 @@ ptok_status_t ptok_vocab_load_tiktoken_mem(
     memcpy(temp_blob + blob_pos, specials[s].token_str, slen);
     spec_items[s].off = (uint32_t)blob_pos;
     spec_items[s].len = (uint32_t)slen;
+    spec_items[s].decoded_off = 0U;
+    spec_items[s].decoded_len = 0U;
     spec_items[s].token_id = tid;
+    spec_items[s].added_kind = 0U;
     blob_pos += slen;
   }
 
@@ -2103,6 +2175,39 @@ ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab) {
 
 ptok_model_kind_t ptok_vocab_model_kind(const ptok_vocab_t *vocab) {
   return vocab == NULL ? PTOK_MODEL_BPE_BYTES : vocab->model_kind;
+}
+
+bool ptok_vocab_is_byte_level(const ptok_vocab_t *vocab) {
+  return vocab != NULL && vocab->is_byte_level;
+}
+
+ptok_status_t ptok_vocab_post_processor(
+  const ptok_vocab_t *vocab,
+  bool *out_unsupported,
+  const uint32_t **out_prefix_ids,
+  size_t *out_n_prefix,
+  const uint32_t **out_suffix_ids,
+  size_t *out_n_suffix
+) {
+  if (vocab == NULL) {
+    return PTOK_ERR_INVALID_ARG;
+  }
+  if (out_unsupported != NULL) {
+    *out_unsupported = vocab->post_unsupported;
+  }
+  if (out_prefix_ids != NULL) {
+    *out_prefix_ids = vocab->post_prefix_ids;
+  }
+  if (out_n_prefix != NULL) {
+    *out_n_prefix = (size_t)vocab->post_n_prefix;
+  }
+  if (out_suffix_ids != NULL) {
+    *out_suffix_ids = vocab->post_suffix_ids;
+  }
+  if (out_n_suffix != NULL) {
+    *out_n_suffix = (size_t)vocab->post_n_suffix;
+  }
+  return PTOK_OK;
 }
 
 ptok_status_t ptok_decode_single_token(

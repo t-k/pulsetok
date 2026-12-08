@@ -1,0 +1,7 @@
+include README.md
+include VERIFICATION.md
+include pyproject.toml
+include setup.py
+recursive-include native *.h *.c
+include tools/pulsetok_pyext.c
+recursive-include python *.py py.typed

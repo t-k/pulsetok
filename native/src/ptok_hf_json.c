@@ -522,6 +522,12 @@ typedef struct hf_parse_state {
   bool cont_prefix_set;
   uint8_t end_suffix[16];
   uint8_t end_suffix_len;
+
+  bool post_unsupported;
+  uint8_t post_n_prefix;
+  uint8_t post_n_suffix;
+  uint32_t post_prefix_ids[PTOK_MAX_POST_IDS];
+  uint32_t post_suffix_ids[PTOK_MAX_POST_IDS];
 } hf_parse_state_t;
 
 static bool push_norm_step(hf_parse_state_t *st, uint8_t op) {
@@ -1127,8 +1133,7 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
         node_ok = true;
       }
     } else if (key_eq(node_type, node_type_len, "Fuse")) {
-      if (!st->saw_byte_level_decoder && !st->saw_fuse_decoder &&
-          !st->dec_has_wp && !st->dec_has_bpe_sfx) {
+      if (!st->saw_byte_level_decoder && !st->saw_fuse_decoder) {
         st->saw_fuse_decoder = true;
         node_ok = true;
       }
@@ -1145,7 +1150,7 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
       }
     } else if (key_eq(node_type, node_type_len, "Strip")) {
       const uint8_t *cp_str = arena_slice_ptr(&str_arena, content_off);
-      if ((st->saw_fuse_decoder || st->dec_has_wp || st->dec_has_bpe_sfx) &&
+      if (st->saw_fuse_decoder &&
           !st->saw_byte_level_decoder &&
           content_field_set && content_len == 1U && cp_str[0] < 0x80U &&
           strip_start_val <= 255U && strip_stop_val <= 255U) {
@@ -1264,6 +1269,374 @@ static bool decode_gpt2_bytelevel_str(
   *out_off = start;
   *out_len = dst->len - start;
   return *out_len > 0U;
+}
+
+/* Decode an `AddedToken` under `ByteLevel` decoder: GPT-2 byte-mapped codepoints (`33..323`)
+   decode to their raw byte, while unmapped Unicode codepoints (e.g. emoji) stay UTF-8 verbatim.
+   Indexes `arena->data` via `src_off` so `realloc` inside `arena_push_byte`/`arena_reserve`
+   never invalidates the source pointer. */
+static bool decode_gpt2_bytelevel_added_str(
+  byte_arena_t *arena,
+  size_t src_off,
+  size_t src_len,
+  size_t *out_off,
+  size_t *out_len
+) {
+  size_t start = arena->len;
+  size_t pos = 0U;
+  while (pos < src_len) {
+    uint32_t cp = 0U;
+    uint8_t st = PtokWire_utf8_decode_step(
+      arena->data + src_off, (uint32_t)src_len, (uint32_t)pos, &cp);
+    if (st == 0U) {
+      uint8_t raw_b = arena->data[src_off + pos];
+      if (!arena_push_byte(arena, raw_b)) return false;
+      pos += 1U;
+      continue;
+    }
+    uint32_t mapped = PtokWire_gpt2_cp_to_byte(cp);
+    if (mapped < 256U) {
+      if (!arena_push_byte(arena, (uint8_t)mapped)) return false;
+    } else {
+      if (!arena_reserve(arena, (size_t)st)) return false;
+      memcpy(arena->data + arena->len, arena->data + src_off + pos, (size_t)st);
+      arena->len += (size_t)st;
+    }
+    pos += (size_t)st;
+  }
+  *out_off = start;
+  *out_len = arena->len - start;
+  return *out_len > 0U;
+}
+
+static void compose_post_affixes(
+  hf_parse_state_t *st,
+  const uint32_t *pre,
+  size_t n_pre,
+  const uint32_t *suf,
+  size_t n_suf
+) {
+  if (st->post_unsupported) {
+    return;
+  }
+  if ((size_t)st->post_n_prefix + n_pre > PTOK_MAX_POST_IDS ||
+      (size_t)st->post_n_suffix + n_suf > PTOK_MAX_POST_IDS) {
+    st->post_unsupported = true;
+    st->post_n_prefix = 0U;
+    st->post_n_suffix = 0U;
+    return;
+  }
+  if (n_pre > 0U) {
+    memmove(st->post_prefix_ids + n_pre, st->post_prefix_ids, (size_t)st->post_n_prefix * sizeof(uint32_t));
+    memcpy(st->post_prefix_ids, pre, n_pre * sizeof(uint32_t));
+    st->post_n_prefix = (uint8_t)((size_t)st->post_n_prefix + n_pre);
+  }
+  if (n_suf > 0U) {
+    memcpy(st->post_suffix_ids + st->post_n_suffix, suf, n_suf * sizeof(uint32_t));
+    st->post_n_suffix = (uint8_t)((size_t)st->post_n_suffix + n_suf);
+  }
+}
+
+static bool parse_post_str_id_pair(json_cursor_t *c, uint32_t *out_id) {
+  if (!json_consume_char(c, '[')) return false;
+  size_t off = 0U, slen = 0U;
+  if (!json_parse_string(c, NULL, &off, &slen)) return false;
+  if (!json_consume_char(c, ',')) return false;
+  if (!json_parse_u32(c, out_id)) return false;
+  return json_consume_char(c, ']');
+}
+
+typedef struct tmpl_single_item {
+  bool is_seq;
+  size_t id_off;
+  size_t id_len;
+} tmpl_single_item_t;
+
+typedef struct tmpl_spec_entry {
+  size_t key_off;
+  size_t key_len;
+  uint32_t ids[PTOK_MAX_POST_IDS];
+  size_t n_ids;
+  bool overflow;
+} tmpl_spec_entry_t;
+
+static bool parse_tmpl_single_array(
+  json_cursor_t *c,
+  byte_arena_t *arena,
+  tmpl_single_item_t *items,
+  size_t *out_n,
+  bool *out_unsupported
+) {
+  *out_n = 0U;
+  if (!json_consume_char(c, '[')) return false;
+  if (json_consume_char(c, ']')) return true;
+  for (;;) {
+    if (!json_consume_char(c, '{')) return false;
+    char outer_k[24] = {0};
+    size_t outer_klen = 0U;
+    if (!json_parse_key_small(c, outer_k, sizeof(outer_k), &outer_klen)) return false;
+    bool is_seq = key_eq(outer_k, outer_klen, "Sequence");
+    bool is_sp = key_eq(outer_k, outer_klen, "SpecialToken");
+    if (!is_seq && !is_sp) {
+      *out_unsupported = true;
+      if (!json_skip_value(c)) return false;
+    } else {
+      if (!json_consume_char(c, '{')) return false;
+      size_t id_off = 0U, id_len = 0U;
+      bool got_id = false;
+      if (!json_consume_char(c, '}')) {
+        for (;;) {
+          char ik[24] = {0};
+          size_t iklen = 0U;
+          if (!json_parse_key_small(c, ik, sizeof(ik), &iklen)) return false;
+          if (key_eq(ik, iklen, "id")) {
+            if (!json_parse_string(c, arena, &id_off, &id_len)) return false;
+            got_id = true;
+          } else {
+            if (!json_skip_value(c)) return false;
+          }
+          if (json_consume_char(c, ',')) continue;
+          if (json_consume_char(c, '}')) break;
+          return false;
+        }
+      }
+      if (!got_id || *out_n >= 16U) {
+        *out_unsupported = true;
+      } else {
+        if (is_seq && !(slice_eq_cstr(arena_slice_ptr(arena, id_off), id_len, "A") ||
+                        slice_eq_cstr(arena_slice_ptr(arena, id_off), id_len, "0"))) {
+          *out_unsupported = true;
+        }
+        items[*out_n].is_seq = is_seq;
+        items[*out_n].id_off = id_off;
+        items[*out_n].id_len = id_len;
+        (*out_n)++;
+      }
+    }
+    if (!json_consume_char(c, '}')) return false;
+    if (json_consume_char(c, ',')) continue;
+    if (json_consume_char(c, ']')) return true;
+    return false;
+  }
+}
+
+static bool parse_tmpl_special_map(
+  json_cursor_t *c,
+  byte_arena_t *arena,
+  tmpl_spec_entry_t *specs,
+  size_t *out_n,
+  bool *out_unsupported
+) {
+  *out_n = 0U;
+  if (!json_consume_char(c, '{')) return false;
+  if (json_consume_char(c, '}')) return true;
+  for (;;) {
+    size_t koff = 0U, klen = 0U;
+    if (!json_parse_string(c, arena, &koff, &klen)) return false;
+    if (!json_consume_char(c, ':')) return false;
+    if (!json_consume_char(c, '{')) return false;
+    tmpl_spec_entry_t ent;
+    memset(&ent, 0, sizeof(ent));
+    ent.key_off = koff;
+    ent.key_len = klen;
+    if (!json_consume_char(c, '}')) {
+      for (;;) {
+        char fk[24] = {0};
+        size_t fklen = 0U;
+        if (!json_parse_key_small(c, fk, sizeof(fk), &fklen)) return false;
+        if (key_eq(fk, fklen, "ids")) {
+          if (!json_consume_char(c, '[')) return false;
+          if (!json_consume_char(c, ']')) {
+            for (;;) {
+              uint32_t v = 0U;
+              if (!json_parse_u32(c, &v)) return false;
+              if (ent.n_ids < PTOK_MAX_POST_IDS) {
+                ent.ids[ent.n_ids++] = v;
+              } else {
+                ent.overflow = true;
+              }
+              if (json_consume_char(c, ',')) continue;
+              if (json_consume_char(c, ']')) break;
+              return false;
+            }
+          }
+        } else {
+          if (!json_skip_value(c)) return false;
+        }
+        if (json_consume_char(c, ',')) continue;
+        if (json_consume_char(c, '}')) break;
+        return false;
+      }
+    }
+    if (*out_n < 32U) {
+      specs[(*out_n)++] = ent;
+    } else {
+      *out_unsupported = true;
+    }
+    if (json_consume_char(c, ',')) continue;
+    if (json_consume_char(c, '}')) return true;
+    return false;
+  }
+}
+
+static bool inspect_post_processor_node(json_cursor_t *c, hf_parse_state_t *st) {
+  if (c->depth >= PTOK_JSON_MAX_DEPTH) {
+    return false;
+  }
+  if (json_try_consume_null(c)) {
+    return true;
+  }
+  if (!json_consume_char(c, '{')) {
+    return false;
+  }
+  c->depth++;
+  if (json_consume_char(c, '}')) {
+    c->depth--;
+    st->post_unsupported = true;
+    return true;
+  }
+
+  char ptype[32] = {0};
+  size_t ptype_len = 0U;
+  uint32_t cls_id = 0U, sep_id = 0U;
+  bool has_cls = false, has_sep = false;
+  byte_arena_t t_arena = {NULL, 0U, 0U};
+  tmpl_single_item_t single_items[16];
+  size_t n_single = 0U;
+  bool has_single = false;
+  tmpl_spec_entry_t spec_map[32];
+  size_t n_spec_map = 0U;
+  bool tmpl_bad = false;
+  bool saw_processors = false;
+
+  for (;;) {
+    char key[32] = {0};
+    size_t klen = 0U;
+    if (!json_parse_key_small(c, key, sizeof(key), &klen)) {
+      free(t_arena.data);
+      return false;
+    }
+    bool fok = true;
+    if (key_eq(key, klen, "type")) {
+      byte_arena_t kt = {NULL, 0U, 0U};
+      size_t off = 0U, slen = 0U;
+      fok = json_parse_string(c, &kt, &off, &slen);
+      if (fok && slen < sizeof(ptype)) {
+        copy_arena_slice(ptype, &kt, off, slen);
+        ptype[slen] = '\0';
+        ptype_len = slen;
+      }
+      free(kt.data);
+    } else if (key_eq(key, klen, "processors")) {
+      saw_processors = true;
+      if (!json_consume_char(c, '[')) {
+        fok = false;
+      } else if (!json_consume_char(c, ']')) {
+        for (;;) {
+          if (!inspect_post_processor_node(c, st)) {
+            fok = false;
+            break;
+          }
+          if (json_consume_char(c, ',')) continue;
+          if (json_consume_char(c, ']')) break;
+          fok = false;
+          break;
+        }
+      }
+    } else if (key_eq(key, klen, "cls")) {
+      fok = parse_post_str_id_pair(c, &cls_id);
+      if (fok) has_cls = true;
+    } else if (key_eq(key, klen, "sep")) {
+      fok = parse_post_str_id_pair(c, &sep_id);
+      if (fok) has_sep = true;
+    } else if (key_eq(key, klen, "single")) {
+      has_single = true;
+      fok = parse_tmpl_single_array(c, &t_arena, single_items, &n_single, &tmpl_bad);
+    } else if (key_eq(key, klen, "special_tokens")) {
+      fok = parse_tmpl_special_map(c, &t_arena, spec_map, &n_spec_map, &tmpl_bad);
+    } else {
+      fok = json_skip_value(c);
+    }
+    if (!fok) {
+      free(t_arena.data);
+      return false;
+    }
+    if (json_consume_char(c, ',')) continue;
+    if (json_consume_char(c, '}')) break;
+    free(t_arena.data);
+    return false;
+  }
+  c->depth--;
+
+  if (key_eq(ptype, ptype_len, "ByteLevel")) {
+    /* Offset trimming only; token IDs are unchanged */
+  } else if (key_eq(ptype, ptype_len, "Sequence")) {
+    if (!saw_processors) {
+      st->post_unsupported = true;
+    }
+  } else if (key_eq(ptype, ptype_len, "BertProcessing") ||
+             key_eq(ptype, ptype_len, "RobertaProcessing")) {
+    if (has_cls && has_sep) {
+      compose_post_affixes(st, &cls_id, 1U, &sep_id, 1U);
+    } else {
+      st->post_unsupported = true;
+    }
+  } else if (key_eq(ptype, ptype_len, "TemplateProcessing")) {
+    if (!has_single || tmpl_bad) {
+      st->post_unsupported = true;
+    } else {
+      uint32_t lpre[PTOK_MAX_POST_IDS];
+      uint32_t lsuf[PTOK_MAX_POST_IDS];
+      size_t npre = 0U, nsuf = 0U, nseq = 0U;
+      bool ok = true;
+      for (size_t i = 0U; i < n_single && ok; i++) {
+        if (single_items[i].is_seq) {
+          nseq++;
+          if (nseq > 1U) ok = false;
+          continue;
+        }
+        const uint8_t *want_k = arena_slice_ptr(&t_arena, single_items[i].id_off);
+        size_t want_klen = single_items[i].id_len;
+        const tmpl_spec_entry_t *found = NULL;
+        for (size_t m = 0U; m < n_spec_map; m++) {
+          if (spec_map[m].key_len == want_klen &&
+              memcmp(arena_slice_ptr(&t_arena, spec_map[m].key_off), want_k, want_klen) == 0) {
+            found = &spec_map[m];
+            break;
+          }
+        }
+        if (found == NULL || found->overflow || found->n_ids == 0U) {
+          ok = false;
+          break;
+        }
+        if (nseq == 0U) {
+          if (npre + found->n_ids > PTOK_MAX_POST_IDS) {
+            ok = false;
+            break;
+          }
+          memcpy(lpre + npre, found->ids, found->n_ids * sizeof(uint32_t));
+          npre += found->n_ids;
+        } else {
+          if (nsuf + found->n_ids > PTOK_MAX_POST_IDS) {
+            ok = false;
+            break;
+          }
+          memcpy(lsuf + nsuf, found->ids, found->n_ids * sizeof(uint32_t));
+          nsuf += found->n_ids;
+        }
+      }
+      if (!ok || nseq != 1U) {
+        st->post_unsupported = true;
+      } else {
+        compose_post_affixes(st, lpre, npre, lsuf, nsuf);
+      }
+    }
+  } else {
+    st->post_unsupported = true;
+  }
+
+  free(t_arena.data);
+  return true;
 }
 
 /* Temporary hash index mapping surface string -> token_id while resolving BPE merge strings */
@@ -1844,6 +2217,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
           field_ok = inspect_pipeline_node(&cur, &st, 1);
         } else if (key_eq(key, klen, "decoder")) {
           field_ok = inspect_pipeline_node(&cur, &st, 2);
+        } else if (key_eq(key, klen, "post_processor")) {
+          field_ok = inspect_post_processor_node(&cur, &st);
         } else if (key_eq(key, klen, "model")) {
           field_ok = parse_model_object(
             &cur, &st, &raw_str_arena,
@@ -1990,9 +2365,9 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   blob_arena.len = 256U;
 
   ptok_build_spec_t *spec_items =
-    n_added > 0U ? (ptok_build_spec_t *)malloc(n_added * sizeof(ptok_build_spec_t)) : NULL;
+    n_added > 0U ? (ptok_build_spec_t *)calloc(n_added, sizeof(ptok_build_spec_t)) : NULL;
   ptok_build_tok_t *tok_items =
-    (ptok_build_tok_t *)malloc((n_raw_vocab + n_added) * sizeof(ptok_build_tok_t));
+    (ptok_build_tok_t *)calloc(n_raw_vocab + n_added, sizeof(ptok_build_tok_t));
   if ((n_added > 0U && spec_items == NULL) || tok_items == NULL) {
     free(blob_arena.data);
     free(raw_str_arena.data);
@@ -2103,8 +2478,26 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     blob_arena.len += src_len;
     free(owned_norm);
 
+    size_t dec_boff = boff;
+    size_t dec_blen = src_len;
+    if (st.saw_byte_level_decoder) {
+      if (!decode_gpt2_bytelevel_added_str(
+            &blob_arena, boff, src_len, &dec_boff, &dec_blen)) {
+        free(blob_arena.data);
+        free(raw_str_arena.data);
+        free(added);
+        free(raw_vocab);
+        free(raw_merges);
+        free(spec_items);
+        free(tok_items);
+        return PTOK_ERR_OOM;
+      }
+    }
+
     spec_items[n_specs].off = (uint32_t)boff;
     spec_items[n_specs].len = (uint32_t)src_len;
+    spec_items[n_specs].decoded_off = (uint32_t)dec_boff;
+    spec_items[n_specs].decoded_len = (uint32_t)dec_blen;
     spec_items[n_specs].token_id = added[a].token_id;
     spec_items[n_specs].added_kind = akind;
     if (akind != 0U) {
@@ -2453,6 +2846,40 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   }
   if (st.end_suffix_len > 0U) {
     memcpy(desc.end_suffix, st.end_suffix, (size_t)st.end_suffix_len);
+  }
+  /* Verify all referenced post_processor special token IDs exist in the loaded vocabulary */
+  if (!st.post_unsupported && (st.post_n_prefix > 0U || st.post_n_suffix > 0U)) {
+    bool all_ids_valid = true;
+    for (size_t pass = 0U; pass < 2U && all_ids_valid; pass++) {
+      const uint32_t *arr = (pass == 0U) ? st.post_prefix_ids : st.post_suffix_ids;
+      size_t cnt = (pass == 0U) ? (size_t)st.post_n_prefix : (size_t)st.post_n_suffix;
+      for (size_t k = 0U; k < cnt; k++) {
+        uint32_t want = arr[k];
+        bool found_id = false;
+        for (size_t s = 0U; s < n_specs && !found_id; s++) {
+          if (spec_items[s].token_id == want) found_id = true;
+        }
+        for (size_t m = 0U; m < n_mergeables && !found_id; m++) {
+          if (tok_items[m].token_id == want) found_id = true;
+        }
+        if (!found_id) {
+          all_ids_valid = false;
+          break;
+        }
+      }
+    }
+    if (!all_ids_valid) {
+      st.post_unsupported = true;
+      st.post_n_prefix = 0U;
+      st.post_n_suffix = 0U;
+    }
+  }
+  desc.post_unsupported = st.post_unsupported;
+  desc.post_n_prefix = st.post_unsupported ? 0U : st.post_n_prefix;
+  desc.post_n_suffix = st.post_unsupported ? 0U : st.post_n_suffix;
+  if (!st.post_unsupported) {
+    memcpy(desc.post_prefix_ids, st.post_prefix_ids, sizeof(desc.post_prefix_ids));
+    memcpy(desc.post_suffix_ids, st.post_suffix_ids, sizeof(desc.post_suffix_ids));
   }
 
   ptok_status_t build_st = ptok_vocab_build_from_desc(&desc, out_vocab);

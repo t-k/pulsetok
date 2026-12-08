@@ -3537,18 +3537,24 @@ static inline bool special_index_enabled(const special_filter_t *f, uint32_t s) 
   return ((f->words[s >> 6U] >> (s & 63U)) & 1ULL) != 0ULL;
 }
 
-/* Find earliest (and on tie, longest) occurrence of any true special token (`pad[0] == 0`) enabled in `filter` */
+/* Find earliest (and on tie, longest) occurrence of any true special token (`pad[0] == 0`)
+   enabled in `filter` (plus `pad[0] == 1` pre-normalizer added tokens and `opt_disallowed`
+   when `include_pre_nonspecial` is true). */
 static bool find_earliest_special(
   const ptok_vocab_t *vocab,
   const special_filter_t *filter,
+  bool include_pre_nonspecial,
+  const special_filter_t *opt_disallowed,
   const uint8_t *text,
   size_t start_pos,
   size_t text_len,
   size_t *out_pos,
   size_t *out_match_len,
-  uint32_t *out_token_id
+  uint32_t *out_token_id,
+  bool *out_is_disallowed
 ) {
-  if (special_filter_is_empty(filter) || vocab->n_specials == 0U || start_pos >= text_len) {
+  if ((!include_pre_nonspecial && special_filter_is_empty(filter)) ||
+      vocab->n_specials == 0U || start_pos >= text_len) {
     return false;
   }
 #ifdef PTOK_CBMC
@@ -3575,10 +3581,20 @@ static bool find_earliest_special(
     uint8_t fb = text[p];
     size_t best_len = 0U;
     uint32_t best_tid = 0U;
+    bool best_dis = false;
     for (uint32_t s = 0U; s < vocab->n_specials; s++) {
-      if (vocab->specials[s].pad[0] != 0U ||
-          !special_index_enabled(filter, s) ||
-          vocab->specials[s].first_byte != fb) {
+      if (vocab->specials[s].first_byte != fb) {
+        continue;
+      }
+      uint8_t ak = vocab->specials[s].pad[0];
+      bool is_dis = false;
+      if (ak == 0U) {
+        if (opt_disallowed != NULL && special_index_enabled(opt_disallowed, s)) {
+          is_dis = true;
+        } else if (!special_index_enabled(filter, s)) {
+          continue;
+        }
+      } else if (!(include_pre_nonspecial && ak == 1U)) {
         continue;
       }
       size_t slen = (size_t)vocab->specials[s].len;
@@ -3586,12 +3602,16 @@ static bool find_earliest_special(
           PtokWire_slice_memeq((uint8_t *)text, (uint8_t *)blob, (uint32_t)p, vocab->specials[s].off, (uint32_t)slen)) {
         best_len = slen;
         best_tid = vocab->specials[s].token_id;
+        best_dis = is_dis;
       }
     }
     if (best_len > 0U) {
       *out_pos = p;
       *out_match_len = best_len;
       *out_token_id = best_tid;
+      if (out_is_disallowed != NULL) {
+        *out_is_disallowed = best_dis;
+      }
       return true;
     }
     p++;
@@ -3623,10 +3643,12 @@ static ptok_status_t encode_with_special_filters(
     return wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
   }
 
-  {
+  bool unify_pre_added = vocab->has_nonspecial_added;
+  if (!unify_pre_added) {
     size_t bad_pos = 0U, bad_len = 0U;
     uint32_t bad_tid = 0U;
-    if (find_earliest_special(vocab, disallowed, text, 0U, text_len, &bad_pos, &bad_len, &bad_tid)) {
+    if (find_earliest_special(
+          vocab, disallowed, false, NULL, text, 0U, text_len, &bad_pos, &bad_len, &bad_tid, NULL)) {
       *out_len = 0U;
       if (out_err_offset != NULL) {
         *out_err_offset = bad_pos;
@@ -3640,18 +3662,34 @@ static ptok_status_t encode_with_special_filters(
   while (cur < text_len) {
     size_t hit_pos = 0U, hit_len = 0U;
     uint32_t hit_tid = 0U;
-    if (!find_earliest_special(vocab, allowed, text, cur, text_len, &hit_pos, &hit_len, &hit_tid)) {
-      ptok_status_t st = encode_span_ordinary_ex(
-        vocab, opt_enc, text + cur, text_len - cur, cur == 0U, out_tokens, out_cap, &wp);
+    bool hit_dis = false;
+    if (!find_earliest_special(
+          vocab, allowed, unify_pre_added, unify_pre_added ? disallowed : NULL,
+          text, cur, text_len, &hit_pos, &hit_len, &hit_tid, &hit_dis)) {
+      ptok_status_t st = unify_pre_added
+        ? encode_span_norm_and_postadded(
+            vocab, opt_enc, text + cur, text_len - cur, cur == 0U, out_tokens, out_cap, &wp)
+        : encode_span_ordinary_ex(
+            vocab, opt_enc, text + cur, text_len - cur, cur == 0U, out_tokens, out_cap, &wp);
       if (st != PTOK_OK) {
         *out_len = wp;
         return st;
       }
       break;
     }
+    if (hit_dis) {
+      *out_len = 0U;
+      if (out_err_offset != NULL) {
+        *out_err_offset = hit_pos;
+      }
+      return PTOK_ERR_DISALLOWED_SPECIAL;
+    }
     if (hit_pos > cur) {
-      ptok_status_t st = encode_span_ordinary_ex(
-        vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U, out_tokens, out_cap, &wp);
+      ptok_status_t st = unify_pre_added
+        ? encode_span_norm_and_postadded(
+            vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U, out_tokens, out_cap, &wp)
+        : encode_span_ordinary_ex(
+            vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U, out_tokens, out_cap, &wp);
       if (st != PTOK_OK) {
         *out_len = wp;
         return st;

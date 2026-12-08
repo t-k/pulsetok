@@ -16,6 +16,7 @@ corpus_fn = next(node for node in functions if isinstance(node, ast.FunctionDef)
 variables = {"ROOT": baseline}
 exec(compile(ast.Module(body=[corpus_fn], type_ignores=[]), str(source), "exec"), variables)
 corpora = [(name, data.encode()) for name, data, _ in variables["build_corpora"]()[:3]]
+corpora.append(("Single-line prose (1 MiB)", corpora[0][1].replace(b"\n", b" ")))
 
 def bind(root):
     lib = c.CDLL(str(root / "build/libpulsetok.dylib"))

@@ -129,9 +129,12 @@ static bool ensure_lin_memo(ptok_encoder_t *enc) {
   return true;
 }
 
+#ifndef PTOK_CHECKED_ADD_SZ_DEFINED
+#define PTOK_CHECKED_ADD_SZ_DEFINED 1
 static inline bool checked_add_sz(size_t a, size_t b, size_t *out) {
   return ptok_checked_add_bounded(a, b, (size_t)-1, out);
 }
+#endif
 
 static bool ensure_encoder_scratch(ptok_encoder_t *enc, size_t piece_len) {
   if (piece_len <= enc->scratch_cap_bytes) {

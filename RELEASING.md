@@ -1,0 +1,53 @@
+# Releasing `pulsetok` (PyPI Trusted Publisher + GitHub Releases)
+
+This document defines the release configuration and step-by-step release sequence for `pulsetok`.
+
+## 1. One-Time Setup Before First Release (`v0.2.0`)
+
+1. **Create the GitHub Repository & `pypi` Environment**:
+   - Create the GitHub repository and add a deployment environment named **`pypi`** under **Settings → Environments → New environment** (optionally restricting deployment branches/tags to `v*`).
+2. **Register Pending Trusted Publisher on PyPI (No API Tokens Needed)**:
+   - Open <https://pypi.org/manage/account/publishing/> and add a **Pending Publisher** with the exact values matching `.github/workflows/release.yml`:
+     - **PyPI Project Name**: `pulsetok`
+     - **Owner**: `<your-github-owner>`
+     - **Repository name**: `pulsetok`
+     - **Workflow name**: `release.yml`
+     - **Environment name**: `pypi`
+
+## 2. Release Checklist & Mandatory Two-Phase Push Order
+
+> **CRITICAL RULE**: Never push `main` and a `vX.Y.Z` release tag at the same time. Always push `main` first, watch every CI job turn green, and only then create and push the signed `vX.Y.Z` tag.
+
+1. **Update Version & Changelog**:
+   - Ensure the target version `X.Y.Z` matches across `pyproject.toml`, `python/pulsetok/__init__.py` (`__version__`), and `CMakeLists.txt`, and that `CHANGELOG.md` has a non-empty `## [X.Y.Z] - YYYY-MM-DD` section:
+     ```sh
+     python3 tools/check_release_version.py --tag vX.Y.Z
+     ```
+2. **Run Local Verification Gates**:
+   ```sh
+   make verify-all
+   python3 tools/make_amalgamation.py --out-dir build/amalgamation --verify
+   gh actions-lock --no-fix
+   actionlint
+   ```
+3. **Phase A — Push `main` and Watch CI to Completion**:
+   ```sh
+   git push origin main
+   gh run list --limit 5 --json databaseId,workflowName,headBranch,status,conclusion
+   gh run watch <ci-run-id> --exit-status
+   ```
+   *(Optional before the very first tag: trigger `gh workflow run release.yml` once via `workflow_dispatch` to dry-run the full multi-OS `cibuildwheel` + C11 native bundle build matrix without publishing.)*
+4. **Phase B — Tag `vX.Y.Z` (GPG-Signed) and Watch Release Workflow to Completion**:
+   ```sh
+   git tag -s vX.Y.Z -m "pulsetok vX.Y.Z"
+   git push origin vX.Y.Z
+   gh run list --limit 5 --json databaseId,workflowName,headBranch,status,conclusion
+   gh run watch <release-run-id> --exit-status
+   ```
+5. **Post-Publish Verification**:
+   - Confirm `https://pypi.org/pypi/pulsetok/X.Y.Z/json` returns HTTP `200` and test `uv run --no-project --with pulsetok==X.Y.Z python -c "import pulsetok; print(pulsetok.__version__)"`.
+   - Confirm the GitHub Release `vX.Y.Z` includes:
+     - All platform wheels (`manylinux`, `musllinux`, `macosx_arm64`, `macosx_x86_64`, `win_amd64`, `win_arm64`) and `pulsetok-X.Y.Z.tar.gz` (`sdist`)
+     - SQLite-style single-file C11 amalgamation archives (`pulsetok-amalgamation-vX.Y.Z.tar.gz` and `.zip`)
+     - Prebuilt C11 native library & CLI bundles (`pulsetok-c11-vX.Y.Z-<platform>.{tar.gz,zip}`)
+     - `SHA256SUMS.txt` and GitHub build provenance attestations

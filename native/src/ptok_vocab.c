@@ -601,9 +601,12 @@ static bool decode_base64_token(
   return true;
 }
 
+#ifndef PTOK_CHECKED_ADD_SZ_DEFINED
+#define PTOK_CHECKED_ADD_SZ_DEFINED 1
 static inline bool checked_add_sz(size_t a, size_t b, size_t *out) {
   return ptok_checked_add_bounded(a, b, (size_t)-1, out);
 }
+#endif
 
 static inline bool ieee754_double_is_finite(uint64_t bits) {
   return ((bits >> 52U) & 0x7FFULL) != 0x7FFULL;

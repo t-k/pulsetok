@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to `pulsetok` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- **Cross-Platform Zero-Dependency C11 Runtime (`macOS`, `Linux glibc/musl`, `Windows MSVC/MinGW`)**:
+  - Native OS abstraction (`native/runtime/ptok_plat.h`, `native/runtime/ptok_simd.h`) supporting POSIX (`pthreads`, `mmap`) and Windows (`_beginthreadex`, `SRWLOCK`, `CONDITION_VARIABLE`, `CreateFileMappingW`/`MapViewOfFile`, UTF-8 `_wfopen`, ARM64 `/volatile:iso`-safe `Interlocked*` atomics, `_BitScanReverse`, and MSVC/GCC/Clang x86_64 SSE2 & ARM64 NEON intrinsics).
+  - Standalone CMake build (`CMakeLists.txt` for `FetchContent` / `add_subdirectory`) and SQLite-style single-file C11 amalgamation generator (`tools/make_amalgamation.py` producing `pulsetok.c` + `pulsetok.h`).
+- **Expanded HuggingFace `tokenizer.json` Support (`PTOK` v3 Binary `mmap` Format)**:
+  - `WordPiece` greedy longest-match-first subword models (`bert-base-*`, `all-MiniLM-*`, `BAAI/bge-*`, `Electra`) and affixed `BPE` (`continuing_subword_prefix="##"`, `end_of_word_suffix="</w>"`).
+  - Unicode normalizers verified across all `1,112,064` Unicode scalar values: `NFC`, `NFD`, `NFKC`, `NFKD` (including UAX #15 Hangul syllable composition/decomposition, SIMD pure-ASCII fast path, and $O(N)$ 256-bucket stable counting sort for combining-mark sequences), `Lowercase` (including `U+0130`), `StripAccents`, `BertNormalizer`, `Strip`, `Replace(Regex("\\s+"), " ")`, `Replace(" ", "▁")`, `Prepend("▁")`, and `Sequence`.
+  - Pre-tokenizers: `BertPreTokenizer`, `WhitespaceSplit`, `[WhitespaceSplit, Punctuation]`, `Whitespace`, and OpenAI `CLIP`.
+  - Decoders & post-processors: `WordPiece` (`cleanup=true|false`), `BPEDecoder`, `Sequence([..., Fuse, Strip])`, `BertProcessing`, `RobertaProcessing`, `TemplateProcessing`, and `ByteLevel`.
+  - Non-special and shared-ID `AddedToken` entries (`special: false`, pre-normalizer `normalized: false` and post-normalizer `normalized: true`, shared `model.vocab` ∩ `added_tokens` IDs, and multi-byte `<0xXX>` `ByteFallback` fusion).
+- **Drop-In `tiktoken` & HuggingFace Python Package (`pulsetok`)**:
+  - `import pulsetok as tiktoken`: all 7 official presets (`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, `o200k_harmony`), `get_encoding`, `encoding_for_model`, custom `Encoding(...)`, 2,048-bit `allowed_special`/`disallowed_special` bitsets, GIL-free C11 multi-threaded `encode_batch`/`encode_ordinary_batch`/`count_batch`, `encode_to_numpy`, `decode_with_offsets`, SHA-256-verified `.tiktoken` fetching, and private `.ptok` `mmap` caching.
+  - `from pulsetok import Tokenizer`: `from_file`, `from_str`, `from_buffer`, `from_pretrained` (with ETag revalidation, `local_files_only`, cross-origin `Authorization` stripping, POSIX ancestor/ACL and Windows SDDL/reparse-point cache verification), `.as_tiktoken()`, and `.as_hf()`.
+- **Formal Verification & Differential Testing**:
+  - Pure F\* theorems (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`), unpatched Pulse/KaRaMeL C11 extraction (`PtokWire.fst`, 100% mutant kill rate with 0 `SPEC GAP`s), 24 C-with-PAL separation-logic kernels, 21 parallel content-cached CBMC bounded model-checking proofs, Z3 `QF_BV` SIMD equivalence proofs, TLA+ lazy-heap model checking, PICT combinatorial coverage, and `16,913` end-to-end differential checks against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (`0` divergences).

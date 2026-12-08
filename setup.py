@@ -10,7 +10,7 @@ class PulsetokBuildExt(build_ext):
         ctype = self.compiler.compiler_type
         for ext in self.extensions:
             if ctype == "msvc":
-                ext.extra_compile_args = ["/std:c11", "/O2", "/W3"]
+                ext.extra_compile_args = ["/std:c11", "/utf-8", "/volatile:iso", "/O2", "/W3"]
                 ext.extra_link_args = []
             elif sys.platform == "darwin":
                 ext.extra_compile_args = ["-std=c11", "-O3"]

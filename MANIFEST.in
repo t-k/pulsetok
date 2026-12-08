@@ -1,5 +1,8 @@
+include LICENSE
+include CHANGELOG.md
 include README.md
 include VERIFICATION.md
+include CMakeLists.txt
 include pyproject.toml
 include setup.py
 recursive-include native *.h *.c

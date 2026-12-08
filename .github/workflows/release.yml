@@ -1,0 +1,295 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-and-sdist:
+    name: Verify Release Gate, Build sdist & C11 Amalgamation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag, package version, LICENSE, and CHANGELOG
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            python tools/check_release_version.py --tag "$REF_NAME" --write-notes release_notes.md
+          else
+            python tools/check_release_version.py --write-notes release_notes.md
+          fi
+          VER="$(python tools/check_release_version.py --print-version)"
+          printf 'version=%s\n' "$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Run C11 `-Werror` unit tests & differential oracle preflight
+        run: |
+          make test
+          python -m pip install --upgrade pip build twine tiktoken==0.14.0 tokenizers==0.23.3 regex
+          python tools/diff_oracle.py
+
+      - name: Build & strictly validate sdist
+        run: |
+          python -m build --sdist --outdir dist-pypi
+          twine check --strict dist-pypi/*
+
+      - name: Build & verify SQLite-style single-file C11 amalgamation archives
+        env:
+          PKG_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          STAGE="pulsetok-amalgamation-v${PKG_VER}"
+          python tools/make_amalgamation.py --out-dir "$STAGE" --verify
+          cp LICENSE README.md VERIFICATION.md CHANGELOG.md "$STAGE/"
+          mkdir -p dist-github
+          tar -czf "dist-github/${STAGE}.tar.gz" "$STAGE"
+          zip -qr "dist-github/${STAGE}.zip" "$STAGE"
+          cp release_notes.md dist-github/release_notes.md
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: pypi-sdist
+          path: dist-pypi/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload amalgamation & release notes artifact
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: github-amalgamation
+          path: dist-github/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-wheels:
+    name: Build Wheels (${{ matrix.name }})
+    needs: prepare-and-sdist
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            cibw_archs: x86_64
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            cibw_archs: aarch64
+          - name: macos-arm64
+            os: macos-14
+            cibw_archs: arm64
+          - name: macos-x86_64
+            os: macos-15-intel
+            cibw_archs: x86_64
+          - name: windows-amd64
+            os: windows-2022
+            cibw_archs: AMD64
+          - name: windows-arm64
+            os: windows-11-arm
+            cibw_archs: ARM64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build & test wheels via cibuildwheel
+        uses: pypa/cibuildwheel@v2.23.3
+        env:
+          CIBW_ARCHS: ${{ matrix.cibw_archs }}
+          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-*"
+          CIBW_SKIP: "*-win32 *-manylinux_i686 *-musllinux_i686 pp*"
+          CIBW_TEST_SKIP: "*-win_arm64"
+          CIBW_TEST_COMMAND: >-
+            python -c "import pulsetok as tiktoken; from pulsetok import Tokenizer;
+            enc = tiktoken.Encoding('w', pat_str=tiktoken._CL100K_PAT_STR, mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={'<|e|>': 256}, explicit_n_vocab=257);
+            assert enc.encode('hi<|e|>', allowed_special='all')[-1] == 256;
+            t = Tokenizer.from_str('{\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"a\":1,\"##b\":2}},\"pre_tokenizer\":{\"type\":\"Whitespace\"}}');
+            assert t.encode('ab') == [1, 2]"
+
+      - name: Upload wheel artifacts
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: pypi-wheels-${{ matrix.name }}
+          path: ./wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  build-native-archives:
+    name: Build Native C11 Bundle (${{ matrix.target }})
+    needs: prepare-and-sdist
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            archive_fmt: tar.gz
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            archive_fmt: tar.gz
+          - target: macos-arm64
+            os: macos-14
+            archive_fmt: tar.gz
+          - target: macos-x86_64
+            os: macos-15-intel
+            archive_fmt: tar.gz
+          - target: windows-x86_64
+            os: windows-2022
+            archive_fmt: zip
+          - target: windows-arm64
+            os: windows-11-arm
+            archive_fmt: zip
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build, test, and package C11 native library & CLI
+        shell: bash
+        env:
+          PKG_VER: ${{ needs.prepare-and-sdist.outputs.version }}
+          TARGET_ID: ${{ matrix.target }}
+          ARCHIVE_FMT: ${{ matrix.archive_fmt }}
+        run: |
+          STAGE="pulsetok-c11-v${PKG_VER}-${TARGET_ID}"
+          cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DPULSETOK_BUILD_TESTS=ON
+          cmake --build build/cmake --config Release --parallel 4
+          ctest --test-dir build/cmake -C Release --output-on-failure
+          cmake --install build/cmake --config Release --prefix "$STAGE"
+          cp LICENSE README.md VERIFICATION.md CHANGELOG.md "$STAGE/"
+          mkdir -p dist-native
+          if [ "$ARCHIVE_FMT" = "zip" ]; then
+            7z a -tzip "dist-native/${STAGE}.zip" "$STAGE" >/dev/null
+          else
+            tar -czf "dist-native/${STAGE}.tar.gz" "$STAGE"
+          fi
+
+      - name: Upload native C11 archive
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: github-native-${{ matrix.target }}
+          path: dist-native/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publisher OIDC)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - prepare-and-sdist
+      - build-wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pulsetok
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download sdist & all platform wheels
+        uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: pypi-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify downloaded distributions with twine
+        run: |
+          python -m pip install --upgrade pip twine
+          ls -lh dist/
+          twine check --strict dist/*
+
+      - name: Publish distributions to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@v1.12.4
+        with:
+          packages-dir: dist/
+          attestations: true
+
+  publish-github-release:
+    name: Create GitHub Release & Provenance Attestations
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - prepare-and-sdist
+      - build-wheels
+      - build-native-archives
+      - publish-pypi
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download PyPI sdist & wheels
+        uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: pypi-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download C11 amalgamation & native binary bundles
+        uses: actions/download-artifact@v4.3.0
+        with:
+          pattern: github-*
+          path: release-extra
+          merge-multiple: true
+
+      - name: Assemble release assets & compute SHA256SUMS.txt
+        run: |
+          mv release-extra/release_notes.md ./release_notes.md
+          mv release-extra/* release-assets/
+          (
+            cd release-assets
+            sha256sum -- * | sort -k 2 > SHA256SUMS.txt
+          )
+          ls -lh release-assets/
+
+      - name: Generate build provenance attestations
+        uses: actions/attest-build-provenance@v2.4.0
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" \
+            --verify-tag \
+            --title "$RELEASE_TAG" \
+            --notes-file release_notes.md \
+            release-assets/*

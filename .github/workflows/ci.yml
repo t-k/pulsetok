@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  native-and-python:
+    name: Native C11 & Python (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-14
+          - macos-15-intel
+          - windows-2022
+          - windows-11-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release version & CHANGELOG consistency
+        run: python tools/check_release_version.py
+
+      - name: Build & run C11 unit tests via CMake
+        run: |
+          cmake -S . -B build/cmake -DCMAKE_BUILD_TYPE=Release -DPULSETOK_BUILD_TESTS=ON
+          cmake --build build/cmake --config Release --parallel 4
+          ctest --test-dir build/cmake -C Release --output-on-failure
+
+      - name: Build & verify SQLite-style single-file C11 amalgamation
+        if: runner.os != 'Windows'
+        run: python tools/make_amalgamation.py --out-dir build/amalgamation --verify
+
+      - name: Build sdist & wheel, validate metadata, and run smoke tests
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --wheel --outdir dist
+          twine check --strict dist/*
+          WHEEL_PATH="$(python -c 'import glob; print(sorted(glob.glob("dist/*.whl"))[0])')"
+          python -m pip install "$WHEEL_PATH"
+          python -c '
+          import pulsetok as tiktoken
+          from pulsetok import Tokenizer
+          enc = tiktoken.Encoding(
+              "ci_mini",
+              pat_str=tiktoken._CL100K_PAT_STR,
+              mergeable_ranks={bytes([i]): i for i in range(256)},
+              special_tokens={"<|eot|>": 256},
+              explicit_n_vocab=257,
+          )
+          assert enc.encode("hello<|eot|>", allowed_special="all")[-1] == 256
+          tok = Tokenizer.from_str(
+              "{\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"hello\":1,\"##s\":2}},"
+              "\"normalizer\":{\"type\":\"Lowercase\"},\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},"
+              "\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":true}}"
+          )
+          assert tok.encode("HELLOS") == [1, 2]
+          assert tok.decode([1, 2]) == "hellos"
+          '
+
+  sanitizers-and-formal-gates:
+    name: Sanitizers, Unicode Audit, Z3 SMT & Differential Oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang, Z3, and CBMC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang z3 cbmc
+
+      - name: Set up Python
+        uses: actions/setup-python@v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Run Make C11 `-Werror` build & unit suite
+        run: make CC=clang test
+
+      - name: Run ASan + UBSan C11 test suite
+        run: |
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+            -Inative/runtime -Inative/include -Inative/generated -Inative/src \
+            native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c \
+            native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c \
+            native/src/ptok_hf_json.c native/src/ptok_bpe.c test/test_main.c \
+            -pthread -o build/test_main_asan
+          ./build/test_main_asan
+
+      - name: Run TSan multi-threaded C11 test suite
+        run: |
+          clang -std=c11 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror \
+            -Inative/runtime -Inative/include -Inative/generated -Inative/src \
+            native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c \
+            native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c \
+            native/src/ptok_hf_json.c native/src/ptok_bpe.c test/test_main.c \
+            -pthread -o build/test_main_tsan
+          ./build/test_main_tsan
+
+      - name: Verify Z3 `QF_BV` SIMD & bit-vector equivalence proofs
+        run: z3 -smt2 verification/smt/verify_simd_equiv.smt2
+
+      - name: Run 1,112,064-scalar Unicode audit & 16,913-case differential oracle
+        run: |
+          python -m pip install --upgrade pip tiktoken==0.14.0 tokenizers==0.23.3 regex
+          python tools/gen_ucat_table.py --verify
+          python tools/gen_unorm_table.py --verify
+          python tools/diff_oracle.py

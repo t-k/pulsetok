@@ -1,0 +1,17 @@
+normalizer	content	chunk_bytes	separator	cache	api
+uncased	ascii_lower	le8	space	warm	list
+uncased	ascii_lower	le8	space	cold	list
+uncased	ascii_mixed_case	9to16	punct	warm	list
+uncased	cjk	one_char	none	warm	list
+cased	latin_accent	le8	space	warm	list
+uncased	ascii_lower	17to32	space	warm	list
+uncased	ascii_lower	gt128	space	cold	list
+uncased	digits	9to16	space	after_clear	count
+sequence_out_of_order	ascii_lower	le8	space	warm	list
+uncased	ascii_lower	le8	newline_tab	warm	parallel
+uncased	control_char	le8	space	warm	list
+uncased	ascii_lower	le8	space	warm	special_aware
+lower_only	cjk	one_char	none	warm	list
+strip_only	latin_accent	9to16	punct	warm	list
+uncased	hangul	le8	space	cold	list
+uncased	emoji	le8	space	warm	list

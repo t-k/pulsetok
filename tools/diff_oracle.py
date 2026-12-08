@@ -2034,6 +2034,139 @@ def verify_hf_model_inference() -> int:
     return checks
 
 
+def verify_bert_chunked_path() -> int:
+    """Check the chunk-by-chunk BERT encoder and its raw-text cache against HuggingFace `tokenizers`.
+
+    Rows come from `verification/pict/bert_chunked_path.tsv`. Each row fixes a normalizer, what the chunks contain,
+    how long they are, what separates them, the cache state, and the entry point.
+    """
+    import json
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    def bert_normalizer(clean: bool, chinese: bool, strip: bool | None, lower: bool) -> dict[str, object]:
+        return {
+            "type": "BertNormalizer",
+            "clean_text": clean,
+            "handle_chinese_chars": chinese,
+            "strip_accents": strip,
+            "lowercase": lower,
+        }
+
+    normalizers: dict[str, dict[str, object]] = {
+        "uncased": bert_normalizer(True, True, None, True),
+        "cased": bert_normalizer(True, True, False, False),
+        "lower_only": bert_normalizer(False, False, False, True),
+        "strip_only": bert_normalizer(True, False, True, False),
+        # Steps outside BertNormalizer order: pulsetok must not split such text into chunks.
+        "sequence_out_of_order": {
+            "type": "Sequence",
+            "normalizers": [{"type": "NFD"}, {"type": "Lowercase"}, {"type": "StripAccents"}],
+        },
+    }
+    contents = {
+        "ascii_lower": "unaffablethequickbrownzz",
+        "ascii_mixed_case": "UnAffAbleTheQuickZZ",
+        "digits": "9019283746",
+        "latin_accent": "éÉàİßé",
+        "cjk": "中文豈",
+        "hangul": "한글",
+        "emoji": "\U0001f680✨",
+        "control_char": "a\x01b\x7fc\x0bd",
+    }
+    byte_ranges = {
+        "one_char": (1, 4),
+        "le8": (2, 8),
+        "9to16": (9, 16),
+        "17to32": (17, 32),
+        "33to128": (33, 128),
+        "gt128": (129, 160),
+    }
+    separators = {"space": " ", "punct": ",", "newline_tab": "\n\t", "none": ""}
+
+    words = ["un", "##aff", "##able", "the", "quick", "##ick", "brown", "ab", "##cd", "A", "##B", "Un", "##Aff"]
+    words += [chr(c) for c in range(ord("a"), ord("z") + 1)] + ["##" + chr(c) for c in range(ord("a"), ord("z") + 1)]
+    words += [str(d) for d in range(10)] + ["##" + str(d) for d in range(10)] + ["90", "##19"]
+    words += ["é", "##é", "É", "à", "ß", "##ß", "##̇", "##́", "é"]
+    words += ["中", "文", "豈", "한", "##글", "\U0001f680", ",", "!", "."]
+    vocab = {"[UNK]": 0}
+    for w in words:
+        vocab.setdefault(w, len(vocab))
+
+    def make_chunk(unit: str, lo: int, hi: int, shift: int) -> str:
+        """Cycle through `unit`, starting `shift` characters in, until the chunk is `lo`..`hi` bytes long."""
+        if lo == 1:
+            return unit[shift % len(unit)]
+        out = ""
+        i = shift
+        while len(out.encode("utf-8")) < lo:
+            nxt = unit[i % len(unit)]
+            if len((out + nxt).encode("utf-8")) > hi:
+                break
+            out += nxt
+            i += 1
+        return out
+
+    checks = 0
+    with (ROOT / "verification" / "pict" / "bert_chunked_path.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "bert_chunked_path.tsv is empty"
+    for row in rows:
+        spec = {
+            "version": "1.0",
+            "truncation": None,
+            "padding": None,
+            "added_tokens": [{
+                "id": 0, "content": "[UNK]", "single_word": False, "lstrip": False, "rstrip": False,
+                "normalized": False, "special": True,
+            }],
+            "normalizer": normalizers[row["normalizer"]],
+            "pre_tokenizer": {"type": "BertPreTokenizer"},
+            "post_processor": None,
+            "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": False},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": vocab,
+            },
+        }
+        js = json.dumps(spec)
+        hf = HFTokenizer.from_str(js)
+        ours = pt.Tokenizer.from_str(js)
+        core = ours._core
+        lo, hi = byte_ranges[row["chunk_bytes"]]
+        unit = contents[row["content"]]
+        sep = separators[row["separator"]]
+        line = sep.join(make_chunk(unit, lo, hi, shift) for shift in range(4)) + " "
+        # The parallel entry point only splits inputs of at least 64 KiB.
+        text = line * (70000 // len(line.encode("utf-8")) + 1) if row["api"] == "parallel" else line * 3
+        want = hf.encode(text, add_special_tokens=False).ids
+
+        if row["cache"] != "cold":
+            assert core.encode_ordinary(text) == want, f"first encode mismatch for {row}"
+            checks += 1
+        if row["cache"] == "after_clear":
+            core.encode_ordinary_cold("a b")
+        if row["api"] == "list":
+            got = core.encode_ordinary(text)
+        elif row["api"] == "count":
+            got = want if core.encode_to_buffer(text) == len(want) else None
+        elif row["api"] == "special_aware":
+            got = ours.encode(text)
+        else:
+            got = core.encode_ordinary_parallel(text, 4)
+        assert got == want, f"token mismatch for {row}"
+        assert core.encode_ordinary(text) == want, f"encode after {row['api']} mismatch for {row}"
+        checks += 2
+    print(f"[diff-oracle] BERT chunked path (PICT {len(rows)} rows): {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2048,6 +2181,7 @@ def main() -> int:
     p4_cnt = verify_phase4_hf_and_dropin_oracle()
     total += p4_cnt
     total += verify_hf_model_inference()
+    total += verify_bert_chunked_path()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

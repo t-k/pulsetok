@@ -1,0 +1,7 @@
+# Chunk-by-chunk BERT encoding through the raw-text cache, compared with HuggingFace `tokenizers`
+normalizer: uncased, cased, lower_only, strip_only, sequence_out_of_order
+content: ascii_lower, ascii_mixed_case, digits, latin_accent, cjk, hangul, emoji, control_char
+chunk_bytes: one_char, le8, 9to16, 17to32, 33to128, gt128
+separator: space, punct, newline_tab, none
+cache: cold, warm, after_clear
+api: list, count, special_aware, parallel

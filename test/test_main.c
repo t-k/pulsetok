@@ -2651,12 +2651,26 @@ static void test_bert_chunked_path_matches_general_path(void) {
         assert(memcmp(got, want, want_n * sizeof(uint32_t)) == 0);
       }
 
-      /* A buffer that is one token short reports the same outcome on both paths. */
-      if (want_n > 0U) {
-        size_t short_want = 0U, short_got = 0U;
-        ptok_status_t st_want = ptok_encode_ordinary(v, text, n, want, want_n - 1U, &short_want);
-        ptok_status_t st_got = ptok_encode_ordinary_reuse(enc, text, n, got, want_n - 1U, &short_got);
-        assert(st_want == st_got && short_want == short_got);
+      /* Counting without a buffer, and every buffer size around the point where the encoder
+         stops writing without per-token bounds checks, give the outcome of the general path:
+         the same status and count, and the same tokens whenever the buffer is large enough. */
+      size_t count_only = 0U;
+      ptok_status_t st_count = ptok_encode_ordinary_reuse(enc, text, n, NULL, 0U, &count_only);
+      assert(count_only == want_n);
+      assert(st_count == (want_n == 0U ? PTOK_OK : PTOK_ERR_BUFFER_TOO_SMALL));
+      if ((t % 5U) == 0U || t >= (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS) {
+        for (size_t cap = want_n > 0U ? want_n - 1U : 0U; cap <= n + 12U && cap <= (size_t)MAX_TOKS; cap++) {
+          size_t cap_want = 0U, cap_got = 0U;
+          ptok_status_t st_want = ptok_encode_ordinary(v, text, n, want, cap, &cap_want);
+          memset(got, 0xA5, sizeof(got));
+          ptok_status_t st_got = ptok_encode_ordinary_reuse(enc, text, n, got, cap, &cap_got);
+          assert(st_want == st_got && cap_want == cap_got);
+          if (st_want == PTOK_OK) {
+            assert(memcmp(got, want, cap_want * sizeof(uint32_t)) == 0);
+          }
+          /* Nothing is written past the end of the buffer. */
+          assert(cap >= (size_t)MAX_TOKS || got[cap] == 0xA5A5A5A5U);
+        }
         assert(ptok_encode_ordinary(v, text, n, want, (size_t)MAX_TOKS, &want_n) == PTOK_OK);
       }
     }

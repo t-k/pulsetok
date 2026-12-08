@@ -213,6 +213,12 @@ static void test_vocab_files_presets_and_corruption(void) {
   assert(ptok_encode_single_token(vm, p01, 2U, &t2) == PTOK_OK && t2 == 305U);
   /* 3-byte lookup on vocab with `pair2_to_rank != NULL` exercises non-2B hash fallback */
   assert(ptok_encode_single_token(vm, (const uint8_t *)"abc", 3U, &t2) == PTOK_ERR_INVALID_TOKEN_ID);
+  uint32_t dense_toks[3];
+  size_t dense_count = 0U;
+  assert(ptok_encode_ordinary(vm, p01, sizeof(p01), dense_toks, 3U, &dense_count) == PTOK_OK);
+  assert(dense_count == 1U && dense_toks[0] == 305U);
+  assert(ptok_encode_ordinary(vm, (const uint8_t *)"abc", 3U, dense_toks, 3U, &dense_count) == PTOK_OK);
+  assert(dense_count == 3U && dense_toks[0] == 'a' && dense_toks[1] == 'b' && dense_toks[2] == 'c');
   ptok_vocab_free(vm);
 
   /* Minimal 256-token image (`max_token_id == 255`, `n_mergeable == 256`) round-trips cleanly */

@@ -255,6 +255,9 @@ static inline size_t ptok_online_cpus(void) {
 static inline void ptok_cpu_relax(void) {
   YieldProcessor();
 }
+static inline void ptok_thread_yield(void) {
+  Sleep(0);
+}
 
 static inline wchar_t *ptok_utf8_to_wide_alloc(const char *s) {
   if (s == NULL) {
@@ -335,6 +338,7 @@ static inline void ptok_munmap_readonly(void *addr, size_t len) {
 #else /* POSIX (macOS, Linux glibc/musl, BSD) */
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -390,6 +394,9 @@ static inline void ptok_cpu_relax(void) {
 #elif defined(__x86_64__)
   __asm__ volatile("pause" ::: "memory");
 #endif
+}
+static inline void ptok_thread_yield(void) {
+  (void)sched_yield();
 }
 
 static inline FILE *ptok_fopen_utf8(const char *path, const char *mode) {

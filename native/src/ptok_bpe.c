@@ -2810,6 +2810,7 @@ typedef struct ptok_pool_slot {
 struct ptok_thread_pool {
   const ptok_vocab_t *vocab;
   int64_t owner_pid;
+  size_t online_cpus;
   size_t n_spawned;
   ptok_thread_t tids[PTOK_MAX_PAR_WORKERS];
   ptok_pool_slot_t slots[PTOK_MAX_PAR_WORKERS];
@@ -3034,6 +3035,7 @@ static ptok_thread_pool_t *pool_create(const ptok_vocab_t *vocab) {
   }
   pool->vocab = vocab;
   pool->owner_pid = ptok_getpid();
+  pool->online_cpus = ptok_online_cpus();
   pool->slots[0].pool = pool;
   pool->slots[0].slot_idx = 0U;
   if (ptok_encoder_create(vocab, &pool->slots[0].enc) != PTOK_OK) {
@@ -3102,8 +3104,16 @@ static void pool_dispatch_and_wait(ptok_thread_pool_t *pool, size_t n_active) {
 
   pool_execute_slot(&pool->slots[0]);
 
+  /* Give runnable workers CPU time when there are more workers than available CPUs. */
+  bool oversubscribed = pool->n_spawned >= pool->online_cpus;
+  unsigned spins = 0U;
   while (ptok_atomic_u32_load_acq(&pool->atomic_pending) > 0U) {
-    ptok_cpu_relax();
+    if (oversubscribed && ++spins == 64U) {
+      ptok_thread_yield();
+      spins = 0U;
+    } else {
+      ptok_cpu_relax();
+    }
   }
   ptok_atomic_u32_store_rel(&pool->in_dispatch, 0U);
 }
@@ -3119,9 +3129,7 @@ static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
     return;
   }
   for (size_t s = 0U; s <= pool->n_spawned; s++) {
-    free(pool->slots[s].cached_chunk);
-    pool->slots[s].cached_chunk = NULL;
-    pool->slots[s].cached_chunk_cap = 0U;
+    /* Invalidate the result and retain the allocated key buffer for the next dispatch. */
     pool->slots[s].cached_chunk_len = 0U;
     if (pool->slots[s].enc != NULL) {
       ptok_encoder_clear_cache(pool->slots[s].enc);

@@ -4,9 +4,9 @@
 
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
-- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 17,136 differential checks.
-- **Fast**: on the measured inputs, 5 to 14 times the single-thread throughput of `tiktoken` and 8 to 15 times that of Hugging Face `tokenizers` for BERT and CLIP vocabularies. See [Performance](#performance).
-- **Small and portable**: one native library of about 320 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
+- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 23,229 differential checks.
+- **Fast**: on English documentation and source code, 12 to 26 times the single-thread throughput of `tiktoken` and 2.7 to 4 times that of the fastest other engine measured; on BERT WordPiece, faster than every other engine measured. Japanese text with the OpenAI encodings is an exception. See [Performance](#performance).
+- **Small and portable**: one native library of about 320 to 340 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).
 
 ## Installation
@@ -51,13 +51,19 @@ text = tok.decode(ids)
 with_special = tok.encode("a sentence", add_special_tokens=True)  # adds [CLS] and [SEP]
 ```
 
-`Tokenizer.encode` does not add special tokens unless you pass `add_special_tokens=True`. For code written against other libraries, `tok.as_hf()` returns an object with the Hugging Face `tokenizers` call style (`encode(text).ids`, `.tokens`), and `tok.as_tiktoken()` returns a `tiktoken`-style `Encoding`.
+`Tokenizer.encode` does not add special tokens unless you pass `add_special_tokens=True`. For code written against other libraries, `tok.as_hf()` returns an object with the Hugging Face `tokenizers` call style and defaults (`encode(text).ids`, `.tokens`, and a `decode` that skips special tokens), and `tok.as_tiktoken()` returns a `tiktoken`-style `Encoding`.
 
 ## Supported tokenizers
 
 ### OpenAI encodings
 
-`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, and `o200k_harmony`, with `get_encoding`, `encoding_for_model`, `encoding_name_for_model`, and `list_encoding_names`. Custom encodings built with `Encoding(name, pat_str=..., mergeable_ranks=..., special_tokens=...)` are supported, as are `allowed_special` and `disallowed_special`.
+`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, and `o200k_harmony`, with `get_encoding`, `encoding_for_model`, `encoding_name_for_model`, and `list_encoding_names`. Custom encodings built with `Encoding(name, pat_str=..., mergeable_ranks=..., special_tokens=...)` are supported, as are `allowed_special` and `disallowed_special`. `Encoding` objects can be pickled and passed to process pools.
+
+Differences from `tiktoken`:
+
+- `pat_str` must be one of the official patterns (`r50k_base`/`p50k_base`, `cl100k_base`, or `o200k_base`). Other regular expressions raise `ValueError`.
+- A custom `Encoding` whose special tokens include one that is a prefix of another (such as `"a"` and `"ab"`) raises `ValueError`. `tiktoken` chooses between such tokens by hash order, so the same IDs cannot be guaranteed.
+- `encode_with_unstable` and the `tiktoken.core` module are not provided.
 
 ### Hugging Face `tokenizer.json`
 
@@ -91,42 +97,40 @@ The loader also supports these components:
 Other differences from Hugging Face `tokenizers`:
 
 - Added tokens with `single_word`, `lstrip`, or `rstrip` are refused.
+- A file is refused when an added token's `id` differs from the ID `tokenizers` assigns it, which is the token's vocabulary ID or the next ID after the vocabulary, or when `ByteLevel` appears only in the pre-tokenizer or only in the decoder. `tokenizers` gives such files other IDs or text than they state.
 - `truncation` and `padding` settings in `tokenizer.json` are not applied. `pulsetok` returns token IDs only, without attention masks, type IDs, or offsets.
 - Use `tiktoken.get_encoding("gpt2")` for GPT-2 token IDs.
 
 ## Performance
 
-All numbers are throughput in MiB/s on Apple Silicon, where higher is better. Each input is one string of about 1 MiB made by repeating a short paragraph, so ordinary text with more distinct words will tokenize more slowly in every engine. Before a row is timed, the benchmark checks that the token IDs are identical across engines.
+All numbers are single-thread throughput in MiB/s on an Apple M5 Max, where higher is better, with Python `list[int]` output. Before a row is timed, the benchmark checks that every engine returns the same token IDs. [BENCHMARKS.md](https://github.com/t-k/pulsetok/blob/main/BENCHMARKS.md) has every table, the engine versions, and how to run the benchmark yourself.
 
-### OpenAI encodings, one thread, Python
+### Real documents
 
-Each engine returns a Python `list[int]`. Engines with a cache start every call with the cache empty.
+These inputs do not repeat: a Japanese novel (936 KiB), English documentation from the CPython tutorial (160 KiB), and CPython source code (385 KiB). Each document is encoded in one call with caches cleared first.
 
-| Encoding | Input | `tiktoken` | Fastest other engine | **`pulsetok`** |
+| Tokenizer | Input | Reference | Fastest other engine | **`pulsetok`** |
 | --- | --- | ---: | ---: | ---: |
-| `cl100k_base` | English prose | 32.5 | 277.9 (Quicktok) | **434.2** |
-| `cl100k_base` | Source code | 20.8 | 141.3 (Quicktok) | **148.0** |
-| `cl100k_base` | Japanese, ASCII, and emoji | 34.8 | 200.0 (splintr-rs) | **502.1** |
-| `o200k_base` | English prose | 52.0 | 279.7 (Quicktok) | **427.8** |
-| `o200k_base` | Source code | 30.7 | 133.2 (Quicktok) | **152.1** |
-| `o200k_base` | Japanese, ASCII, and emoji | 38.5 | 212.7 (splintr-rs) | **494.6** |
+| `cl100k_base` | English documentation | 27.3 (`tiktoken`) | 190.4 (Quicktok) | **509.9** |
+| `cl100k_base` | Source code | 26.7 (`tiktoken`) | 187.4 (Quicktok) | **696.3** |
+| `cl100k_base` | Japanese novel | 23.4 (`tiktoken`) | 93.2 (Quicktok) | 29.2 |
+| `o200k_base` | English documentation | 40.1 (`tiktoken`) | 165.3 (Quicktok) | **485.2** |
+| `o200k_base` | Source code | 39.8 (`tiktoken`) | 175.6 (Quicktok) | **709.5** |
+| `o200k_base` | Japanese novel | 23.2 (`tiktoken`) | 86.3 (Quicktok) | 23.1 |
+| `bert-base-uncased` | English documentation | 5.8 (`tokenizers`) | 200.2 (tokie) | **233.0** |
+| `bert-base-uncased` | Source code | 5.8 (`tokenizers`) | 181.8 (tokie) | **252.4** |
+| `bert-base-uncased` | Japanese novel | 5.1 (`tokenizers`) | 101.2 (tokie) | **103.5** |
 
-The other engines measured are Gigatoken, Quicktok, splintr-rs, rs-bpe, TokenDagger, and Hugging Face `tokenizers`.
+`pulsetok` is not fast on Japanese text with the OpenAI encodings. Japanese sentences have no spaces, so the pre-tokenizer produces long pieces, and `pulsetok`'s merge loop for long non-ASCII pieces runs at about the speed of `tiktoken`'s. Quicktok and splintr-rs are 3 to 9 times faster there.
 
-### BERT WordPiece and CLIP BPE
+When the same documents are split into short texts at blank lines and encoded one call at a time, `pulsetok` is the fastest measured engine for English, code, and BERT Japanese, by 1.2 to 1.8 times. Chat prompts with special tokens encode at 83.6 MiB/s for Qwen2.5 (`tokenizers`: 7.4) and 21.7 MiB/s for TinyLlama (`tokenizers`: 8.1).
 
-These rows use the published `tokenizer.json` of `bert-base-uncased` and `clip-vit-base-patch32`, measured on an Apple M5 Max. `pulsetok` clears its caches before every call. Hugging Face `tokenizers` is the only other engine measured here.
+### Other engines measured
 
-| Tokenizer | Input | HF `tokenizers` (Python) | **`pulsetok` (Python)** | **`pulsetok` (C, 1 thread)** | **`pulsetok` (C, 8 threads)** |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `bert-base-uncased` | English prose | 5.2 | **42.6** (8.1x) | **72.1** | **430.0** |
-| `bert-base-uncased` | Japanese and emoji | 4.5 | **50.9** (11.3x) | **65.2** | **409.4** |
-| `clip-vit-base-patch32` | English prose | 3.4 | **51.7** (15.3x) | **89.2** | 88.8 |
-| `clip-vit-base-patch32` | Japanese and emoji | 4.1 | **58.0** (14.3x) | **80.5** | 80.8 |
+- OpenAI encodings: `tiktoken`, Quicktok, splintr-rs, Gigatoken, rs-bpe, TokenDagger, and Hugging Face `tokenizers`.
+- BERT WordPiece: Hugging Face `tokenizers`, tokie, kitoken, TensorFlow Text `FastBertTokenizer`, and BlingFire. On the repeated-text inputs in BENCHMARKS.md, `pulsetok` is the fastest of these on every input.
 
-The ratios compare the two Python columns. CLIP text is not split across threads, so eight threads give no speedup. `pulsetok` does not load the published CLIP file (see [Limitations](#limitations)), so the benchmark clears the `normalized` flag of `<|startoftext|>` for `pulsetok` and checks that its token IDs equal those of `tokenizers` reading the unmodified file.
-
-[BENCHMARKS.md](https://github.com/t-k/pulsetok/blob/main/BENCHMARKS.md) has the full tables: binary size, load time, warm-cache and multi-thread encoding, decoding, and other Hugging Face models. To run the benchmark on a GitHub-hosted Apple Silicon runner, open [Actions → Benchmark](https://github.com/t-k/pulsetok/actions/workflows/benchmark.yml) and select **Run workflow**.
+To run the benchmark on GitHub-hosted runners, open [Actions → Benchmark](https://github.com/t-k/pulsetok/actions/workflows/benchmark.yml) and select **Run workflow**. It has a macOS arm64 job and a Linux x86-64 job.
 
 ## Using the C library
 

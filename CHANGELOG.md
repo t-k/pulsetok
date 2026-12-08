@@ -7,18 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
+This release fixes several cases where `pulsetok` returned token IDs or text different from Hugging Face `tokenizers`, and refuses some `tokenizer.json` files that it used to accept with different results.
+
 ### Fixed
 
-- `tokenizer.json` files whose `model` has no `type`, such as `bert-base-uncased` and `bert-base-multilingual-cased`, now load as WordPiece. They were read as BPE and produced character-level token IDs. A map vocabulary without `type` that Hugging Face `tokenizers` would not read as BPE or WordPiece is now refused.
-
-### Added
-
-- Benchmark rows for the published `bert-base-uncased` and `clip-vit-base-patch32` tokenizers, in `make bench` and the benchmark workflow summary, with `kitoken`, `tokie`, TensorFlow Text `FastBertTokenizer`, and BlingFire measured next to Hugging Face `tokenizers`.
+- A `Prepend` normalizer now applies to every segment that a special token or a non-normalized added token splits off, and ByteLevel `add_prefix_space` and Metaspace `prepend_scheme: always` to every pre-tokenizer split, as in Hugging Face `tokenizers`. They used to apply only at the start of the input, so Llama 2 style files such as TinyLlama gave different IDs after `<s>` and `</s>` (for example `"<s>Hello"` gave `[1, 10994]` instead of `[1, 15043]`). Metaspace `prepend_scheme: first` still applies only at the start of the input.
+- `Tokenizer.id_to_token` returns the vocabulary spelling `<0xXX>` for byte-fallback tokens instead of the decoded byte, so it round-trips through `token_to_id`.
+- `decoder: null`, or no decoder, now joins token strings with one space as Hugging Face does, instead of concatenating them.
+- A `WordPiece` decoder with an empty prefix no longer inserts spaces between tokens.
+- `tokenizer.json` files whose `model` has no `type`, such as `bert-base-uncased` and `bert-base-multilingual-cased`, now load as WordPiece. They were read as BPE and produced character-level token IDs. A map vocabulary without `type` that Hugging Face would not read as BPE or WordPiece is refused.
+- The PAL verification gate (`scripts/verify-pal.sh`) reported success and wrote its success cache when F\* or PAL failed. Failures now fail the gate, stamps from the old gate are not reused, and `make verify-gates` tests this in CI.
 
 ### Changed
 
-- BERT WordPiece encoding with an encoder (the Python package and `ptok_encode_ordinary_reuse`) is about 10 to 20 times faster. Text is split at ASCII whitespace, ASCII punctuation, and ideographs, and the tokens of each chunk are cached by its raw bytes, so normalization runs once per distinct chunk. Token IDs are unchanged. Each encoder for a BERT model reserves a 4 MiB cache that is touched only as it fills.
-- Rewrote the README for users: installation, quickstart, the tokenizers checked against published files, and known limitations. The full benchmark tables moved to `BENCHMARKS.md`.
+- **Breaking:** `as_hf().decode()` and `as_hf().decode_batch()` default to `skip_special_tokens=True`, the default of `tokenizers.Tokenizer`. `Tokenizer.decode` keeps its own default.
+- **Breaking:** `tokenizer.json` files are refused when an added token's `id` differs from the ID Hugging Face assigns it (its vocabulary ID, or the next ID after the vocabulary), or when ByteLevel appears only in the pre-tokenizer or only in the decoder. Hugging Face gives such files different IDs or text than `pulsetok` did. All published tokenizers listed in the README load as before.
+- **Breaking:** a custom `Encoding` whose special tokens include one that is a prefix of another is refused. `tiktoken` chooses between such tokens by hash order, so the same IDs cannot be guaranteed.
+- BERT WordPiece encoding with an encoder (the Python package and `ptok_encode_ordinary_reuse`) is about 10 to 20 times faster on repeated text. On the benchmark's real documents, `bert-base-uncased` now encodes at 103 to 252 MiB/s from Python on an Apple M5 Max, against 5 to 6 MiB/s for `tokenizers` and 101 to 200 MiB/s for `tokie`. Text is split at ASCII whitespace, ASCII punctuation, and ideographs, and the tokens of each chunk are cached by its raw bytes. A chunk that misses the cache is normalized code point by code point through a per-encoder table instead of the general path. Each encoder for a BERT model reserves a 4 MiB cache and, after its first non-ASCII chunk, a 384 KiB table; both are touched only as they fill.
+- Cached `.ptok` files use a new name, so images written by 0.2.x are rebuilt.
+- Rewrote the README for users and moved the full benchmark tables to `BENCHMARKS.md`.
+
+### Added
+
+- `Encoding` and `Tokenizer` support `pickle` and `copy.deepcopy`, so they can be passed to process pools. A standard encoding is stored by name; other objects store their compiled `.ptok` image.
+- Benchmarks for published `bert-base-uncased` and `clip-vit-base-patch32` files with `kitoken`, `tokie`, TensorFlow Text `FastBertTokenizer`, and BlingFire, and a section with non-repeating documents (a Japanese novel, English documentation, source code), short texts, and chat prompts with special tokens.
+- `make bench` runs on Linux, and the Benchmark workflow has a Linux x86-64 job.
 
 ## [0.2.2] - 2026-12-08
 

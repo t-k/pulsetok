@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - repo-checkout fallback when `build/` i
         else:
             raise
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 # Part of every cached `.ptok` file name. Raise it whenever loading the same source can give a different
 # image or be rejected, so that images written by an earlier version are not reused.
 _PTOK_CACHE_TAG = "v3r4"

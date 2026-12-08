@@ -1,0 +1,1 @@
+{"model":{"type":"WordPiece","unk_token":"[UNK]","vocab":{"[UNK]":0,"cat":1,"##s":2}},"normalizer":{"type":"Lowercase"},"pre_tokenizer":{"type":"BertPreTokenizer"},"decoder":{"type":"WordPiece","prefix":"##","cleanup":true}}

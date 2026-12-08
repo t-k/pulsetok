@@ -146,6 +146,12 @@ jobs:
             -pthread -o build/test_main_tsan
           ./build/test_main_tsan
 
+      - name: Fuzz vocabulary loaders with libFuzzer, ASan and UBSan
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: make fuzz-smoke FUZZ_CC=clang
+
       - name: Verify Z3 `QF_BV` SIMD & bit-vector equivalence proofs
         run: make verify-smt
 

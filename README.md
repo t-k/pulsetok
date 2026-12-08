@@ -165,6 +165,7 @@ To run the eight-engine benchmark on a GitHub-hosted Apple Silicon runner, open 
 ```sh
 make build           # Builds test_main, ptok_cli, and libpulsetok.{dylib,so} (-std=c11 -O3 -flto -Wall -Wextra -Werror)
 make test            # Runs C11 unit, PTOK v1/v2/v3 tamper, WordPiece/CLIP/Unorm, and 16-thread parallel tests
+make fuzz-smoke      # Uses Clang/libFuzzer with ASan and UBSan to exercise the vocabulary loaders
 make diff-test       # Runs 16,913 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + drop-in package
 make bench           # Runs 8-engine head-to-head benchmark (saves build/bench_results.json)
 make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 25 PAL kernels, 21 CBMC proofs, unit, and diff tests

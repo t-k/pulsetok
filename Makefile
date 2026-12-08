@@ -19,6 +19,9 @@ endif
 
 CFLAGS ?= -std=c11 -O3 -flto -Wall -Wextra -Werror
 CPPFLAGS ?= -Inative/runtime -Inative/include -Inative/generated -Inative/src
+FUZZ_CC ?= clang
+FUZZ_RUNS ?= 2000
+FUZZ_SECONDS ?= 25
 
 GEN_SRCS := native/generated/PtokWire.c
 CORE_SRCS := native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c
@@ -26,7 +29,7 @@ LIB_SRCS := $(GEN_SRCS) $(CORE_SRCS)
 LIB_HEADERS := $(wildcard native/include/*.h native/runtime/*.h native/generated/*.h native/src/*.h)
 SHLIB_TARGET := build/libpulsetok.$(SHLIB_EXT)
 
-.PHONY: all build test diff-test bench verify-ucat verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean
+.PHONY: all build test diff-test bench fuzz-smoke verify-ucat verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean
 
 all: build
 
@@ -52,6 +55,15 @@ diff-test: build/ptok_cli $(SHLIB_TARGET)
 
 bench: build/ptok_cli $(SHLIB_TARGET)
 	sh scripts/run-bench.sh
+
+build/fuzz_vocab: $(LIB_SRCS) $(LIB_HEADERS) test/fuzz_vocab.c
+	@mkdir -p build
+	$(FUZZ_CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer \
+	  -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all \
+	  $(CPPFLAGS) $(LIB_SRCS) test/fuzz_vocab.c $(LDFLAGS_PLAT) -o $@
+
+fuzz-smoke: build/fuzz_vocab build/ptok_cli
+	sh scripts/run-fuzz-smoke.sh "$(FUZZ_RUNS)" "$(FUZZ_SECONDS)"
 
 verify-ucat:
 	sh scripts/verify-ucat.sh

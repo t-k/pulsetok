@@ -975,6 +975,50 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
     assert(par_n == ref_n);
     assert(memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
   }
+  {
+    /* Reuse the same encoder across different addresses, in-place edits, and worker counts. */
+    enum { SAME_BYTES, EDIT_BYTES, SHORTER };
+    enum { FULL, COUNT_ONLY, TOO_SMALL };
+    enum { WARM, CLEARED, FEWER_WORKERS };
+    const unsigned cases[][3] = {
+      {SAME_BYTES, FULL, WARM}, {EDIT_BYTES, FULL, WARM},
+      {SAME_BYTES, TOO_SMALL, WARM}, {SAME_BYTES, COUNT_ONLY, CLEARED},
+      {SHORTER, FULL, FEWER_WORKERS}, {EDIT_BYTES, TOO_SMALL, CLEARED},
+      {SHORTER, FULL, CLEARED}, {EDIT_BYTES, COUNT_ONLY, FEWER_WORKERS},
+      {SHORTER, COUNT_ONLY, WARM}, {SAME_BYTES, TOO_SMALL, FEWER_WORKERS},
+      {SHORTER, TOO_SMALL, WARM}
+    };
+    ptok_encoder_t *pooled = NULL;
+    uint8_t *copy = (uint8_t *)malloc(big_len);
+    assert(copy != NULL && ptok_encoder_create(v_cl, &pooled) == PTOK_OK);
+    for (size_t ci = 0U; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+      memcpy(copy, big_txt, big_len);
+      const uint8_t *first_text = cases[ci][0] == EDIT_BYTES ? copy : big_txt;
+      size_t cap = big_len + 64U;
+      assert(ptok_encode_ordinary_parallel_reuse(
+               pooled, first_text, big_len, 4U, par_toks, cap, &par_n) == PTOK_OK);
+      if (cases[ci][0] == EDIT_BYTES) {
+        copy[big_len - sl - 2U] ^= 1U;
+      }
+      size_t input_len = cases[ci][0] == SHORTER ? big_len - sl : big_len;
+      assert(ptok_encode_ordinary(v_cl, copy, input_len, ref_toks, cap, &ref_n) == PTOK_OK);
+      if (cases[ci][2] == CLEARED) {
+        ptok_encoder_clear_cache(pooled);
+      }
+      size_t workers = cases[ci][2] == FEWER_WORKERS ? 2U : 4U;
+      unsigned output = cases[ci][1];
+      cap = output == COUNT_ONLY ? 0U : (output == TOO_SMALL ? 1U : cap);
+      ptok_status_t expected = output == FULL ? PTOK_OK : PTOK_ERR_BUFFER_TOO_SMALL;
+      assert(ptok_encode_ordinary_parallel_reuse(
+               pooled, copy, input_len, workers, output == COUNT_ONLY ? NULL : par_toks, cap, &par_n) == expected);
+      assert(par_n == ref_n);
+      if (output == FULL) {
+        assert(memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+      }
+    }
+    ptok_encoder_free(pooled);
+    free(copy);
+  }
   /* Also verify Metaspace parallel chunking bit-exactness on `v_uni`! */
   assert(ptok_encode_ordinary(v_uni, big_txt, big_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
   assert(ptok_encode_ordinary_parallel(v_uni, big_txt, big_len, 8U, par_toks, big_len + 64U, &par_n) == PTOK_OK);

@@ -2598,6 +2598,7 @@ static size_t find_safe_parallel_split(
 
 #ifndef PTOK_CBMC
 #define PTOK_MAX_PAR_WORKERS 16U
+#define PTOK_MAX_CACHED_PAR_CHUNK (1024U * 1024U)
 
 typedef struct ptok_par_worker {
   const ptok_vocab_t *vocab;
@@ -2674,6 +2675,10 @@ typedef struct ptok_pool_slot {
   ptok_encoder_t *enc;
   uint32_t *toks;
   size_t toks_cap;
+  uint8_t *cached_chunk;
+  size_t cached_chunk_cap;
+  size_t cached_chunk_len;
+  bool cached_first_span;
   const uint8_t *chunk_ptr;
   size_t chunk_len;
   bool is_first_span;
@@ -2709,6 +2714,7 @@ static void pool_abandon_forked_child(ptok_thread_pool_t *pool) {
   for (size_t s = 0U; s <= pool->n_spawned; s++) {
     ptok_encoder_free(pool->slots[s].enc);
     free(pool->slots[s].toks);
+    free(pool->slots[s].cached_chunk);
   }
   free(pool);
 }
@@ -2772,6 +2778,15 @@ static void encoder_sync_after_fork(ptok_encoder_t *enc) {
 }
 
 static void pool_execute_slot(ptok_pool_slot_t *slot) {
+  if (!slot->is_single_piece_linear && slot->cached_chunk_len != 0U &&
+      slot->cached_chunk_len == slot->chunk_len &&
+      slot->cached_first_span == slot->is_first_span &&
+      memcmp(slot->cached_chunk, slot->chunk_ptr, slot->chunk_len) == 0) {
+    slot->status = PTOK_OK;
+    return;
+  }
+  /* A new job can overwrite the token buffer, including on failure. */
+  slot->cached_chunk_len = 0U;
   const ptok_vocab_t *vocab = slot->pool->vocab;
   size_t need_cap = slot->chunk_len + 64U;
   if (vocab->profile == PTOK_PROFILE_METASPACE_SPLIT && !slot->is_single_piece_linear) {
@@ -2827,6 +2842,20 @@ static void pool_execute_slot(ptok_pool_slot_t *slot) {
   }
   slot->n_toks = wp;
   slot->status = st;
+  if (st == PTOK_OK && wp <= slot->toks_cap &&
+      slot->chunk_len <= PTOK_MAX_CACHED_PAR_CHUNK) {
+    if (slot->chunk_len > slot->cached_chunk_cap) {
+      uint8_t *key = (uint8_t *)realloc(slot->cached_chunk, slot->chunk_len);
+      if (key == NULL) {
+        return;
+      }
+      slot->cached_chunk = key;
+      slot->cached_chunk_cap = slot->chunk_len;
+    }
+    memcpy(slot->cached_chunk, slot->chunk_ptr, slot->chunk_len);
+    slot->cached_chunk_len = slot->chunk_len;
+    slot->cached_first_span = slot->is_first_span;
+  }
 }
 
 static void *pool_worker_loop(void *arg) {
@@ -2968,6 +2997,10 @@ static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
     return;
   }
   for (size_t s = 0U; s <= pool->n_spawned; s++) {
+    free(pool->slots[s].cached_chunk);
+    pool->slots[s].cached_chunk = NULL;
+    pool->slots[s].cached_chunk_cap = 0U;
+    pool->slots[s].cached_chunk_len = 0U;
     if (pool->slots[s].enc != NULL) {
       ptok_encoder_clear_cache(pool->slots[s].enc);
     }
@@ -2994,6 +3027,7 @@ static void pool_destroy(ptok_thread_pool_t *pool) {
   for (size_t s = 0U; s <= n_bg; s++) {
     ptok_encoder_free(pool->slots[s].enc);
     free(pool->slots[s].toks);
+    free(pool->slots[s].cached_chunk);
   }
   ptok_cond_destroy(&pool->cv_work);
   ptok_mutex_destroy(&pool->mu);

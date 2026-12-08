@@ -48,7 +48,7 @@ if [ -d "$pulse_lib" ]; then
   inc_fstar="$inc_fstar --include $pulse_lib"
 fi
 
-cache=build/pal-proof
+cache=${PAL_PROOF_CACHE:-build/pal-proof}
 mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/run.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -70,7 +70,8 @@ verify_kernel_bg() {
 
   digest=$(
     {
-      printf 'pal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
+      # `gate=2`: stamps written before failures were propagated (gate 1) are not trusted.
+      printf 'gate=2\npal=%s\nfstar=%s\nlabel=%s\nfns=%s\n' "$PAL_ID" "$FSTAR_VER" "$label" "$fns"
       # shellcheck disable=SC2086
       "$cc_pre" -E -P $INC -DC2PULSE -DPTOK_SCALAR_SCANS "$src"
     } | sha256_stdin
@@ -92,9 +93,12 @@ verify_kernel_bg() {
   done
 
   t0=$(date +%s)
-  {
+  # `set -e` does not apply inside a command list tested by `&&` or `||`, so every step checks
+  # its own exit status and leaves the subshell with it.
+  status=0
+  (
     # shellcheck disable=SC2086
-    "$pal" -q --portable $INC -DC2PULSE -DPTOK_SCALAR_SCANS $only_args "$src" -o "$out"
+    "$pal" -q --portable $INC -DC2PULSE -DPTOK_SCALAR_SCANS $only_args "$src" -o "$out" || exit $?
     for fn in "$@"; do
       verified=0
       for fst in "$out/Func_${fn}.fst" "$out/FuncImpl_${fn}.fst"; do
@@ -102,7 +106,7 @@ verify_kernel_bg() {
           # shellcheck disable=SC2086
           "$fstar" --report_assumes error --z3rlimit 40 --warn_error -241-247-271-288 \
             $inc_fstar --include "$out" \
-            --cache_checked_modules --cache_dir "$mod_cache" "$fst"
+            --cache_checked_modules --cache_dir "$mod_cache" "$fst" || exit $?
           verified=1
         fi
       done
@@ -111,7 +115,8 @@ verify_kernel_bg() {
         exit 1
       fi
     done
-  } >"${logf}.raw" 2>&1 && status=0 || status=$?
+    exit 0
+  ) >"${logf}.raw" 2>&1 || status=$?
 
   if [ "$status" -eq 0 ]; then
     t1=$(date +%s)
@@ -157,16 +162,16 @@ for pid in $PIDS; do
   wait "$pid" || true
 done
 
+# Every kernel must leave a status file with 0; a missing file (a crashed job) is a failure.
 failed=0
-for idx in 1 2 3 4 5; do
-  for lf in "$scratch/${idx}_"*.log; do
-    cat "$lf"
-  done
-  for rf in "$scratch/${idx}_"*.rc; do
-    if [ "$(cat "$rf")" != "0" ]; then
-      failed=1
-    fi
-  done
+for kernel in 1_ptok_utf8_ucat 2_ptok_pretok 3_ptok_vocab 4_ptok_bpe 5_ptok_unigram; do
+  if [ -f "$scratch/${kernel}.log" ]; then
+    cat "$scratch/${kernel}.log"
+  fi
+  if [ ! -f "$scratch/${kernel}.rc" ] || [ "$(cat "$scratch/${kernel}.rc")" != "0" ]; then
+    echo "[pal] $kernel did not report success" >&2
+    failed=1
+  fi
 done
 
 if [ "$failed" != "0" ]; then

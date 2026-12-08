@@ -2650,6 +2650,12 @@ static void test_bert_chunked_path_matches_general_path(void) {
       assert(ptok_encode_ordinary(v, text, n, want, (size_t)MAX_TOKS, &want_n) == PTOK_OK);
       assert(want_n <= (size_t)MAX_TOKS);
 
+      /* The encoder reads the text from an allocation of exactly its size, so that a sanitizer
+         build reports any read past the end of the input. */
+      uint8_t *exact = (uint8_t *)malloc(n > 0U ? n : 1U);
+      assert(exact != NULL);
+      memcpy(exact, text, n);
+
       /* First call may fill the cache, the second reads it, and the third runs after a clear. */
       for (int pass = 0; pass < 3; pass++) {
         if (pass == 2 && (t % 7U) == 0U) {
@@ -2657,7 +2663,7 @@ static void test_bert_chunked_path_matches_general_path(void) {
         }
         size_t got_n = 0U;
         memset(got, 0xA5, sizeof(got));
-        assert(ptok_encode_ordinary_reuse(enc, text, n, got, (size_t)MAX_TOKS, &got_n) == PTOK_OK);
+        assert(ptok_encode_ordinary_reuse(enc, exact, n, got, (size_t)MAX_TOKS, &got_n) == PTOK_OK);
         assert(got_n == want_n);
         assert(memcmp(got, want, want_n * sizeof(uint32_t)) == 0);
       }
@@ -2666,7 +2672,8 @@ static void test_bert_chunked_path_matches_general_path(void) {
          stops writing without per-token bounds checks, give the outcome of the general path:
          the same status and count, and the same tokens whenever the buffer is large enough. */
       size_t count_only = 0U;
-      ptok_status_t st_count = ptok_encode_ordinary_reuse(enc, text, n, NULL, 0U, &count_only);
+      ptok_status_t st_count = ptok_encode_ordinary_reuse(enc, exact, n, NULL, 0U, &count_only);
+      free(exact);
       assert(count_only == want_n);
       assert(st_count == (want_n == 0U ? PTOK_OK : PTOK_ERR_BUFFER_TOO_SMALL));
       if ((t % 5U) == 0U || t >= (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS) {
@@ -2762,8 +2769,12 @@ static void test_bert_chunk_cache_tiers_and_reuse(void) {
   assert(bert_small_slot(enc, "ab") == NULL && bert_small_live(enc) == 0U);
   assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, CAP) == 1U && out[0] == 3U);
 
-  /* Key length: 16 bytes fit the small tier, 17 go to the wide tier only. */
+  /* Key length: 16 bytes fit the small tier, 17 go to the wide tier only. The first call uses an
+     exact buffer, so the entry is stored by the bounds-checked path. */
   const char *key16 = "abcdefghabcdefgh";
+  assert(bert_encode_str(enc, (const uint8_t *)key16, 16U, out, 2U) == 2U && out[0] == 39U && out[1] == 40U);
+  assert(bert_small_slot(enc, key16) != NULL && bert_wide_slot(enc, (const uint8_t *)key16, 16U) == NULL);
+  ptok_encoder_clear_cache(enc);
   assert(bert_encode_str(enc, (const uint8_t *)key16, 16U, out, CAP) == 2U && out[0] == 39U && out[1] == 40U);
   small = bert_small_slot(enc, key16);
   assert(small != NULL && small->n_toks == 2U && bert_wide_slot(enc, (const uint8_t *)key16, 16U) == NULL);

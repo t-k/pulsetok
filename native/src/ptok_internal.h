@@ -1,6 +1,7 @@
 #ifndef PTOK_INTERNAL_H
 #define PTOK_INTERNAL_H
 
+#include "ptok_plat.h"
 #include "pal.h"
 #include "pulsetok.h"
 
@@ -25,6 +26,17 @@ bool ptok_ucat_is_non_ws_l_n(uint8_t cat)
 uint8_t ptok_ascii_lower_byte(uint8_t c)
   _ensures((c >= 65U && c <= 90U) ==> return == c + 32U)
   _ensures((c < 65U || c > 90U) ==> return == c);
+
+bool ptok_is_bert_cjk_cp(uint32_t cp)
+  _ensures(return <==> (
+    (cp >= 0x4E00U && cp <= 0x9FFFU) ||
+    (cp >= 0x3400U && cp <= 0x4DBFU) ||
+    (cp >= 0x20000U && cp <= 0x2A6DFU) ||
+    (cp >= 0x2A700U && cp <= 0x2B73FU) ||
+    (cp >= 0x2B740U && cp <= 0x2B81FU) ||
+    (cp >= 0x2B920U && cp <= 0x2CEAFU) ||
+    (cp >= 0xF900U && cp <= 0xFAFFU) ||
+    (cp >= 0x2F800U && cp <= 0x2FA1FU)));
 
 size_t ptok_match_contraction(_array const uint8_t *text, size_t len, size_t pos, bool case_insensitive)
   _requires(text._length == len && pos < len)
@@ -124,9 +136,6 @@ bool ptok_bpe_heap_entry_is_valid(
 
 #ifndef C2PULSE
 
-#ifndef PTOK_CBMC
-#include <stdatomic.h>
-#endif
 #include "PtokWire.h"
 
 /* Open-addressing hash slot (16 bytes -> 4 slots per 64-byte cache line) */
@@ -197,6 +206,50 @@ typedef struct ptok_v2_ext_hdr {
   uint64_t unk_log_score_bits;
 } ptok_v2_ext_hdr_t;
 
+/* 64-byte v3 extended descriptor placed at offset 96 (`64 + 32`) when `ver == 3` */
+#define PTOK_V3_EXT_HDR_BYTES 64U
+#define PTOK_MAX_NORM_STEPS   8U
+#define PTOK_MAX_AFFIX_BYTES  15U
+
+enum {
+  PTOK_NORM_OP_NONE               = 0U,
+  PTOK_NORM_OP_NFC                = 1U,
+  PTOK_NORM_OP_NFD                = 2U,
+  PTOK_NORM_OP_NFKC               = 3U,
+  PTOK_NORM_OP_NFKD               = 4U,
+  PTOK_NORM_OP_LOWERCASE          = 5U,
+  PTOK_NORM_OP_STRIP_ACCENTS      = 6U,
+  PTOK_NORM_OP_BERT_CLEAN         = 7U,
+  PTOK_NORM_OP_BERT_CHINESE       = 8U,
+  PTOK_NORM_OP_STRIP_LEFT         = 9U,
+  PTOK_NORM_OP_STRIP_RIGHT        = 10U,
+  PTOK_NORM_OP_REPLACE_SPACE_META = 11U,
+  PTOK_NORM_OP_PREPEND_META       = 12U,
+  PTOK_NORM_OP_WS_COLLAPSE        = 13U,
+  PTOK_NORM_OP_MAX                = 13U
+};
+
+#define PTOK_V3_DEC_WORDPIECE      (1U << 0U)
+#define PTOK_V3_DEC_WP_CLEANUP     (1U << 1U)
+#define PTOK_V3_DEC_BPE_SUFFIX     (1U << 2U)
+#define PTOK_V3_DEC_STRIP          (1U << 3U)
+#define PTOK_V3_DEC_META_BEFORE_BF (1U << 4U)
+
+typedef struct ptok_v3_ext_hdr {
+  uint32_t wp_max_chars;
+  uint32_t v3_dec_flags;
+  uint8_t norm_steps[PTOK_MAX_NORM_STEPS];
+  uint8_t cont_prefix_len;
+  uint8_t end_suffix_len;
+  uint8_t dec_strip_byte;
+  uint8_t dec_strip_start;
+  uint8_t dec_strip_stop;
+  uint8_t has_nonspecial_added;
+  uint8_t reserved_pad[10];
+  uint8_t cont_prefix[16];
+  uint8_t end_suffix[16];
+} ptok_v3_ext_hdr_t;
+
 struct ptok_vocab {
   ptok_profile_t profile;
   ptok_model_kind_t model_kind;
@@ -253,6 +306,19 @@ struct ptok_vocab {
   const ptok_unigram_node_t *unigram_nodes;
   const ptok_unigram_edge_t *unigram_edges;
 
+  /* Phase 4 (`PTOK` v3): Normalizer bytecode, WordPiece, BPE affixes & extended decoders */
+  uint32_t wp_max_chars;
+  uint32_t v3_dec_flags;
+  uint8_t norm_steps[PTOK_MAX_NORM_STEPS];
+  uint8_t cont_prefix_len;
+  uint8_t end_suffix_len;
+  uint8_t dec_strip_byte;
+  uint8_t dec_strip_start;
+  uint8_t dec_strip_stop;
+  bool has_nonspecial_added;
+  uint8_t cont_prefix[16];
+  uint8_t end_suffix[16];
+
   /* Owned backing allocations when loaded from `.tiktoken` / `tokenizer.json` */
   uint8_t *owned_slab;
 
@@ -260,7 +326,7 @@ struct ptok_vocab {
 #ifdef PTOK_CBMC
   void *lazy_lin_masks;
 #else
-  _Atomic(void *) lazy_lin_masks;
+  ptok_atomic_ptr lazy_lin_masks;
 #endif
 };
 
@@ -407,11 +473,13 @@ struct ptok_encoder {
   ptok_thread_pool_t *pool;
 #ifndef PTOK_CBMC
   int64_t owner_pid;
-  _Atomic(uint32_t) in_flight_ops;
+  ptok_atomic_u32 in_flight_ops;
 #endif
-  /* Phase 3: Reusable Viterbi DP & Metaspace scratch buffers */
+  /* Phase 3 & 4: Reusable Viterbi DP, Metaspace & Unicode Normalizer scratch buffers */
   size_t meta_cap;
   uint8_t *meta_buf;
+  size_t norm_cap;
+  uint8_t *norm_buf;
   size_t viterbi_cap;
   double *viterbi_score;
   uint32_t *viterbi_prev;
@@ -463,6 +531,7 @@ typedef struct ptok_build_spec {
   uint32_t off;
   uint32_t len;
   uint32_t token_id;
+  uint8_t added_kind; /* 0 = special, 1 = non-special raw (pre-norm), 2 = non-special normalized (post-norm) */
 } ptok_build_spec_t;
 
 typedef struct ptok_build_merge {
@@ -498,6 +567,18 @@ typedef struct ptok_vocab_build_desc {
   uint32_t n_unigram_nodes;
   const ptok_unigram_edge_t *unigram_edges;
   uint32_t n_unigram_edges;
+  /* Phase 4 (`PTOK` v3) extensions */
+  uint32_t wp_max_chars;
+  uint32_t v3_dec_flags;
+  uint8_t norm_steps[PTOK_MAX_NORM_STEPS];
+  uint8_t cont_prefix_len;
+  uint8_t end_suffix_len;
+  uint8_t dec_strip_byte;
+  uint8_t dec_strip_start;
+  uint8_t dec_strip_stop;
+  bool has_nonspecial_added;
+  uint8_t cont_prefix[16];
+  uint8_t end_suffix[16];
 } ptok_vocab_build_desc_t;
 
 ptok_status_t ptok_vocab_build_from_desc(
@@ -509,6 +590,31 @@ ptok_status_t ptok_vocab_build_from_desc(
 ptok_status_t ptok_unigram_encode_piece(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+);
+
+/* Phase 4: Unicode normalization, BERT/Whitespace classification & WordPiece entry points */
+bool ptok_is_rust_ws_cp(uint32_t cp);
+bool ptok_is_bert_punct_cp(uint32_t cp);
+bool ptok_is_ws_word_cp(uint32_t cp);
+
+ptok_status_t ptok_normalize_span(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *text,
+  size_t text_len,
+  bool is_first_span,
+  const uint8_t **out_ptr,
+  size_t *out_len,
+  uint8_t **out_owned_buf
+);
+
+ptok_status_t ptok_wordpiece_encode_piece(
+  const ptok_vocab_t *vocab,
   const uint8_t *piece,
   size_t piece_len,
   uint32_t *out_tokens,

@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if !defined(PTOK_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
+#if !defined(PTOK_SCALAR_SCANS) && !defined(C2PULSE) && (defined(__aarch64__) || defined(_M_ARM64)) && \
     !defined(__AARCH64EB__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
 #include <arm_neon.h>
 #define PTOK_SIMD_BACKEND_NEON 1
@@ -12,9 +12,33 @@
 #include <arm_acle.h>
 #define PTOK_HW_CRC32C 1
 #endif
-#elif !defined(PTOK_SCALAR_SCANS) && !defined(C2PULSE) && defined(__x86_64__) && defined(__SSE2__)
+#elif !defined(PTOK_SCALAR_SCANS) && !defined(C2PULSE) && \
+    ((defined(__x86_64__) && defined(__SSE2__)) || defined(_M_X64))
 #include <emmintrin.h>
 #define PTOK_SIMD_BACKEND_SSE2 1
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(C2PULSE)
+#include <intrin.h>
+static inline uint32_t ptok_simd_ctz32(uint32_t mask) {
+  unsigned long idx = 0UL;
+  _BitScanForward(&idx, (unsigned long)mask);
+  return (uint32_t)idx;
+}
+#if defined(_M_X64) || defined(_M_ARM64)
+static inline uint32_t ptok_simd_ctz64(uint64_t mask) {
+  unsigned long idx = 0UL;
+  _BitScanForward64(&idx, (unsigned __int64)mask);
+  return (uint32_t)idx;
+}
+#endif
+#elif !defined(C2PULSE)
+static inline uint32_t ptok_simd_ctz32(uint32_t mask) {
+  return (uint32_t)__builtin_ctz((unsigned int)mask);
+}
+static inline uint32_t ptok_simd_ctz64(uint64_t mask) {
+  return (uint32_t)__builtin_ctzll(mask);
+}
 #endif
 
 /*
@@ -27,11 +51,11 @@ static inline uint32_t ptok_simd_first_non_ascii16(const uint8_t *p) {
   uint8x16_t msb = vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(0));
   uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(msb), 4);
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
-  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+  return mask == 0ULL ? 16U : (uint32_t)(ptok_simd_ctz64(mask) >> 2);
 #elif defined(PTOK_SIMD_BACKEND_SSE2)
   __m128i v = _mm_loadu_si128((const __m128i *)p);
   int mask = _mm_movemask_epi8(v);
-  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+  return mask == 0 ? 16U : ptok_simd_ctz32((uint32_t)mask);
 #else
   for (uint32_t i = 0; i < 16U; i++) {
     if (p[i] >= 0x80U) {
@@ -53,13 +77,13 @@ static inline uint32_t ptok_simd_ascii_lower_run16(const uint8_t *p) {
   uint8x16_t stop = vcgeq_u8(off, vdupq_n_u8(26U));
   uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(stop), 4);
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
-  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+  return mask == 0ULL ? 16U : (uint32_t)(ptok_simd_ctz64(mask) >> 2);
 #elif defined(PTOK_SIMD_BACKEND_SSE2)
   __m128i v = _mm_loadu_si128((const __m128i *)p);
   __m128i shifted = _mm_sub_epi8(v, _mm_set1_epi8((char)0xE1U));
   __m128i stop = _mm_cmpgt_epi8(shifted, _mm_set1_epi8((char)-103));
   int mask = _mm_movemask_epi8(stop);
-  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+  return mask == 0 ? 16U : ptok_simd_ctz32((uint32_t)mask);
 #else
   for (uint32_t i = 0; i < 16U; i++) {
     if ((uint8_t)(p[i] - 97U) >= 26U) {
@@ -82,14 +106,14 @@ static inline uint32_t ptok_simd_ascii_alpha_run16(const uint8_t *p) {
   uint8x16_t stop = vcgeq_u8(off, vdupq_n_u8(26U));
   uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(stop), 4);
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
-  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+  return mask == 0ULL ? 16U : (uint32_t)(ptok_simd_ctz64(mask) >> 2);
 #elif defined(PTOK_SIMD_BACKEND_SSE2)
   __m128i v = _mm_loadu_si128((const __m128i *)p);
   __m128i low = _mm_or_si128(v, _mm_set1_epi8(0x20));
   __m128i shifted = _mm_sub_epi8(low, _mm_set1_epi8((char)0xE1U));
   __m128i stop = _mm_cmpgt_epi8(shifted, _mm_set1_epi8((char)-103));
   int mask = _mm_movemask_epi8(stop);
-  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+  return mask == 0 ? 16U : ptok_simd_ctz32((uint32_t)mask);
 #else
   for (uint32_t i = 0; i < 16U; i++) {
     uint8_t low = (uint8_t)(p[i] | 0x20U);
@@ -111,13 +135,13 @@ static inline uint32_t ptok_simd_ascii_space_run16(const uint8_t *p) {
   uint8x16_t stop = vmvnq_u8(vceqq_u8(v, vdupq_n_u8(0x20U)));
   uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(stop), 4);
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
-  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+  return mask == 0ULL ? 16U : (uint32_t)(ptok_simd_ctz64(mask) >> 2);
 #elif defined(PTOK_SIMD_BACKEND_SSE2)
   __m128i v = _mm_loadu_si128((const __m128i *)p);
   __m128i eq = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x20));
   __m128i stop = _mm_xor_si128(eq, _mm_set1_epi8((char)0xFFU));
   int mask = _mm_movemask_epi8(stop);
-  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+  return mask == 0 ? 16U : ptok_simd_ctz32((uint32_t)mask);
 #else
   for (uint32_t i = 0; i < 16U; i++) {
     if (p[i] != 0x20U) {

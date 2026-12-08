@@ -27,14 +27,19 @@ TIKTOKEN_URLS = {
 
 def ensure_vocab_images() -> dict[str, tuple[tiktoken.Encoding, pathlib.Path]]:
     VOCAB_DIR.mkdir(parents=True, exist_ok=True)
-    cache_dir = pathlib.Path(tempfile.gettempdir()) / "data-gym-cache"
+    cache_dirs = [
+        pathlib.Path(os.environ[k])
+        for k in ("TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR")
+        if os.environ.get(k)
+    ]
+    cache_dirs.append(pathlib.Path(tempfile.gettempdir()) / "data-gym-cache")
     out: dict[str, tuple[tiktoken.Encoding, pathlib.Path]] = {}
     for name, url in TIKTOKEN_URLS.items():
         enc = tiktoken.get_encoding(name)
         key = hashlib.sha1(url.encode("utf-8")).hexdigest()
-        raw_path = cache_dir / key
-        if not raw_path.is_file():
-            raise RuntimeError(f"Expected cached tiktoken file at {raw_path}")
+        raw_path = next((d / key for d in cache_dirs if (d / key).is_file()), None)
+        if raw_path is None:
+            raise RuntimeError(f"Expected cached tiktoken file for {name} (key={key})")
         ptok_path = VOCAB_DIR / f"{name}.ptok"
         if not ptok_path.is_file():
             subprocess.run([str(CLI), "compile", name, str(raw_path), str(ptok_path)], check=True)
@@ -713,7 +718,10 @@ def verify_hf_models() -> int:
 def verify_real_unassigned_gaps(ptok_map: dict[str, tuple[tiktoken.Encoding, pathlib.Path]]) -> None:
     import ctypes
 
-    lib = ctypes.CDLL(str(ROOT / "build" / "libpulsetok.dylib"))
+    import shutil
+
+    shlib_name = "libpulsetok.dylib" if sys.platform == "darwin" else "libpulsetok.so"
+    lib = ctypes.CDLL(str(ROOT / "build" / shlib_name))
     lib.ptok_vocab_mmap_image_file.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)]
     lib.ptok_vocab_mmap_image_file.restype = ctypes.c_int
     lib.ptok_decode_single_token.argtypes = [
@@ -753,7 +761,10 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     r50_enc, r50_ptok = ptok_map["r50k_base"]
     import ctypes
 
-    lib = ctypes.CDLL(str(ROOT / "build" / "libpulsetok.dylib"))
+    import shutil
+
+    shlib_name = "libpulsetok.dylib" if sys.platform == "darwin" else "libpulsetok.so"
+    lib = ctypes.CDLL(str(ROOT / "build" / shlib_name))
     lib.ptok_vocab_mmap_image_file.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)]
     lib.ptok_vocab_mmap_image_file.restype = ctypes.c_int
     lib.ptok_encode_ordinary_parallel.argtypes = [
@@ -795,23 +806,28 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
         "native/generated/PtokWire.c",
         "native/src/ptok_utf8_ucat.c",
         "native/src/ptok_pretok.c",
+        "native/src/ptok_unorm.c",
         "native/src/ptok_vocab.c",
         "native/src/ptok_unigram.c",
         "native/src/ptok_hf_json.c",
         "native/src/ptok_bpe.c",
         "tools/pulsetok_pyext.c",
     ]
+    cc_bin = "/usr/bin/clang" if sys.platform == "darwin" else (shutil.which("clang") or shutil.which("cc") or "cc")
+    link_flags = (
+        ["-bundle", "-undefined", "dynamic_lookup"]
+        if sys.platform == "darwin"
+        else ["-shared", "-fPIC", "-pthread"]
+    )
     subprocess.run(
         [
-            "/usr/bin/clang",
+            cc_bin,
             "-std=c11",
             "-O3",
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-bundle",
-            "-undefined",
-            "dynamic_lookup",
+            *link_flags,
             f"-I{py_inc}",
             "-Inative/runtime",
             "-Inative/include",
@@ -1076,6 +1092,213 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     print("[diff-oracle] r50k parallel boundary, GC/fork re-entrancy & 8-thread shared Python Encoder stress checks passed.")
 
 
+def verify_phase4_hf_and_dropin_oracle() -> int:
+    from tokenizers import AddedToken, Regex, Tokenizer as HFTokenizer, decoders, models, normalizers, pre_tokenizers
+    from tokenizers.pre_tokenizers import ByteLevel
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    checks = 0
+    corpus = [
+        "",
+        "   ",
+        "Hello, WORLD! Don't you think it's 12345?",
+        "  CAFÉ   naïve   résumé   İSTANBUL  ",
+        "e\u0301 \u00e9 a\u0308\u0304 \u1100\u1161\u11a8 \uac01 \uff21\uff22\uff23 \u2160",
+        "中文BERT形態素解析テスト🚀とEnglish混在！",
+        "control\x00\x07\t\r\nchars\ufffdand [RAW_TAG] plus [NORM_TAG] / [norm_tag]!",
+        "play playing played plays unplayable supercalifragilisticexpialidocious",
+        "a ' b , c . d ? e ! do n't I 'm you 're we 've it 's",
+    ]
+
+    # 1. BERT WordPiece (uncased + strip_accents=None, cased + strip_accents=False, cleanup=True & False)
+    for lowercase, strip_accents, cleanup in [
+        (True, None, True),
+        (False, False, True),
+        (True, True, False),
+    ]:
+        wp_vocab = {
+            "[UNK]": 0,
+            "[CLS]": 1,
+            "[SEP]": 2,
+            "hello": 3,
+            "Hello": 4,
+            ",": 5,
+            "!": 6,
+            "?": 7,
+            ".": 8,
+            "'": 9,
+            "world": 10,
+            "##s": 11,
+            "play": 12,
+            "##ing": 13,
+            "##ed": 14,
+            "un": 15,
+            "##play": 16,
+            "##able": 17,
+            "cafe": 18,
+            "café": 19,
+            "naive": 20,
+            "resume": 21,
+            "istanbul": 22,
+            "中": 23,
+            "文": 24,
+            "do": 25,
+            "n": 26,
+            "##t": 27,
+            "a": 28,
+            "b": 29,
+            "c": 30,
+            "d": 31,
+            "e": 32,
+        }
+        hf = HFTokenizer(models.WordPiece(wp_vocab, unk_token="[UNK]", max_input_chars_per_word=18))
+        hf.add_special_tokens(["[UNK]", "[CLS]", "[SEP]"])
+        hf.add_tokens(
+            [
+                AddedToken("[RAW_TAG]", special=False, normalized=False),
+                AddedToken("[NORM_TAG]", special=False, normalized=True),
+            ]
+        )
+        hf.normalizer = normalizers.BertNormalizer(
+            clean_text=True,
+            handle_chinese_chars=True,
+            strip_accents=strip_accents,
+            lowercase=lowercase,
+        )
+        hf.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+        hf.decoder = decoders.WordPiece(prefix="##", cleanup=cleanup)
+
+        pt_tok = pt.Tokenizer.from_str(hf.to_str())
+        for s in corpus:
+            exp_ids = hf.encode(s, add_special_tokens=False).ids
+            got_ids = pt_tok.encode(s)
+            assert got_ids == exp_ids, f"WordPiece encode mismatch ({lowercase},{strip_accents}): {s!r} -> {got_ids} != {exp_ids}"
+            exp_dec = hf.decode(exp_ids, skip_special_tokens=False)
+            got_dec = pt_tok.decode(got_ids, skip_special_tokens=False)
+            assert got_dec == exp_dec, f"WordPiece decode mismatch ({cleanup}): {got_dec!r} != {exp_dec!r}"
+            checks += 2
+
+    # 2. OpenAI CLIP (Sequence([NFC, Replace(\s+, " "), Strip, Lowercase]) + CLIP Split + ByteLevel + end_of_word_suffix="</w>")
+    bl = ByteLevel(add_prefix_space=False, use_regex=True)
+    clip_vocab: dict[str, int] = {"<|startoftext|>": 0, "<|endoftext|>": 1}
+    nxt_id = 2
+    for ch in "abcdefghijklmnopqrstuvwxyz0123456789.,!?'\"-[]_/":
+        clip_vocab[ch] = nxt_id
+        nxt_id += 1
+        clip_vocab[ch + "</w>"] = nxt_id
+        nxt_id += 1
+    for raw_b in ["é".encode("utf-8"), "中".encode("utf-8"), "🚀".encode("utf-8")]:
+        bstr = bl.pre_tokenize_str(raw_b.decode("utf-8"))[0][0]
+        for ch in bstr:
+            if ch not in clip_vocab:
+                clip_vocab[ch] = nxt_id
+                nxt_id += 1
+            if (ch + "</w>") not in clip_vocab:
+                clip_vocab[ch + "</w>"] = nxt_id
+                nxt_id += 1
+    clip_merges = [("h", "e"), ("he", "l"), ("hel", "l"), ("hell", "o</w>"), ("c", "a"), ("ca", "f")]
+    for l_s, r_s in clip_merges:
+        if l_s + r_s not in clip_vocab:
+            clip_vocab[l_s + r_s] = nxt_id
+            nxt_id += 1
+    hf_clip = HFTokenizer(
+        models.BPE(clip_vocab, clip_merges, unk_token="<|endoftext|>", end_of_word_suffix="</w>")
+    )
+    hf_clip.add_special_tokens(["<|startoftext|>", "<|endoftext|>"])
+    hf_clip.normalizer = normalizers.Sequence(
+        [
+            normalizers.NFC(),
+            normalizers.Replace(Regex(r"\s+"), " "),
+            normalizers.Strip(left=True, right=True),
+            normalizers.Lowercase(),
+        ]
+    )
+    hf_clip.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                Regex(
+                    r"<\|startoftext\|>|<\|endoftext\|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+"
+                ),
+                behavior="removed",
+                invert=True,
+            ),
+            ByteLevel(add_prefix_space=False, use_regex=True),
+        ]
+    )
+    hf_clip.decoder = decoders.ByteLevel()
+    pt_clip = pt.Tokenizer.from_str(hf_clip.to_str())
+    for s in corpus:
+        exp_ids = hf_clip.encode(s, add_special_tokens=False).ids
+        got_ids = pt_clip.encode(s)
+        assert got_ids == exp_ids, f"CLIP encode mismatch on {s!r}: {got_ids} != {exp_ids}"
+        assert pt_clip.decode(got_ids) == hf_clip.decode(exp_ids, skip_special_tokens=False)
+        checks += 2
+
+    # 3. Unicode Normalizers (NFC, NFD, NFKC, NFKD) + Whitespace / [WhitespaceSplit, Punctuation] + BPE+## & BPEDecoder
+    for norm_obj in [
+        normalizers.NFC(),
+        normalizers.NFD(),
+        normalizers.NFKC(),
+        normalizers.NFKD(),
+        normalizers.Sequence([normalizers.NFD(), normalizers.StripAccents(), normalizers.Lowercase()]),
+    ]:
+        u_vocab = {"<unk>": 0}
+        uid = 1
+        for sample_s in corpus:
+            ns = norm_obj.normalize_str(sample_s)
+            for ch in ns:
+                if not ch.isspace() and ch not in u_vocab:
+                    u_vocab[ch] = uid
+                    uid += 1
+                if not ch.isspace() and ("##" + ch) not in u_vocab:
+                    u_vocab["##" + ch] = uid
+                    uid += 1
+        u_merges = []
+        if "p" in u_vocab and "##l" in u_vocab:
+            u_vocab["pl"] = uid
+            uid += 1
+            u_merges.append(("p", "##l"))
+        for pre_tok in [
+            pre_tokenizers.Whitespace(),
+            pre_tokenizers.Sequence([pre_tokenizers.WhitespaceSplit(), pre_tokenizers.Punctuation()]),
+        ]:
+            hf_u = HFTokenizer(
+                models.BPE(u_vocab, u_merges, unk_token="<unk>", continuing_subword_prefix="##")
+            )
+            hf_u.normalizer = norm_obj
+            hf_u.pre_tokenizer = pre_tok
+            hf_u.decoder = decoders.WordPiece(prefix="##", cleanup=False)
+            pt_u = pt.Tokenizer.from_str(hf_u.to_str())
+            for s in corpus:
+                exp_ids = hf_u.encode(s, add_special_tokens=False).ids
+                got_ids = pt_u.encode(s)
+                assert got_ids == exp_ids, f"Normalizer/Whitespace mismatch on {s!r}: {got_ids} != {exp_ids}"
+                assert pt_u.decode(got_ids) == hf_u.decode(exp_ids, skip_special_tokens=False)
+                checks += 2
+
+    # 4. Drop-in `import pulsetok as tiktoken` parity across all 7 official encodings
+    assert pt.list_encoding_names() == tiktoken.list_encoding_names()
+    for ename in tiktoken.list_encoding_names():
+        pe = pt.get_encoding(ename)
+        te = tiktoken.get_encoding(ename)
+        assert pe.n_vocab == te.n_vocab and pe.max_token_value == te.max_token_value
+        assert pe.special_tokens_set == te.special_tokens_set
+        for s in corpus[1:]:
+            assert pe.encode(s) == te.encode(s)
+            assert pe.encode_ordinary(s) == te.encode_ordinary(s)
+            ids = pe.encode(s)
+            assert pe.decode(ids) == te.decode(ids)
+            assert pe.decode_with_offsets(ids) == te.decode_with_offsets(ids)
+            checks += 4
+        assert pe.encode_batch(corpus, num_threads=4) == te.encode_batch(corpus, num_threads=4)
+        checks += 1
+
+    print(f"[diff-oracle] Phase 4 HF (WordPiece/CLIP/NFC-NFKD/AddedToken) & drop-in tiktoken: {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -1087,7 +1310,9 @@ def main() -> int:
     verify_r50k_parallel_boundaries_and_pyext_threads(ptok_map)
     hf_cnt = verify_hf_models()
     total += hf_cnt
-    print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE + HF Unigram + parallel) + gap checks passed (0 divergences).")
+    p4_cnt = verify_phase4_hf_and_dropin_oracle()
+    total += p4_cnt
+    print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 
 

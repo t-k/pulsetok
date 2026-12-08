@@ -1,13 +1,18 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "ptok_internal.h"
-
 #include <assert.h>
 #include <limits.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <sched.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static uint8_t b64_enc_sextet(uint8_t v) {
   if (v < 26U) return (uint8_t)('A' + v);
@@ -167,20 +172,38 @@ static void test_vocab_files_presets_and_corruption(void) {
   assert(big_buf != NULL);
   size_t big_len = build_256_base_lines(big_buf, 300U); /* 556 mergeable items -> pair2 enabled! */
 
+#ifdef _WIN32
+  char tmp_tik[512];
+  char tmp_img[512];
+  DWORD tdir_len = GetTempPathA((DWORD)sizeof(tmp_tik) - 64U, tmp_tik);
+  assert(tdir_len > 0U && tdir_len < sizeof(tmp_tik) - 64U);
+  memcpy(tmp_img, tmp_tik, tdir_len + 1U);
+  snprintf(tmp_tik + tdir_len, sizeof(tmp_tik) - tdir_len, "ptok_test_%lld.tiktoken", (long long)ptok_getpid());
+  snprintf(tmp_img + tdir_len, sizeof(tmp_img) - tdir_len, "ptok_img_%lld.ptok", (long long)ptok_getpid());
+  {
+    FILE *fp1 = fopen(tmp_tik, "wb");
+    assert(fp1 != NULL);
+    assert(fwrite(big_buf, 1U, big_len, fp1) == big_len);
+    assert(fclose(fp1) == 0);
+  }
+#else
   char tmp_tik[] = "/tmp/ptok_test_XXXXXX";
   int fd1 = mkstemp(tmp_tik);
   assert(fd1 >= 0);
   assert(write(fd1, big_buf, big_len) == (ssize_t)big_len);
   close(fd1);
+#endif
 
   ptok_vocab_t *vf = NULL;
   assert(ptok_vocab_load_tiktoken_file(tmp_tik, PTOK_PROFILE_O200K, NULL, 0U, &vf) == PTOK_OK);
   assert(ptok_vocab_mergeable_count(vf) == 556U);
 
+#ifndef _WIN32
   char tmp_img[] = "/tmp/ptok_img_XXXXXX";
   int fd2 = mkstemp(tmp_img);
   assert(fd2 >= 0);
   close(fd2);
+#endif
   assert(ptok_vocab_save_image_file(vf, tmp_img) == PTOK_OK);
 
   ptok_vocab_t *vm = NULL;
@@ -357,8 +380,8 @@ static void test_vocab_files_presets_and_corruption(void) {
 
   free(raw_img);
   ptok_vocab_free(vf);
-  unlink(tmp_tik);
-  unlink(tmp_img);
+  remove(tmp_tik);
+  remove(tmp_img);
 
   /* 3. Corrupt `.tiktoken` rejection matrix */
   size_t base_len = build_256_base_lines(big_buf, 0U);
@@ -732,6 +755,11 @@ static void *small_stack_worker(void *arg) {
 
 static void test_small_thread_stack_safety(void) {
   ptok_vocab_t *v = build_synthetic_vocab(PTOK_PROFILE_CL100K);
+#ifdef _WIN32
+  ptok_thread_t th;
+  assert(ptok_thread_create(&th, small_stack_worker, v) == 0);
+  ptok_thread_join(th);
+#else
   pthread_attr_t attr;
   assert(pthread_attr_init(&attr) == 0);
   size_t stack_sz = PTHREAD_STACK_MIN > 65536U ? (size_t)PTHREAD_STACK_MIN : 65536U;
@@ -740,6 +768,7 @@ static void test_small_thread_stack_safety(void) {
   assert(pthread_create(&th, &attr, small_stack_worker, v) == 0);
   assert(pthread_join(th, NULL) == 0);
   pthread_attr_destroy(&attr);
+#endif
   ptok_vocab_free(v);
 }
 
@@ -1369,15 +1398,15 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
     const char *bad_cases[] = {
       "{\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"_\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"X\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
-      "{\"normalizer\":{\"type\":\"Lowercase\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
-      "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"},{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"},{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"normalizer\":{\"type\":\"Precompiled\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"normalizer\":{\"type\":\"Prepend\",\"prepend\":\"X\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\s+\"}},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"pre_tokenizer\":{\"type\":\"Split\",\"pattern\":{\"Regex\":\"\\\\p{N}\"},\"behavior\":\"Isolated\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\"},{\"type\":\"ByteFallback\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Fuse\"},{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"Sequence\",\"decoders\":[{\"type\":\"Fuse\"},{\"type\":\"Fuse\"}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"decoder\":{\"type\":\"ByteFallback\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"<0x61>\":0,\"<0xff>\":1},\"merges\":[]}}",
-      "{\"added_tokens\":[{\"id\":0,\"content\":\"a\",\"special\":false}],\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]}}",
+      "{\"added_tokens\":[{\"id\":0,\"content\":\"a\",\"special\":false,\"single_word\":true}],\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1},\"merges\":[]}}",
       "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"'s|'t|'re|'ve|'m|'ll|'d| ?\\\\p{L}+| ?\\\\p{N}+| ?[^\\\\s\\\\p{L}\\\\p{N}]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\"},{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":false}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":\"'s|'t|'re|'ve|'m|'ll|'d| ?\\\\p{L}+| ?\\\\p{N}+| ?[^\\\\s\\\\p{L}\\\\p{N}]+|\\\\s+(?!\\\\S)|\\\\s+\"},\"behavior\":\"Isolated\"},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true}]},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}",
       "{\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false},\"model\":{\"type\":\"BPE\",\"byte_fallback\":true,\"vocab\":{\"<0x41>\":0},\"merges\":[]}}",
@@ -1385,7 +1414,8 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
       "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",.5],[\"a\",-1.0]]}}",
       "{\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",1.],[\"a\",-1.0]]}}",
       "{\"model\":{\"type\":\"BPE\",\"dropout\":0.1,\"vocab\":{\"a\":0},\"merges\":[]}}",
-      "{\"model\":{\"type\":\"BPE\",\"continuing_subword_prefix\":\"##\",\"vocab\":{\"a\":0},\"merges\":[]}}"
+      "{\"model\":{\"type\":\"BPE\",\"continuing_subword_prefix\":\"##0123456789abcdef\",\"vocab\":{\"a\":0},\"merges\":[]}}",
+      "{\"model\":{\"type\":\"WordPiece\",\"vocab\":{\"a\":0}}}"
     };
     for (size_t bi = 0U; bi < sizeof(bad_cases) / sizeof(bad_cases[0]); bi++) {
       assert(ptok_vocab_load_hf_json_mem(
@@ -1409,15 +1439,15 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
 #define PTOK_UNDER_TSAN 1
 #endif
 
-#ifndef PTOK_UNDER_TSAN
+#if !defined(PTOK_UNDER_TSAN) && !defined(_WIN32)
 typedef struct {
   ptok_encoder_t *enc;
   const uint8_t *buf_a;
   size_t len_a;
   const uint8_t *buf_b;
   size_t len_b;
-  _Atomic(bool) started;
-  _Atomic(bool) stop;
+  ptok_atomic_u32 started;
+  ptok_atomic_u32 stop;
 } concurrent_fork_bg_t;
 
 static void *concurrent_fork_bg_main(void *arg) {
@@ -1426,13 +1456,13 @@ static void *concurrent_fork_bg_main(void *arg) {
   uint32_t *out = (uint32_t *)malloc(cap * sizeof(uint32_t));
   assert(out != NULL);
   uint64_t iter = 0ULL;
-  while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+  while (ptok_atomic_u32_load_acq(&ctx->stop) == 0U) {
     const uint8_t *src = ((iter & 1ULL) == 0ULL) ? ctx->buf_a : ctx->buf_b;
     size_t slen = ((iter & 1ULL) == 0ULL) ? ctx->len_a : ctx->len_b;
     size_t n = 0U;
     ptok_encoder_clear_cache(ctx->enc);
     assert(ptok_encode_ordinary_parallel_reuse(ctx->enc, src, slen, 4U, out, cap, &n) == PTOK_OK);
-    atomic_store_explicit(&ctx->started, true, memory_order_release);
+    ptok_atomic_u32_store_rel(&ctx->started, 1U);
     iter++;
   }
   free(out);
@@ -1587,6 +1617,7 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     assert(enc->large_cache_alloc_bytes == exact_sum);
   }
 
+#ifndef _WIN32
   /* 5. `fork()` safety after initializing persistent worker pool in parent:
         child must safely abandon inherited dead pool handles, re-spawn its own pool on
         `ptok_encode_ordinary_parallel_reuse`, produce bit-exact IDs, and `ptok_encoder_free` without hang! */
@@ -1638,7 +1669,7 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     ptok_encoder_clear_cache(det_enc);
     assert(ptok_encode_ordinary_reuse(det_enc, het, het_len, t_par, het_len + 16U, &n_par) == PTOK_OK);
     assert(det_enc->pool != NULL && det_enc->large_cache_alloc_bytes > 0U && det_enc->scratch_cap_bytes > 0U);
-    atomic_store_explicit(&det_enc->in_flight_ops, 1U, memory_order_release);
+    ptok_atomic_u32_store_rel(&det_enc->in_flight_ops, 1U);
     fflush(NULL);
     pid_t dpid = fork();
     assert(dpid >= 0);
@@ -1648,7 +1679,7 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
       if (det_enc->pool != NULL ||
           det_enc->large_cache_alloc_bytes != 0U ||
           det_enc->scratch_cap_bytes != 0U ||
-          atomic_load_explicit(&det_enc->in_flight_ops, memory_order_acquire) != 0U) {
+          ptok_atomic_u32_load_acq(&det_enc->in_flight_ops) != 0U) {
         _exit(4);
       }
       size_t dn = 0U;
@@ -1660,7 +1691,7 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
       ptok_encoder_free(det_enc);
       _exit(0);
     }
-    atomic_store_explicit(&det_enc->in_flight_ops, 0U, memory_order_release);
+    ptok_atomic_u32_store_rel(&det_enc->in_flight_ops, 0U);
     int dstatus = 0;
     assert(waitpid(dpid, &dstatus, 0) == dpid);
     assert(WIFEXITED(dstatus) && WEXITSTATUS(dstatus) == 0);
@@ -1686,16 +1717,16 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     bg.len_a = het_len;
     bg.buf_b = big_het;
     bg.len_b = big_het_len;
-    atomic_init(&bg.started, false);
-    atomic_init(&bg.stop, false);
+    ptok_atomic_u32_init(&bg.started, 0U);
+    ptok_atomic_u32_init(&bg.stop, 0U);
 
     pthread_t bg_tid;
     assert(pthread_create(&bg_tid, NULL, concurrent_fork_bg_main, &bg) == 0);
-    while (!atomic_load_explicit(&bg.started, memory_order_acquire)) {
+    while (ptok_atomic_u32_load_acq(&bg.started) == 0U) {
       sched_yield();
     }
     for (int fk = 0; fk < 4; fk++) {
-      while (atomic_load_explicit(&fork_enc->in_flight_ops, memory_order_acquire) == 0U) {
+      while (ptok_atomic_u32_load_acq(&fork_enc->in_flight_ops) == 0U) {
         sched_yield();
       }
       pid_t cpid = fork();
@@ -1717,12 +1748,13 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
       assert(waitpid(cpid, &cstatus, 0) == cpid);
       assert(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0);
     }
-    atomic_store_explicit(&bg.stop, true, memory_order_release);
+    ptok_atomic_u32_store_rel(&bg.stop, 1U);
     assert(pthread_join(bg_tid, NULL) == 0);
     ptok_encoder_free(fork_enc);
     free(big_het);
   }
 #endif
+#endif /* !_WIN32 */
 
   /* 6. `PTOK` v2 `BPE_BYTES` with `byte_level_prefix_space = true` on a 72,000-byte single piece:
         parallel APIs MUST NOT bypass leading `' '` prefix preprocessing! */
@@ -1795,6 +1827,144 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
   ptok_vocab_free(v);
 }
 
+static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
+  /* 1. BERT WordPiece + BertNormalizer + BertPreTokenizer + WordPiece(cleanup=true) + PTOK v3 roundtrip */
+  const char *bert_json =
+    "{"
+    "\"added_tokens\":["
+      "{\"id\":0,\"content\":\"[UNK]\",\"special\":true},"
+      "{\"id\":1,\"content\":\"[CLS]\",\"special\":true},"
+      "{\"id\":2,\"content\":\"[SEP]\",\"special\":true},"
+      "{\"id\":10,\"content\":\"[RAW]\",\"special\":false,\"normalized\":false},"
+      "{\"id\":11,\"content\":\"[NORM]\",\"special\":false,\"normalized\":true}"
+    "],"
+    "\"normalizer\":{\"type\":\"BertNormalizer\",\"clean_text\":true,\"handle_chinese_chars\":true,\"strip_accents\":null,\"lowercase\":true},"
+    "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},"
+    "\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":true},"
+    "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":6,"
+      "\"vocab\":{\"play\":3,\"##ing\":4,\".\":5,\"cafe\":6,\"\\u4e2d\":7,\"\\u6587\":8,\"##s\":9}}"
+    "}";
+  ptok_vocab_t *v_bert = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)bert_json, strlen(bert_json), &v_bert) == PTOK_OK);
+  assert(ptok_vocab_model_kind(v_bert) == PTOK_MODEL_WORDPIECE);
+  assert(ptok_vocab_profile(v_bert) == PTOK_PROFILE_BERT);
+
+  uint8_t *v3_img = NULL;
+  size_t v3_len = 0U;
+  assert(ptok_vocab_save_image_mem(v_bert, &v3_img, &v3_len) == PTOK_OK);
+  assert(v3_img[4] == 3U); /* PTOK v3 */
+  ptok_vocab_t *v_bert_m = NULL;
+  assert(ptok_vocab_from_image_borrowed(v3_img, v3_len, true, &v_bert_m) == PTOK_OK);
+
+  uint32_t toks[32];
+  size_t nt = 0U;
+  /* "PLAYING, Café 中文 [RAW] [NORM] superlong." ->
+     "playing" (7 chars > max_input_chars_per_word=6 -> [UNK]=0), "," (unmapped -> [UNK]=0),
+     "Café" -> "cafe"=6, "中文" -> "中"=7, "文"=8, "[RAW]"=10, "[NORM]" (norm->"[norm]")=11,
+     "Plays." -> "play"=3, "##s"=9, "."=5 */
+  const char *inp = "PLAYING Caf\xC3\xA9\xE4\xB8\xAD\xE6\x96\x87 [RAW] [NORM] Plays.";
+  assert(ptok_encode_ordinary(v_bert_m, (const uint8_t *)inp, strlen(inp), toks, 32U, &nt) == PTOK_OK);
+  assert(nt == 9U);
+  assert(toks[0] == 0U && toks[1] == 6U && toks[2] == 7U && toks[3] == 8U &&
+         toks[4] == 10U && toks[5] == 11U && toks[6] == 3U && toks[7] == 9U && toks[8] == 5U);
+
+  /* Non-special AddedTokens must NOT trigger DISALLOW_ALL, while [CLS] does */
+  ptok_encode_opts_t dis_opts = {PTOK_SPECIAL_DISALLOW_ALL, 0ULL, 0ULL, false};
+  size_t err_off = 0U;
+  assert(ptok_encode(v_bert_m, (const uint8_t *)"[RAW] [NORM]", 12U, &dis_opts, toks, 32U, &nt, &err_off) == PTOK_OK);
+  assert(nt == 2U && toks[0] == 10U && toks[1] == 11U);
+  assert(ptok_encode(v_bert_m, (const uint8_t *)"[RAW] [CLS]", 11U, &dis_opts, toks, 32U, &nt, &err_off) ==
+         PTOK_ERR_DISALLOWED_SPECIAL && err_off == 6U);
+
+  uint8_t dec_buf[128];
+  size_t dec_len = 0U;
+  const uint32_t wp_seq[3] = {3U, 9U, 5U}; /* ["play", "##s", "."] -> "plays." */
+  assert(ptok_decode_text(v_bert_m, wp_seq, 3U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
+  assert(dec_len == 6U && memcmp(dec_buf, "plays.", 6U) == 0);
+
+  ptok_vocab_free(v_bert_m);
+  free(v3_img);
+  ptok_vocab_free(v_bert);
+
+  /* 2. CLIP-style NFC + Replace(\s+, " ") + Strip + Lowercase + CLIP Split + ByteLevel + end_of_word_suffix="</w>" */
+  const char *clip_json =
+    "{"
+    "\"added_tokens\":["
+      "{\"id\":8,\"content\":\"<|startoftext|>\",\"special\":true},"
+      "{\"id\":9,\"content\":\"<|endoftext|>\",\"special\":true}"
+    "],"
+    "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":["
+      "{\"type\":\"NFC\"},"
+      "{\"type\":\"Replace\",\"pattern\":{\"Regex\":\"\\\\s+\"},\"content\":\" \"},"
+      "{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true},"
+      "{\"type\":\"Lowercase\"}"
+    "]},"
+    "\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":["
+      "{\"type\":\"Split\",\"pattern\":{\"Regex\":\"<\\\\|startoftext\\\\|>|<\\\\|endoftext\\\\|>|'s|'t|'re|'ve|'m|'ll|'d|[\\\\p{L}]+|[\\\\p{N}]|[^\\\\s\\\\p{L}\\\\p{N}]+\"},\"behavior\":\"Removed\",\"invert\":true},"
+      "{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":true}"
+    "]},"
+    "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":true},"
+    "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<|endoftext|>\",\"end_of_word_suffix\":\"</w>\","
+      "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o</w>\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello</w>\":7,\"a</w>\":10},"
+      "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o</w>\"]}"
+    "}";
+  ptok_vocab_t *v_clip = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)clip_json, strlen(clip_json), &v_clip) == PTOK_OK);
+  assert(ptok_encode_ordinary(v_clip, (const uint8_t *)"  HELLO   A  ", 13U, toks, 32U, &nt) == PTOK_OK);
+  assert(nt == 2U && toks[0] == 7U && toks[1] == 10U);
+  ptok_vocab_free(v_clip);
+
+  /* 3. Llama-2 / Mistral `Sequence([Replace("▁"," "), ByteFallback, Fuse, Strip(" ", 1, 0)])` decoder */
+  const char *l2_json =
+    "{"
+    "\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":["
+      "{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"},"
+      "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"}"
+    "]},"
+    "\"decoder\":{\"type\":\"Sequence\",\"decoders\":["
+      "{\"type\":\"Replace\",\"pattern\":{\"String\":\"\\u2581\"},\"content\":\" \"},"
+      "{\"type\":\"ByteFallback\"},"
+      "{\"type\":\"Fuse\"},"
+      "{\"type\":\"Strip\",\"content\":\" \",\"start\":1,\"stop\":0}"
+    "]},"
+    "\"model\":{\"type\":\"BPE\",\"byte_fallback\":true,"
+      "\"vocab\":{\"\\u2581\":0,\"\\u2581hello\":1,\"<0xE2>\":2,\"<0x96>\":3,\"<0x81>\":4},"
+      "\"merges\":[]}"
+    "}";
+  ptok_vocab_t *v_l2 = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)l2_json, strlen(l2_json), &v_l2) == PTOK_OK);
+  const uint32_t l2_seq1[2] = {0U, 1U}; /* ["▁", "▁hello"] -> "  hello" -> Strip(" ",1,0) -> " hello" */
+  assert(ptok_decode_text(v_l2, l2_seq1, 2U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
+  assert(dec_len == 6U && memcmp(dec_buf, " hello", 6U) == 0);
+  const uint32_t l2_seq2[3] = {2U, 3U, 4U}; /* [<0xE2>, <0x96>, <0x81>] -> "▁" (Replace ran BEFORE ByteFallback!) */
+  assert(ptok_decode_text(v_l2, l2_seq2, 3U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
+  assert(dec_len == 3U && dec_buf[0] == 0xE2U && dec_buf[1] == 0x96U && dec_buf[2] == 0x81U);
+  ptok_vocab_free(v_l2);
+
+  /* 4. 1,024-bit `ptok_encode_bitset` / `ptok_encode_bitset_reuse` for special index >= 64 (e.g. index 70) */
+  ptok_special_def_t many_specs[75];
+  char spec_bufs[75][16];
+  for (uint32_t i = 0U; i < 75U; i++) {
+    snprintf(spec_bufs[i], sizeof(spec_bufs[i]), "<|sp_%03u|>", i);
+    many_specs[i].token_str = spec_bufs[i];
+    many_specs[i].token_id = 300U + i;
+  }
+  char b64_buf[8192];
+  size_t b64_len = build_256_base_lines(b64_buf, 0U);
+  ptok_vocab_t *v_many = NULL;
+  assert(ptok_vocab_load_tiktoken_mem(
+           (const uint8_t *)b64_buf, b64_len, PTOK_PROFILE_CL100K, many_specs, 75U, &v_many) == PTOK_OK);
+  ptok_special_bitset_opts_t bopts;
+  memset(&bopts, 0, sizeof(bopts));
+  bopts.special_mode = PTOK_SPECIAL_ALLOW_MASK;
+  bopts.allowed_words[70U >> 6U] = (1ULL << (70U & 63U));
+  assert(ptok_encode_bitset(v_many, (const uint8_t *)"a<|sp_070|>b", 12U, &bopts, toks, 32U, &nt, &err_off) == PTOK_OK);
+  assert(nt == 3U && toks[1] == 370U);
+  assert(ptok_encode_bitset(v_many, (const uint8_t *)"a<|sp_071|>b", 12U, &bopts, toks, 32U, &nt, &err_off) ==
+         PTOK_ERR_DISALLOWED_SPECIAL && err_off == 1U);
+  ptok_vocab_free(v_many);
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -1804,6 +1974,7 @@ int main(void) {
   test_small_thread_stack_safety();
   test_hf_json_v2_unigram_and_parallel();
   test_linear_backtrack_seam_parallel_and_decode_canary();
+  test_phase4_v3_wordpiece_unorm_clip_bitset();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

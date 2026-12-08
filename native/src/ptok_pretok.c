@@ -692,6 +692,116 @@ static size_t pretok_valid_utf8_span(const uint8_t *text, size_t len, size_t pos
   return cur - pos;
 }
 
+static size_t pretok_bert(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint32_t cp0) {
+  if (ptok_is_rust_ws_cp(cp0)) {
+    size_t cur = pos + (size_t)st0;
+    while (cur < len) {
+      uint32_t cp = 0U;
+      uint8_t cat = 0U;
+      uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+      if (st == 0U || !ptok_is_rust_ws_cp(cp)) {
+        break;
+      }
+      cur += (size_t)st;
+    }
+    return cur - pos;
+  }
+  if (ptok_is_bert_punct_cp(cp0)) {
+    return (size_t)st0;
+  }
+  size_t cur = pos + (size_t)st0;
+  while (cur < len) {
+    uint32_t cp = 0U;
+    uint8_t cat = 0U;
+    uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+    if (st == 0U || ptok_is_rust_ws_cp(cp) || ptok_is_bert_punct_cp(cp)) {
+      break;
+    }
+    cur += (size_t)st;
+  }
+  return cur - pos;
+}
+
+static size_t pretok_whitespace_split(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint32_t cp0) {
+  bool is_ws0 = ptok_is_rust_ws_cp(cp0);
+  size_t cur = pos + (size_t)st0;
+  while (cur < len) {
+    uint32_t cp = 0U;
+    uint8_t cat = 0U;
+    uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+    if (st == 0U || ptok_is_rust_ws_cp(cp) != is_ws0) {
+      break;
+    }
+    cur += (size_t)st;
+  }
+  return cur - pos;
+}
+
+static size_t pretok_whitespace(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint32_t cp0) {
+  if (ptok_is_rust_ws_cp(cp0)) {
+    size_t cur = pos + (size_t)st0;
+    while (cur < len) {
+      uint32_t cp = 0U;
+      uint8_t cat = 0U;
+      uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+      if (st == 0U || !ptok_is_rust_ws_cp(cp)) {
+        break;
+      }
+      cur += (size_t)st;
+    }
+    return cur - pos;
+  }
+  bool is_word0 = ptok_is_ws_word_cp(cp0);
+  size_t cur = pos + (size_t)st0;
+  while (cur < len) {
+    uint32_t cp = 0U;
+    uint8_t cat = 0U;
+    uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+    if (st == 0U || ptok_is_rust_ws_cp(cp) || ptok_is_ws_word_cp(cp) != is_word0) {
+      break;
+    }
+    cur += (size_t)st;
+  }
+  return cur - pos;
+}
+
+static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t st0, uint32_t cp0, uint8_t cat0) {
+  if (ptok_is_rust_ws_cp(cp0)) {
+    size_t cur = pos + (size_t)st0;
+    while (cur < len) {
+      uint32_t cp = 0U;
+      uint8_t cat = 0U;
+      uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+      if (st == 0U || !ptok_is_rust_ws_cp(cp)) {
+        break;
+      }
+      cur += (size_t)st;
+    }
+    return cur - pos;
+  }
+  size_t c_len = ptok_match_contraction(text, len, pos, false);
+  if (c_len > 0U) {
+    return c_len;
+  }
+  if (ptok_ucat_is_letter(cat0)) {
+    return skip_letters_fast(text, len, pos + (size_t)st0) - pos;
+  }
+  if (cat0 == PTOK_UCAT_N) {
+    return (size_t)st0;
+  }
+  size_t cur = pos + (size_t)st0;
+  while (cur < len) {
+    uint32_t cp = 0U;
+    uint8_t cat = 0U;
+    uint8_t st = ptok_utf8_cat_step(text, len, cur, &cp, &cat);
+    if (st == 0U || ptok_is_rust_ws_cp(cp) || ptok_ucat_is_letter(cat) || cat == PTOK_UCAT_N) {
+      break;
+    }
+    cur += (size_t)st;
+  }
+  return cur - pos;
+}
+
 size_t ptok_pretok_next_piece(
   ptok_profile_t profile,
   const uint8_t *text,
@@ -731,6 +841,14 @@ size_t ptok_pretok_next_piece(
     case PTOK_PROFILE_METASPACE_NOSPLIT:
     case PTOK_PROFILE_RAW:
       return pretok_valid_utf8_span(text, len, pos, st0);
+    case PTOK_PROFILE_BERT:
+      return pretok_bert(text, len, pos, st0, cp0);
+    case PTOK_PROFILE_WHITESPACE_SPLIT:
+      return pretok_whitespace_split(text, len, pos, st0, cp0);
+    case PTOK_PROFILE_WHITESPACE:
+      return pretok_whitespace(text, len, pos, st0, cp0);
+    case PTOK_PROFILE_CLIP:
+      return pretok_clip(text, len, pos, st0, cp0, cat0);
     case PTOK_PROFILE_O200K:
     default:
       return pretok_o200k(text, len, pos, st0, cat0);

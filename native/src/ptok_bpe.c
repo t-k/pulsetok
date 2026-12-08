@@ -92,10 +92,6 @@ bool ptok_bpe_heap_entry_is_valid(
 
 #include <stdlib.h>
 #include <string.h>
-#ifndef PTOK_CBMC
-#include <pthread.h>
-#include <unistd.h>
-#endif
 #ifdef PTOK_CBMC
 #undef memcpy
 #undef memmove
@@ -244,8 +240,8 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
   enc->cache_gen = 1U;
   enc->pair_cache_gen = 1U;
 #ifndef PTOK_CBMC
-  enc->owner_pid = (int64_t)getpid();
-  atomic_init(&enc->in_flight_ops, 0U);
+  enc->owner_pid = ptok_getpid();
+  ptok_atomic_u32_init(&enc->in_flight_ops, 0U);
 #endif
   *out_enc = enc;
   return PTOK_OK;
@@ -257,7 +253,7 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
   }
 #ifndef PTOK_CBMC
   encoder_sync_after_fork(enc);
-  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_add(&enc->in_flight_ops, 1U);
 #endif
   if (enc->piece_cache != NULL) {
     if (enc->cache_gen == 0xFFFFFFFFU) {
@@ -281,7 +277,7 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
   if (enc->pool != NULL) {
     pool_clear_or_abandon_on_fork(enc);
   }
-  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_sub(&enc->in_flight_ops, 1U);
 #endif
 }
 
@@ -309,6 +305,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
   free(enc->cur_tok);
   free(enc->heap);
   free(enc->meta_buf);
+  free(enc->norm_buf);
   free(enc->viterbi_score);
   free(enc->viterbi_prev);
   free(enc->viterbi_tok);
@@ -835,20 +832,6 @@ static ptok_status_t bpe_merge_large_heap(
 #else
 #define PTOK_LIN_MAX_TOK_BYTES 32U
 #endif
-
-static inline uint32_t ptok_clz32_nonzero(uint32_t x) {
-#ifdef PTOK_CBMC
-  uint32_t n = 0U;
-  if ((x & 0xFFFF0000U) == 0U) { n += 16U; x <<= 16U; }
-  if ((x & 0xFF000000U) == 0U) { n += 8U;  x <<= 8U;  }
-  if ((x & 0xF0000000U) == 0U) { n += 4U;  x <<= 4U;  }
-  if ((x & 0xC0000000U) == 0U) { n += 2U;  x <<= 2U;  }
-  if ((x & 0x80000000U) == 0U) { n += 1U; }
-  return n;
-#else
-  return (uint32_t)__builtin_clz(x);
-#endif
-}
 
 static inline uint32_t lin_step16_hash(uint32_t left_tok, uint64_t b0, uint64_t b1) {
 #ifdef PTOK_CBMC
@@ -1396,19 +1379,54 @@ static void large_cache_store(
 }
 #endif
 
+static uint32_t lookup_bpe_initial_sym(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  bool is_first,
+  bool is_last
+) {
+  size_t pfx = (!is_first && vocab->cont_prefix_len > 0U) ? (size_t)vocab->cont_prefix_len : 0U;
+  size_t sfx = (is_last && vocab->end_suffix_len > 0U) ? (size_t)vocab->end_suffix_len : 0U;
+  if (pfx == 0U && sfx == 0U) {
+    if (vocab->is_byte_level && len == 1U) {
+      return vocab->byte_to_rank[bytes[0]];
+    }
+    return ptok_vocab_lookup_bytes(vocab, bytes, len);
+  }
+  uint8_t buf[64];
+  size_t tot = pfx + len + sfx;
+  if (tot > sizeof(buf) || tot > (size_t)vocab->max_token_bytes) {
+    return PTOK_RANK_NONE;
+  }
+  if (pfx > 0U) {
+    memcpy(buf, vocab->cont_prefix, pfx);
+  }
+  memcpy(buf + pfx, bytes, len);
+  if (sfx > 0U) {
+    memcpy(buf + pfx + len, vocab->end_suffix, sfx);
+  }
+  uint32_t h32 = ptok_hash_bytes32(buf, tot);
+  return ptok_vocab_lookup_surface_prehashed(vocab, buf, tot, h32);
+}
+
 /* Phase 2: Explicit `(left_id, right_id) -> (rank, merged_id)` BPE for HuggingFace `tokenizer.json`
-   (`PTOK_MODEL_BPE_PAIRS`, supporting both `ByteLevel` byte-initial and `Metaspace`/char-initial models) */
+   (`PTOK_MODEL_BPE_PAIRS`, supporting both `ByteLevel` byte-initial and `Metaspace`/char-initial models,
+   plus `continuing_subword_prefix` and `end_of_word_suffix`) */
 static size_t bpe_pairs_init_symbols(
   const ptok_vocab_t *vocab,
   const uint8_t *piece,
   size_t piece_len,
   uint32_t *out_syms
 ) {
+  bool has_affix = (vocab->cont_prefix_len > 0U || vocab->end_suffix_len > 0U);
   if (vocab->is_byte_level) {
     size_t out_n = 0U;
     bool prev_unk = false;
     for (size_t i = 0U; i < piece_len; i++) {
-      uint32_t tid = vocab->byte_to_rank[piece[i]];
+      uint32_t tid = has_affix
+        ? lookup_bpe_initial_sym(vocab, piece + i, 1U, i == 0U, i + 1U == piece_len)
+        : vocab->byte_to_rank[piece[i]];
       if (tid != PTOK_RANK_NONE) {
         out_syms[out_n++] = tid;
         prev_unk = false;
@@ -1425,12 +1443,17 @@ static size_t bpe_pairs_init_symbols(
   size_t count = 0U;
   size_t pos = 0U;
   bool has_pending_unk = false;
+  bool is_first_cp = true;
   while (pos < piece_len) {
     uint32_t cp = 0U;
     uint8_t cat = 0U;
     uint8_t st = ptok_utf8_cat_step(piece, piece_len, pos, &cp, &cat);
     if (st > 0U) {
-      uint32_t cid = ptok_vocab_lookup_bytes(vocab, piece + pos, (size_t)st);
+      bool is_last_cp = (pos + (size_t)st == piece_len);
+      uint32_t cid = has_affix
+        ? lookup_bpe_initial_sym(vocab, piece + pos, (size_t)st, is_first_cp, is_last_cp)
+        : ptok_vocab_lookup_bytes(vocab, piece + pos, (size_t)st);
+      is_first_cp = false;
       if (cid != PTOK_RANK_NONE) {
         if (has_pending_unk) {
           out_syms[count++] = vocab->unk_id;
@@ -1464,6 +1487,7 @@ static size_t bpe_pairs_init_symbols(
       }
       pos += (size_t)st;
     } else {
+      is_first_cp = false;
       if (vocab->has_byte_fallback && vocab->byte_to_rank[piece[pos]] != PTOK_RANK_NONE) {
         out_syms[count++] = vocab->byte_to_rank[piece[pos]];
       } else if (vocab->unk_id != PTOK_RANK_NONE) {
@@ -1762,7 +1786,8 @@ static inline ptok_status_t encode_piece_into(
       *io_pos = next_wp;
       return PTOK_OK;
     }
-  } else if (mkind == PTOK_MODEL_BPE_PAIRS && vocab->is_byte_level && piece_len == 1U) {
+  } else if (mkind == PTOK_MODEL_BPE_PAIRS && vocab->is_byte_level &&
+             vocab->end_suffix_len == 0U && piece_len == 1U) {
     uint32_t b0_id = vocab->byte_to_rank[piece[0]];
     if (b0_id == PTOK_RANK_NONE) {
       if (vocab->unk_id == PTOK_RANK_NONE) {
@@ -1828,6 +1853,23 @@ static inline ptok_status_t encode_piece_into(
     if (large_cache_lookup(opt_enc, piece, piece_len, out_tokens, out_cap, io_pos, &l_st)) {
       return l_st;
     }
+  }
+#endif
+
+#ifndef PTOK_CBMC_NO_WORDPIECE
+  /* Dispatch Phase 4 WordPiece greedy longest-match-first subword encoder */
+  if (mkind == PTOK_MODEL_WORDPIECE) {
+    size_t start_wp = *io_pos;
+    ptok_status_t wst = ptok_wordpiece_encode_piece(
+      vocab, piece, piece_len, out_tokens, out_cap, io_pos);
+    if (wst == PTOK_OK) {
+      populate_piece_cache_from_out(
+        cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+#ifndef PTOK_CBMC
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+#endif
+    }
+    return wst;
   }
 #endif
 
@@ -2058,6 +2100,19 @@ static ptok_status_t encode_pretok_loop(
       pos = bad_end;
       continue;
     }
+    if (prof >= PTOK_PROFILE_BERT && prof <= PTOK_PROFILE_CLIP) {
+      uint32_t cp0 = 0U;
+      uint8_t cat0 = 0U;
+      if (text[pos] < 0x80U) {
+        cp0 = (uint32_t)text[pos];
+      } else {
+        (void)ptok_utf8_cat_step(text, text_len, pos, &cp0, &cat0);
+      }
+      if (ptok_is_rust_ws_cp(cp0)) {
+        pos += step;
+        continue;
+      }
+    }
     ptok_status_t st = encode_piece_into(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
     if (st != PTOK_OK) {
       return st;
@@ -2067,7 +2122,64 @@ static ptok_status_t encode_pretok_loop(
   return PTOK_OK;
 }
 
-static ptok_status_t encode_span_ordinary_ex(
+static inline bool special_first_byte_hit(const ptok_vocab_t *v, uint8_t b) {
+  if (b < 64U) {
+    return ((v->special_first_mask_lo >> b) & 1ULL) != 0ULL;
+  }
+  if (b < 128U) {
+    return ((v->special_first_mask_hi >> (b - 64U)) & 1ULL) != 0ULL;
+  }
+  return v->has_high_byte_special;
+}
+
+/* Find earliest (and on tie, longest) non-special `AddedToken` matching `target_kind`
+   (`1` = pre-normalizer raw, `2` = post-normalizer) */
+static bool find_earliest_nonspecial_added(
+  const ptok_vocab_t *vocab,
+  uint8_t target_kind,
+  const uint8_t *text,
+  size_t start_pos,
+  size_t text_len,
+  size_t *out_pos,
+  size_t *out_match_len,
+  uint32_t *out_token_id
+) {
+  if (!vocab->has_nonspecial_added || vocab->n_specials == 0U || start_pos >= text_len) {
+    return false;
+  }
+  const uint8_t *blob = vocab->blob;
+  size_t p = start_pos;
+  while (p < text_len) {
+    if (!special_first_byte_hit(vocab, text[p])) {
+      p++;
+      continue;
+    }
+    uint8_t fb = text[p];
+    size_t best_len = 0U;
+    uint32_t best_tid = 0U;
+    for (uint32_t s = 0U; s < vocab->n_specials; s++) {
+      if (vocab->specials[s].pad[0] != target_kind || vocab->specials[s].first_byte != fb) {
+        continue;
+      }
+      size_t slen = (size_t)vocab->specials[s].len;
+      if (slen > best_len && text_len - p >= slen &&
+          PtokWire_slice_memeq((uint8_t *)text, (uint8_t *)blob, (uint32_t)p, vocab->specials[s].off, (uint32_t)slen)) {
+        best_len = slen;
+        best_tid = vocab->specials[s].token_id;
+      }
+    }
+    if (best_len > 0U) {
+      *out_pos = p;
+      *out_match_len = best_len;
+      *out_token_id = best_tid;
+      return true;
+    }
+    p++;
+  }
+  return false;
+}
+
+static ptok_status_t encode_span_post_norm_leaf(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
@@ -2166,6 +2278,127 @@ static ptok_status_t encode_span_ordinary_ex(
   return encode_pretok_loop(vocab, opt_enc, prof, text, text_len, out_tokens, out_cap, io_pos);
 }
 
+static ptok_status_t encode_span_norm_and_postadded(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *text,
+  size_t text_len,
+  bool is_first_span,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  if (text_len == 0U) {
+    return PTOK_OK;
+  }
+  const uint8_t *norm_ptr = text;
+  size_t norm_len = text_len;
+  uint8_t *owned_norm = NULL;
+  if (vocab->norm_steps[0] != PTOK_NORM_OP_NONE) {
+    ptok_status_t nst = ptok_normalize_span(
+      vocab, opt_enc, text, text_len, is_first_span, &norm_ptr, &norm_len, &owned_norm);
+    if (nst != PTOK_OK) {
+      return nst;
+    }
+    if (norm_len == 0U) {
+      free(owned_norm);
+      return PTOK_OK;
+    }
+  }
+
+  ptok_status_t st = PTOK_OK;
+  if (!vocab->has_nonspecial_added) {
+    st = encode_span_post_norm_leaf(
+      vocab, opt_enc, norm_ptr, norm_len, is_first_span, out_tokens, out_cap, io_pos);
+    free(owned_norm);
+    return st;
+  }
+
+  size_t cur = 0U;
+  while (cur < norm_len) {
+    size_t hit_pos = 0U, hit_len = 0U;
+    uint32_t hit_tid = 0U;
+    if (!find_earliest_nonspecial_added(
+          vocab, 2U, norm_ptr, cur, norm_len, &hit_pos, &hit_len, &hit_tid)) {
+      st = encode_span_post_norm_leaf(
+        vocab, opt_enc, norm_ptr + cur, norm_len - cur,
+        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+      break;
+    }
+    if (hit_pos > cur) {
+      st = encode_span_post_norm_leaf(
+        vocab, opt_enc, norm_ptr + cur, hit_pos - cur,
+        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+      if (st != PTOK_OK) {
+        break;
+      }
+    }
+    size_t wp = *io_pos;
+    if (wp < out_cap && out_tokens != NULL) {
+      out_tokens[wp] = hit_tid;
+    }
+    if (!checked_add_sz(wp, 1U, io_pos)) {
+      st = PTOK_ERR_BUFFER_TOO_SMALL;
+      break;
+    }
+    cur = hit_pos + hit_len;
+  }
+  free(owned_norm);
+  return st;
+}
+
+static ptok_status_t encode_span_ordinary_ex(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *text,
+  size_t text_len,
+  bool is_first_span,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  if (text_len == 0U) {
+    return PTOK_OK;
+  }
+  if (!vocab->has_nonspecial_added && vocab->norm_steps[0] == PTOK_NORM_OP_NONE) {
+    return encode_span_post_norm_leaf(
+      vocab, opt_enc, text, text_len, is_first_span, out_tokens, out_cap, io_pos);
+  }
+  if (!vocab->has_nonspecial_added) {
+    return encode_span_norm_and_postadded(
+      vocab, opt_enc, text, text_len, is_first_span, out_tokens, out_cap, io_pos);
+  }
+
+  size_t cur = 0U;
+  while (cur < text_len) {
+    size_t hit_pos = 0U, hit_len = 0U;
+    uint32_t hit_tid = 0U;
+    if (!find_earliest_nonspecial_added(
+          vocab, 1U, text, cur, text_len, &hit_pos, &hit_len, &hit_tid)) {
+      return encode_span_norm_and_postadded(
+        vocab, opt_enc, text + cur, text_len - cur,
+        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+    }
+    if (hit_pos > cur) {
+      ptok_status_t st = encode_span_norm_and_postadded(
+        vocab, opt_enc, text + cur, hit_pos - cur,
+        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+      if (st != PTOK_OK) {
+        return st;
+      }
+    }
+    size_t wp = *io_pos;
+    if (wp < out_cap && out_tokens != NULL) {
+      out_tokens[wp] = hit_tid;
+    }
+    if (!checked_add_sz(wp, 1U, io_pos)) {
+      return PTOK_ERR_BUFFER_TOO_SMALL;
+    }
+    cur = hit_pos + hit_len;
+  }
+  return PTOK_OK;
+}
+
 static ptok_status_t encode_span_ordinary(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
@@ -2217,12 +2450,12 @@ ptok_status_t ptok_encode_ordinary_reuse(
   }
 #ifndef PTOK_CBMC
   encoder_sync_after_fork(enc);
-  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_add(&enc->in_flight_ops, 1U);
 #endif
   size_t wp = 0U;
   ptok_status_t st = encode_span_ordinary(enc->vocab, enc, text, text_len, out_tokens, out_cap, &wp);
 #ifndef PTOK_CBMC
-  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_sub(&enc->in_flight_ops, 1U);
 #endif
   *out_len = wp;
   if (st != PTOK_OK) {
@@ -2273,6 +2506,14 @@ static size_t find_safe_parallel_split(
   if (prof == PTOK_PROFILE_METASPACE_SPLIT) {
     for (size_t p = min_pos; p < max_pos; p++) {
       if (text[p] == 0x20U) {
+        return p;
+      }
+    }
+    return 0U;
+  }
+  if (prof >= PTOK_PROFILE_BERT && prof <= PTOK_PROFILE_CLIP) {
+    for (size_t p = min_pos; p < max_pos; p++) {
+      if (text[p - 1U] == 0x0AU) {
         return p;
       }
     }
@@ -2413,25 +2654,25 @@ typedef struct ptok_pool_slot {
 
 struct ptok_thread_pool {
   const ptok_vocab_t *vocab;
-  pid_t owner_pid;
+  int64_t owner_pid;
   size_t n_spawned;
-  pthread_t tids[PTOK_MAX_PAR_WORKERS];
+  ptok_thread_t tids[PTOK_MAX_PAR_WORKERS];
   ptok_pool_slot_t slots[PTOK_MAX_PAR_WORKERS];
-  pthread_mutex_t mu;
-  pthread_cond_t cv_work;
+  ptok_mutex_t mu;
+  ptok_cond_t cv_work;
   size_t n_sleeping;
   size_t active_slots;
-  _Atomic(uint64_t) atomic_epoch;
-  _Atomic(size_t) atomic_pending;
-  _Atomic(bool) atomic_shutdown;
-  _Atomic(bool) in_dispatch;
+  ptok_atomic_u64 atomic_epoch;
+  ptok_atomic_u32 atomic_pending;
+  ptok_atomic_u32 atomic_shutdown;
+  ptok_atomic_u32 in_dispatch;
 };
 
 /* Abandon a QUIESCENT pool inherited across `fork()` in the child process without touching
    non-existent parent `pthread_t` handles or potentially fork-invalidated mutex/condvar state.
    Only called when `in_flight_ops == 0 && !pool->in_dispatch` (all workers were idle at fork). */
 static void pool_abandon_forked_child(ptok_thread_pool_t *pool) {
-  if (pool == NULL || atomic_load_explicit(&pool->in_dispatch, memory_order_acquire)) {
+  if (pool == NULL || ptok_atomic_u32_load_acq(&pool->in_dispatch) != 0U) {
     return;
   }
   for (size_t s = 0U; s <= pool->n_spawned; s++) {
@@ -2448,13 +2689,13 @@ static void pool_abandon_forked_child(ptok_thread_pool_t *pool) {
      was actively mutating `enc` or worker slots (potentially mid-`realloc`), so resizable/lazy
      pointers are detached without `free()` and fixed-size generation caches are reset in place. */
 static void encoder_sync_after_fork(ptok_encoder_t *enc) {
-  int64_t cur_pid = (int64_t)getpid();
-  if (__builtin_expect(enc->owner_pid == cur_pid, 1)) {
+  int64_t cur_pid = ptok_getpid();
+  if (PTOK_LIKELY(enc->owner_pid == cur_pid)) {
     return;
   }
-  uint32_t inflight = atomic_load_explicit(&enc->in_flight_ops, memory_order_acquire);
+  uint32_t inflight = ptok_atomic_u32_load_acq(&enc->in_flight_ops);
   bool pool_busy = (enc->pool != NULL &&
-                    atomic_load_explicit(&enc->pool->in_dispatch, memory_order_acquire));
+                    ptok_atomic_u32_load_acq(&enc->pool->in_dispatch) != 0U);
   if (inflight == 0U && !pool_busy) {
     if (enc->pool != NULL) {
       pool_abandon_forked_child(enc->pool);
@@ -2477,6 +2718,8 @@ static void encoder_sync_after_fork(ptok_encoder_t *enc) {
   enc->heap = NULL;
   enc->meta_cap = 0U;
   enc->meta_buf = NULL;
+  enc->norm_cap = 0U;
+  enc->norm_buf = NULL;
   enc->viterbi_cap = 0U;
   enc->viterbi_score = NULL;
   enc->viterbi_prev = NULL;
@@ -2493,16 +2736,8 @@ static void encoder_sync_after_fork(ptok_encoder_t *enc) {
   }
   enc->cache_gen = 1U;
   enc->pair_cache_gen = 1U;
-  atomic_store_explicit(&enc->in_flight_ops, 0U, memory_order_release);
+  ptok_atomic_u32_store_rel(&enc->in_flight_ops, 0U);
   enc->owner_pid = cur_pid;
-}
-
-static inline void ptok_cpu_relax(void) {
-#if defined(__aarch64__)
-  __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__)
-  __asm__ volatile("pause" ::: "memory");
-#endif
 }
 
 static void pool_execute_slot(ptok_pool_slot_t *slot) {
@@ -2568,28 +2803,28 @@ static void *pool_worker_loop(void *arg) {
   ptok_thread_pool_t *pool = slot->pool;
   uint64_t my_epoch = slot->seen_epoch;
   for (;;) {
-    uint64_t ep = atomic_load_explicit(&pool->atomic_epoch, memory_order_acquire);
-    if (ep == my_epoch && !atomic_load_explicit(&pool->atomic_shutdown, memory_order_acquire)) {
+    uint64_t ep = ptok_atomic_u64_load_acq(&pool->atomic_epoch);
+    if (ep == my_epoch && ptok_atomic_u32_load_acq(&pool->atomic_shutdown) == 0U) {
       for (uint32_t spin = 0U; spin < 8192U; spin++) {
         ptok_cpu_relax();
-        ep = atomic_load_explicit(&pool->atomic_epoch, memory_order_acquire);
-        if (ep != my_epoch || atomic_load_explicit(&pool->atomic_shutdown, memory_order_acquire)) {
+        ep = ptok_atomic_u64_load_acq(&pool->atomic_epoch);
+        if (ep != my_epoch || ptok_atomic_u32_load_acq(&pool->atomic_shutdown) != 0U) {
           break;
         }
       }
     }
-    if (ep == my_epoch && !atomic_load_explicit(&pool->atomic_shutdown, memory_order_acquire)) {
-      pthread_mutex_lock(&pool->mu);
+    if (ep == my_epoch && ptok_atomic_u32_load_acq(&pool->atomic_shutdown) == 0U) {
+      ptok_mutex_lock(&pool->mu);
       pool->n_sleeping++;
-      while (!atomic_load_explicit(&pool->atomic_shutdown, memory_order_acquire) &&
-             atomic_load_explicit(&pool->atomic_epoch, memory_order_acquire) == my_epoch) {
-        pthread_cond_wait(&pool->cv_work, &pool->mu);
+      while (ptok_atomic_u32_load_acq(&pool->atomic_shutdown) == 0U &&
+             ptok_atomic_u64_load_acq(&pool->atomic_epoch) == my_epoch) {
+        ptok_cond_wait(&pool->cv_work, &pool->mu);
       }
       pool->n_sleeping--;
-      ep = atomic_load_explicit(&pool->atomic_epoch, memory_order_acquire);
-      pthread_mutex_unlock(&pool->mu);
+      ep = ptok_atomic_u64_load_acq(&pool->atomic_epoch);
+      ptok_mutex_unlock(&pool->mu);
     }
-    if (atomic_load_explicit(&pool->atomic_shutdown, memory_order_acquire)) {
+    if (ptok_atomic_u32_load_acq(&pool->atomic_shutdown) != 0U) {
       return NULL;
     }
     my_epoch = ep;
@@ -2597,7 +2832,7 @@ static void *pool_worker_loop(void *arg) {
     if (slot->slot_idx < pool->active_slots) {
       pool_execute_slot(slot);
     }
-    atomic_fetch_sub_explicit(&pool->atomic_pending, 1U, memory_order_acq_rel);
+    ptok_atomic_u32_fetch_sub(&pool->atomic_pending, 1U);
   }
 }
 
@@ -2606,22 +2841,22 @@ static ptok_thread_pool_t *pool_create(const ptok_vocab_t *vocab) {
   if (pool == NULL) {
     return NULL;
   }
-  if (pthread_mutex_init(&pool->mu, NULL) != 0) {
+  if (ptok_mutex_init(&pool->mu) != 0) {
     free(pool);
     return NULL;
   }
-  if (pthread_cond_init(&pool->cv_work, NULL) != 0) {
-    pthread_mutex_destroy(&pool->mu);
+  if (ptok_cond_init(&pool->cv_work) != 0) {
+    ptok_mutex_destroy(&pool->mu);
     free(pool);
     return NULL;
   }
   pool->vocab = vocab;
-  pool->owner_pid = getpid();
+  pool->owner_pid = ptok_getpid();
   pool->slots[0].pool = pool;
   pool->slots[0].slot_idx = 0U;
   if (ptok_encoder_create(vocab, &pool->slots[0].enc) != PTOK_OK) {
-    pthread_cond_destroy(&pool->cv_work);
-    pthread_mutex_destroy(&pool->mu);
+    ptok_cond_destroy(&pool->cv_work);
+    ptok_mutex_destroy(&pool->mu);
     free(pool);
     return NULL;
   }
@@ -2632,7 +2867,7 @@ static size_t pool_ensure_slots(ptok_encoder_t *enc, size_t want_slots) {
   if (want_slots > PTOK_MAX_PAR_WORKERS) {
     want_slots = PTOK_MAX_PAR_WORKERS;
   }
-  if (enc->pool != NULL && enc->pool->owner_pid != getpid()) {
+  if (enc->pool != NULL && enc->pool->owner_pid != ptok_getpid()) {
     pool_abandon_forked_child(enc->pool);
     enc->pool = NULL;
   }
@@ -2647,8 +2882,8 @@ static size_t pool_ensure_slots(ptok_encoder_t *enc, size_t want_slots) {
   if (pool->n_spawned >= want_bg) {
     return pool->n_spawned + 1U;
   }
-  pthread_mutex_lock(&pool->mu);
-  uint64_t cur_ep = atomic_load_explicit(&pool->atomic_epoch, memory_order_relaxed);
+  ptok_mutex_lock(&pool->mu);
+  uint64_t cur_ep = ptok_atomic_u64_load_rlx(&pool->atomic_epoch);
   while (pool->n_spawned < want_bg) {
     size_t s = pool->n_spawned + 1U;
     pool->slots[s].pool = pool;
@@ -2657,7 +2892,7 @@ static size_t pool_ensure_slots(ptok_encoder_t *enc, size_t want_slots) {
     if (ptok_encoder_create(pool->vocab, &pool->slots[s].enc) != PTOK_OK) {
       break;
     }
-    if (pthread_create(&pool->tids[s], NULL, pool_worker_loop, &pool->slots[s]) != 0) {
+    if (ptok_thread_create(&pool->tids[s], pool_worker_loop, &pool->slots[s]) != 0) {
       ptok_encoder_free(pool->slots[s].enc);
       pool->slots[s].enc = NULL;
       break;
@@ -2665,30 +2900,30 @@ static size_t pool_ensure_slots(ptok_encoder_t *enc, size_t want_slots) {
     pool->n_spawned = s;
   }
   size_t total = pool->n_spawned + 1U;
-  pthread_mutex_unlock(&pool->mu);
+  ptok_mutex_unlock(&pool->mu);
   return total;
 }
 
 static void pool_dispatch_and_wait(ptok_thread_pool_t *pool, size_t n_active) {
-  atomic_store_explicit(&pool->in_dispatch, true, memory_order_release);
+  ptok_atomic_u32_store_rel(&pool->in_dispatch, 1U);
   pool->active_slots = n_active;
-  atomic_store_explicit(&pool->atomic_pending, pool->n_spawned, memory_order_relaxed);
+  ptok_atomic_u32_store_rel(&pool->atomic_pending, (uint32_t)pool->n_spawned);
 
-  pthread_mutex_lock(&pool->mu);
-  uint64_t next_ep = atomic_load_explicit(&pool->atomic_epoch, memory_order_relaxed) + 1ULL;
-  atomic_store_explicit(&pool->atomic_epoch, next_ep, memory_order_release);
+  ptok_mutex_lock(&pool->mu);
+  uint64_t next_ep = ptok_atomic_u64_load_rlx(&pool->atomic_epoch) + 1ULL;
+  ptok_atomic_u64_store_rel(&pool->atomic_epoch, next_ep);
   bool need_wake = (pool->n_sleeping > 0U);
   if (need_wake) {
-    pthread_cond_broadcast(&pool->cv_work);
+    ptok_cond_broadcast(&pool->cv_work);
   }
-  pthread_mutex_unlock(&pool->mu);
+  ptok_mutex_unlock(&pool->mu);
 
   pool_execute_slot(&pool->slots[0]);
 
-  while (atomic_load_explicit(&pool->atomic_pending, memory_order_acquire) > 0U) {
+  while (ptok_atomic_u32_load_acq(&pool->atomic_pending) > 0U) {
     ptok_cpu_relax();
   }
-  atomic_store_explicit(&pool->in_dispatch, false, memory_order_release);
+  ptok_atomic_u32_store_rel(&pool->in_dispatch, 0U);
 }
 
 static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
@@ -2696,7 +2931,7 @@ static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
   if (pool == NULL) {
     return;
   }
-  if (pool->owner_pid != getpid()) {
+  if (pool->owner_pid != ptok_getpid()) {
     pool_abandon_forked_child(pool);
     enc->pool = NULL;
     return;
@@ -2712,25 +2947,25 @@ static void pool_destroy(ptok_thread_pool_t *pool) {
   if (pool == NULL) {
     return;
   }
-  if (pool->owner_pid != getpid()) {
+  if (pool->owner_pid != ptok_getpid()) {
     pool_abandon_forked_child(pool);
     return;
   }
-  pthread_mutex_lock(&pool->mu);
-  atomic_store_explicit(&pool->atomic_shutdown, true, memory_order_release);
-  pthread_cond_broadcast(&pool->cv_work);
+  ptok_mutex_lock(&pool->mu);
+  ptok_atomic_u32_store_rel(&pool->atomic_shutdown, 1U);
+  ptok_cond_broadcast(&pool->cv_work);
   size_t n_bg = pool->n_spawned;
-  pthread_mutex_unlock(&pool->mu);
+  ptok_mutex_unlock(&pool->mu);
 
   for (size_t s = 1U; s <= n_bg; s++) {
-    pthread_join(pool->tids[s], NULL);
+    ptok_thread_join(pool->tids[s]);
   }
   for (size_t s = 0U; s <= n_bg; s++) {
     ptok_encoder_free(pool->slots[s].enc);
     free(pool->slots[s].toks);
   }
-  pthread_cond_destroy(&pool->cv_work);
-  pthread_mutex_destroy(&pool->mu);
+  ptok_cond_destroy(&pool->cv_work);
+  ptok_mutex_destroy(&pool->mu);
   free(pool);
 }
 
@@ -2822,7 +3057,7 @@ static bool parallel_try_single_piece_bpe_bytes(
     }
   } else {
     used_tmp_workers = true;
-    pthread_t tids[PTOK_MAX_PAR_WORKERS];
+    ptok_thread_t tids[PTOK_MAX_PAR_WORKERS];
     bool spawned[PTOK_MAX_PAR_WORKERS];
     memset(spawned, 0, sizeof(spawned));
     for (size_t c = 0U; c < n_parts; c++) {
@@ -2834,7 +3069,7 @@ static bool parallel_try_single_piece_bpe_bytes(
       tmp_workers[c].status = PTOK_OK;
     }
     for (size_t c = 1U; c < n_parts; c++) {
-      if (pthread_create(&tids[c], NULL, parallel_encode_worker_main, &tmp_workers[c]) == 0) {
+      if (ptok_thread_create(&tids[c], parallel_encode_worker_main, &tmp_workers[c]) == 0) {
         spawned[c] = true;
       } else {
         parallel_encode_worker_main(&tmp_workers[c]);
@@ -2843,7 +3078,7 @@ static bool parallel_try_single_piece_bpe_bytes(
     parallel_encode_worker_main(&tmp_workers[0]);
     for (size_t c = 1U; c < n_parts; c++) {
       if (spawned[c]) {
-        pthread_join(tids[c], NULL);
+        ptok_thread_join(tids[c]);
       }
     }
     for (size_t c = 0U; c < n_parts; c++) {
@@ -3013,6 +3248,20 @@ static bool parallel_try_single_piece_bpe_bytes(
   return true;
 }
 
+static bool vocab_blocks_parallel_split(const ptok_vocab_t *vocab) {
+  if (vocab->has_nonspecial_added) {
+    return true;
+  }
+  for (size_t s = 0U; s < PTOK_MAX_NORM_STEPS && vocab->norm_steps[s] != PTOK_NORM_OP_NONE; s++) {
+    uint8_t op = vocab->norm_steps[s];
+    if (op == PTOK_NORM_OP_STRIP_LEFT || op == PTOK_NORM_OP_STRIP_RIGHT ||
+        op == PTOK_NORM_OP_PREPEND_META || op == PTOK_NORM_OP_WS_COLLAPSE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static ptok_status_t encode_ordinary_parallel_core(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
@@ -3024,15 +3273,15 @@ static ptok_status_t encode_ordinary_parallel_core(
   size_t *out_len
 ) {
   if (n_threads == 0U) {
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    n_threads = (ncpu > 1L) ? (size_t)ncpu : 4U;
+    n_threads = ptok_online_cpus();
   }
   if (n_threads > PTOK_MAX_PAR_WORKERS) {
     n_threads = PTOK_MAX_PAR_WORKERS;
   }
   ptok_profile_t prof = vocab->profile;
   if (n_threads <= 1U || text_len < 65536U ||
-      prof == PTOK_PROFILE_METASPACE_NOSPLIT || prof == PTOK_PROFILE_RAW) {
+      prof == PTOK_PROFILE_METASPACE_NOSPLIT || prof == PTOK_PROFILE_RAW ||
+      vocab_blocks_parallel_split(vocab)) {
     if (opt_enc != NULL) {
       return ptok_encode_ordinary_reuse(opt_enc, text, text_len, out_tokens, out_cap, out_len);
     }
@@ -3068,6 +3317,8 @@ static ptok_status_t encode_ordinary_parallel_core(
   if (n_chunks <= 1U) {
     if (vocab->model_kind == PTOK_MODEL_BPE_BYTES &&
         !vocab->byte_level_prefix_space &&
+        vocab->norm_steps[0] == PTOK_NORM_OP_NONE &&
+        !vocab->has_nonspecial_added &&
         vocab->metaspace_prepend == PTOK_METASPACE_NONE &&
         prof != PTOK_PROFILE_METASPACE_SPLIT &&
         prof != PTOK_PROFILE_METASPACE_NOSPLIT &&
@@ -3133,7 +3384,7 @@ static ptok_status_t encode_ordinary_parallel_core(
   }
 
   ptok_par_worker_t workers[PTOK_MAX_PAR_WORKERS];
-  pthread_t tids[PTOK_MAX_PAR_WORKERS];
+  ptok_thread_t tids[PTOK_MAX_PAR_WORKERS];
   bool spawned[PTOK_MAX_PAR_WORKERS];
   memset(workers, 0, sizeof(workers));
   memset(spawned, 0, sizeof(spawned));
@@ -3148,7 +3399,7 @@ static ptok_status_t encode_ordinary_parallel_core(
   }
 
   for (size_t c = 1U; c < n_chunks; c++) {
-    if (pthread_create(&tids[c], NULL, parallel_encode_worker_main, &workers[c]) == 0) {
+    if (ptok_thread_create(&tids[c], parallel_encode_worker_main, &workers[c]) == 0) {
       spawned[c] = true;
     } else {
       parallel_encode_worker_main(&workers[c]);
@@ -3158,7 +3409,7 @@ static ptok_status_t encode_ordinary_parallel_core(
 
   for (size_t c = 1U; c < n_chunks; c++) {
     if (spawned[c]) {
-      pthread_join(tids[c], NULL);
+      ptok_thread_join(tids[c]);
     }
   }
 
@@ -3211,7 +3462,8 @@ ptok_status_t ptok_encode_ordinary_parallel(
   }
 #ifdef PTOK_CBMC
   /* In CBMC mode, exercise the exact chunk boundary splitter sequentially on inputs >= 2 bytes */
-  if (n_threads >= 2U && text_len >= 2U) {
+  if (n_threads >= 2U && text_len >= 2U && !vocab->has_nonspecial_added &&
+      vocab->norm_steps[0] == PTOK_NORM_OP_NONE) {
     size_t sp = find_safe_parallel_split(vocab->profile, text, text_len, 1U, text_len);
     if (sp > 0U && sp < text_len) {
       size_t wp = 0U;
@@ -3255,41 +3507,37 @@ ptok_status_t ptok_encode_ordinary_parallel_reuse(
   return ptok_encode_ordinary_reuse(enc, text, text_len, out_tokens, out_cap, out_len);
 #else
   encoder_sync_after_fork(enc);
-  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_add(&enc->in_flight_ops, 1U);
   ptok_status_t st = encode_ordinary_parallel_core(
     enc->vocab, enc, text, text_len, n_threads, out_tokens, out_cap, out_len);
-  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_sub(&enc->in_flight_ops, 1U);
   return st;
 #endif
-}
-
-static inline bool special_first_byte_hit(const ptok_vocab_t *v, uint8_t b) {
-  if (b < 64U) {
-    return ((v->special_first_mask_lo >> b) & 1ULL) != 0ULL;
-  }
-  if (b < 128U) {
-    return ((v->special_first_mask_hi >> (b - 64U)) & 1ULL) != 0ULL;
-  }
-  return v->has_high_byte_special;
 }
 
 typedef struct special_filter {
   bool match_all;
   bool match_none;
-  uint64_t lo64_mask;
-  bool match_ge64;
+  uint64_t words[PTOK_SPECIAL_BITSET_WORDS];
 } special_filter_t;
+
+static inline bool special_filter_is_empty(const special_filter_t *f) {
+  if (f->match_none) return true;
+  if (f->match_all) return false;
+  for (size_t w = 0U; w < PTOK_SPECIAL_BITSET_WORDS; w++) {
+    if (f->words[w] != 0ULL) return false;
+  }
+  return true;
+}
 
 static inline bool special_index_enabled(const special_filter_t *f, uint32_t s) {
   if (f->match_none) return false;
   if (f->match_all) return true;
-  if (s < 64U) {
-    return ((f->lo64_mask >> s) & 1ULL) != 0ULL;
-  }
-  return f->match_ge64;
+  if (s >= PTOK_MAX_SPECIAL_TOKENS) return false;
+  return ((f->words[s >> 6U] >> (s & 63U)) & 1ULL) != 0ULL;
 }
 
-/* Find earliest (and on tie, longest) occurrence of any special token enabled in `filter` */
+/* Find earliest (and on tie, longest) occurrence of any true special token (`pad[0] == 0`) enabled in `filter` */
 static bool find_earliest_special(
   const ptok_vocab_t *vocab,
   const special_filter_t *filter,
@@ -3300,8 +3548,7 @@ static bool find_earliest_special(
   size_t *out_match_len,
   uint32_t *out_token_id
 ) {
-  if (filter->match_none || (!filter->match_all && filter->lo64_mask == 0ULL && !filter->match_ge64) ||
-      vocab->n_specials == 0U || start_pos >= text_len) {
+  if (special_filter_is_empty(filter) || vocab->n_specials == 0U || start_pos >= text_len) {
     return false;
   }
 #ifdef PTOK_CBMC
@@ -3329,7 +3576,9 @@ static bool find_earliest_special(
     size_t best_len = 0U;
     uint32_t best_tid = 0U;
     for (uint32_t s = 0U; s < vocab->n_specials; s++) {
-      if (!special_index_enabled(filter, s) || vocab->specials[s].first_byte != fb) {
+      if (vocab->specials[s].pad[0] != 0U ||
+          !special_index_enabled(filter, s) ||
+          vocab->specials[s].first_byte != fb) {
         continue;
       }
       size_t slen = (size_t)vocab->specials[s].len;
@@ -3350,22 +3599,19 @@ static bool find_earliest_special(
   return false;
 }
 
-static ptok_status_t encode_with_specials_impl(
+static ptok_status_t encode_with_special_filters(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
   size_t text_len,
-  const ptok_encode_opts_t *opts,
+  ptok_special_mode_t mode,
+  const special_filter_t *allowed,
+  const special_filter_t *disallowed,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *out_len,
   size_t *out_err_offset
 ) {
-  if (out_err_offset != NULL) {
-    *out_err_offset = 0U;
-  }
-  ptok_special_mode_t mode = opts == NULL ? PTOK_SPECIAL_DISALLOW_ALL : opts->special_mode;
-
   if (mode == PTOK_SPECIAL_IGNORE_ALL || vocab->n_specials == 0U) {
     size_t wp = 0U;
     ptok_status_t st = encode_span_ordinary_ex(
@@ -3377,39 +3623,10 @@ static ptok_status_t encode_with_specials_impl(
     return wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
   }
 
-  uint64_t valid_lo64 = vocab->n_specials >= 64U
-    ? ~0ULL
-    : ((1ULL << vocab->n_specials) - 1ULL);
-  special_filter_t allowed = {false, true, 0ULL, false};
-  special_filter_t disallowed = {false, true, 0ULL, false};
-
-  if (mode == PTOK_SPECIAL_DISALLOW_ALL) {
-    disallowed.match_all = true;
-    disallowed.match_none = false;
-  } else if (mode == PTOK_SPECIAL_ALLOW_ALL) {
-    allowed.match_all = true;
-    allowed.match_none = false;
-  } else if (mode == PTOK_SPECIAL_ALLOW_MASK) {
-    allowed.match_none = false;
-    allowed.lo64_mask = opts->allowed_mask & valid_lo64;
-    allowed.match_ge64 = false;
-
-    disallowed.match_none = false;
-    if (opts->use_custom_disallowed_mask) {
-      disallowed.lo64_mask = opts->disallowed_mask & valid_lo64;
-      disallowed.match_ge64 = false;
-    } else {
-      disallowed.lo64_mask = (~allowed.lo64_mask) & valid_lo64;
-      disallowed.match_ge64 = (vocab->n_specials > 64U);
-    }
-  } else {
-    return PTOK_ERR_INVALID_ARG;
-  }
-
   {
     size_t bad_pos = 0U, bad_len = 0U;
     uint32_t bad_tid = 0U;
-    if (find_earliest_special(vocab, &disallowed, text, 0U, text_len, &bad_pos, &bad_len, &bad_tid)) {
+    if (find_earliest_special(vocab, disallowed, text, 0U, text_len, &bad_pos, &bad_len, &bad_tid)) {
       *out_len = 0U;
       if (out_err_offset != NULL) {
         *out_err_offset = bad_pos;
@@ -3423,7 +3640,7 @@ static ptok_status_t encode_with_specials_impl(
   while (cur < text_len) {
     size_t hit_pos = 0U, hit_len = 0U;
     uint32_t hit_tid = 0U;
-    if (!find_earliest_special(vocab, &allowed, text, cur, text_len, &hit_pos, &hit_len, &hit_tid)) {
+    if (!find_earliest_special(vocab, allowed, text, cur, text_len, &hit_pos, &hit_len, &hit_tid)) {
       ptok_status_t st = encode_span_ordinary_ex(
         vocab, opt_enc, text + cur, text_len - cur, cur == 0U, out_tokens, out_cap, &wp);
       if (st != PTOK_OK) {
@@ -3454,6 +3671,131 @@ static ptok_status_t encode_with_specials_impl(
   return wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
 }
 
+static void populate_valid_special_mask_words(
+  const ptok_vocab_t *vocab,
+  uint64_t out_valid[PTOK_SPECIAL_BITSET_WORDS]
+) {
+  for (size_t w = 0U; w < PTOK_SPECIAL_BITSET_WORDS; w++) {
+    out_valid[w] = 0ULL;
+  }
+  uint32_t limit = vocab->n_specials <= PTOK_MAX_SPECIAL_TOKENS
+    ? vocab->n_specials
+    : PTOK_MAX_SPECIAL_TOKENS;
+  for (uint32_t s = 0U; s < limit; s++) {
+    if (vocab->specials[s].pad[0] == 0U) {
+      out_valid[s >> 6U] |= (1ULL << (s & 63U));
+    }
+  }
+}
+
+static ptok_status_t encode_with_specials_impl(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_encode_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+) {
+  if (out_err_offset != NULL) {
+    *out_err_offset = 0U;
+  }
+  ptok_special_mode_t mode = opts == NULL ? PTOK_SPECIAL_DISALLOW_ALL : opts->special_mode;
+
+  special_filter_t allowed;
+  special_filter_t disallowed;
+  memset(&allowed, 0, sizeof(allowed));
+  memset(&disallowed, 0, sizeof(disallowed));
+  allowed.match_none = true;
+  disallowed.match_none = true;
+
+  if (mode == PTOK_SPECIAL_IGNORE_ALL) {
+    /* handled in encode_with_special_filters */
+  } else if (mode == PTOK_SPECIAL_DISALLOW_ALL) {
+    disallowed.match_all = true;
+    disallowed.match_none = false;
+  } else if (mode == PTOK_SPECIAL_ALLOW_ALL) {
+    allowed.match_all = true;
+    allowed.match_none = false;
+  } else if (mode == PTOK_SPECIAL_ALLOW_MASK) {
+    uint64_t valid_words[PTOK_SPECIAL_BITSET_WORDS];
+    populate_valid_special_mask_words(vocab, valid_words);
+    allowed.match_none = false;
+    allowed.words[0] = opts->allowed_mask & valid_words[0];
+
+    disallowed.match_none = false;
+    if (opts->use_custom_disallowed_mask) {
+      disallowed.words[0] = opts->disallowed_mask & valid_words[0];
+    } else {
+      disallowed.words[0] = (~allowed.words[0]) & valid_words[0];
+      for (size_t w = 1U; w < PTOK_SPECIAL_BITSET_WORDS; w++) {
+        disallowed.words[w] = valid_words[w];
+      }
+    }
+  } else {
+    return PTOK_ERR_INVALID_ARG;
+  }
+
+  return encode_with_special_filters(
+    vocab, opt_enc, text, text_len, mode, &allowed, &disallowed,
+    out_tokens, out_cap, out_len, out_err_offset);
+}
+
+static ptok_status_t encode_with_bitset_impl(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_special_bitset_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+) {
+  if (out_err_offset != NULL) {
+    *out_err_offset = 0U;
+  }
+  ptok_special_mode_t mode = opts == NULL ? PTOK_SPECIAL_DISALLOW_ALL : opts->special_mode;
+
+  special_filter_t allowed;
+  special_filter_t disallowed;
+  memset(&allowed, 0, sizeof(allowed));
+  memset(&disallowed, 0, sizeof(disallowed));
+  allowed.match_none = true;
+  disallowed.match_none = true;
+
+  if (mode == PTOK_SPECIAL_IGNORE_ALL) {
+    /* handled in encode_with_special_filters */
+  } else if (mode == PTOK_SPECIAL_DISALLOW_ALL) {
+    disallowed.match_all = true;
+    disallowed.match_none = false;
+  } else if (mode == PTOK_SPECIAL_ALLOW_ALL) {
+    allowed.match_all = true;
+    allowed.match_none = false;
+  } else if (mode == PTOK_SPECIAL_ALLOW_MASK) {
+    uint64_t valid_words[PTOK_SPECIAL_BITSET_WORDS];
+    populate_valid_special_mask_words(vocab, valid_words);
+    allowed.match_none = false;
+    disallowed.match_none = false;
+    for (size_t w = 0U; w < PTOK_SPECIAL_BITSET_WORDS; w++) {
+      allowed.words[w] = opts->allowed_words[w] & valid_words[w];
+      if (opts->use_custom_disallowed) {
+        disallowed.words[w] = opts->disallowed_words[w] & valid_words[w];
+      } else {
+        disallowed.words[w] = (~allowed.words[w]) & valid_words[w];
+      }
+    }
+  } else {
+    return PTOK_ERR_INVALID_ARG;
+  }
+
+  return encode_with_special_filters(
+    vocab, opt_enc, text, text_len, mode, &allowed, &disallowed,
+    out_tokens, out_cap, out_len, out_err_offset);
+}
+
 ptok_status_t ptok_encode_reuse(
   ptok_encoder_t *enc,
   const uint8_t *text,
@@ -3471,12 +3813,12 @@ ptok_status_t ptok_encode_reuse(
   }
 #ifndef PTOK_CBMC
   encoder_sync_after_fork(enc);
-  atomic_fetch_add_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_add(&enc->in_flight_ops, 1U);
 #endif
   ptok_status_t st = encode_with_specials_impl(
     enc->vocab, enc, text, text_len, opts, out_tokens, out_cap, out_len, out_err_offset);
 #ifndef PTOK_CBMC
-  atomic_fetch_sub_explicit(&enc->in_flight_ops, 1U, memory_order_acq_rel);
+  ptok_atomic_u32_fetch_sub(&enc->in_flight_ops, 1U);
 #endif
   return st;
 }
@@ -3497,6 +3839,52 @@ ptok_status_t ptok_encode(
     return PTOK_ERR_INVALID_ARG;
   }
   return encode_with_specials_impl(
+    vocab, NULL, text, text_len, opts, out_tokens, out_cap, out_len, out_err_offset);
+}
+
+ptok_status_t ptok_encode_bitset_reuse(
+  ptok_encoder_t *enc,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_special_bitset_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+) {
+  if (enc == NULL || enc->vocab == NULL || out_len == NULL ||
+      (text_len > 0U && text == NULL) || (out_cap > 0U && out_tokens == NULL) ||
+      text_len > PTOK_MAX_INPUT_BYTES) {
+    return PTOK_ERR_INVALID_ARG;
+  }
+#ifndef PTOK_CBMC
+  encoder_sync_after_fork(enc);
+  ptok_atomic_u32_fetch_add(&enc->in_flight_ops, 1U);
+#endif
+  ptok_status_t st = encode_with_bitset_impl(
+    enc->vocab, enc, text, text_len, opts, out_tokens, out_cap, out_len, out_err_offset);
+#ifndef PTOK_CBMC
+  ptok_atomic_u32_fetch_sub(&enc->in_flight_ops, 1U);
+#endif
+  return st;
+}
+
+ptok_status_t ptok_encode_bitset(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_special_bitset_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+) {
+  if (vocab == NULL || out_len == NULL ||
+      (text_len > 0U && text == NULL) || (out_cap > 0U && out_tokens == NULL) ||
+      text_len > PTOK_MAX_INPUT_BYTES) {
+    return PTOK_ERR_INVALID_ARG;
+  }
+  return encode_with_bitset_impl(
     vocab, NULL, text, text_len, opts, out_tokens, out_cap, out_len, out_err_offset);
 }
 

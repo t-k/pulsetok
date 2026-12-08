@@ -1,5 +1,6 @@
 #define PTOK_CBMC 1
 #define PTOK_CBMC_COMPACT_UCAT 1
+#define PTOK_CBMC_NO_UNORM 1
 #define PTOK_SCALAR_SCANS 1
 #define PTOK_NO_PAIR2_CACHE 1
 #ifndef PTOK_SMALL_BPE_MAX
@@ -18,6 +19,7 @@
 #include "PtokWire.c"
 #include "ptok_utf8_ucat.c"
 #include "ptok_pretok.c"
+#include "ptok_unorm.c"
 #include "ptok_vocab.c"
 #ifndef PTOK_CBMC_NO_UNIGRAM
 #include "ptok_unigram.c"
@@ -59,6 +61,10 @@ void proof_pretok_metaspace(void) {
   check_pretok_profile(PTOK_PROFILE_METASPACE_SPLIT);
   check_pretok_profile(PTOK_PROFILE_METASPACE_NOSPLIT);
   check_pretok_profile(PTOK_PROFILE_RAW);
+  check_pretok_profile(PTOK_PROFILE_BERT);
+  check_pretok_profile(PTOK_PROFILE_WHITESPACE_SPLIT);
+  check_pretok_profile(PTOK_PROFILE_WHITESPACE);
+  check_pretok_profile(PTOK_PROFILE_CLIP);
 }
 
 /* Representative 8-byte alphabet covering every distinct byte regime:
@@ -782,4 +788,92 @@ void proof_bpe_linear_backtrack_equiv(void) {
   assert(bpe_merge_linear_backtrack_into(
            &v, NULL, NULL, 0U, 0U, f_pos, f_tok, f_mask, s_aca, 3U, ltoks, 3U, &ln, &lok) == PTOK_OK);
   assert(lok && ln == 3U && sn == 3U && ltoks[0] == 0U && ltoks[1] == 2U && ltoks[2] == 0U);
+}
+
+/* Harness 18 (Phase 4): BERT/CLIP pre-tokenizers + WordPiece greedy subword encoder +
+   WordPiece `##` / `cleanup` decoder bounds, `[UNK]` fallback, and roundtrip proof */
+void proof_wordpiece_and_bert_pretok_roundtrip(void) {
+  static const uint8_t k_wp_blob[10] = {
+    '[', 'U', 'N', 'K', ']', /* 0..5:  ID 0 "[UNK]" */
+    'a',                     /* 5..6:  ID 1 "a" */
+    '#', '#', 'b',           /* 6..9:  ID 2 "##b" */
+    '.'                      /* 9..10: ID 3 "." */
+  };
+  static const ptok_id_entry_t k_wp_ids[4] = {
+    {0U, 5U}, {5U, 1U}, {6U, 3U}, {9U, 1U}
+  };
+  ptok_hash_slot_t hslots[8];
+  for (uint32_t k = 0U; k < 8U; k++) {
+    hslots[k].rank = PTOK_RANK_NONE;
+    hslots[k].hash32 = 0U;
+    hslots[k].off = 0U;
+    hslots[k].len = 0U;
+  }
+  insert_fixture_mergeable(hslots, k_wp_blob, 0U, 5U, 0U);
+  insert_fixture_mergeable(hslots, k_wp_blob, 5U, 1U, 1U);
+  insert_fixture_mergeable(hslots, k_wp_blob, 6U, 3U, 2U);
+  insert_fixture_mergeable(hslots, k_wp_blob, 9U, 1U, 3U);
+
+  ptok_vocab_t v;
+  memset(&v, 0, sizeof(v));
+  v.profile = PTOK_PROFILE_BERT;
+  v.model_kind = PTOK_MODEL_WORDPIECE;
+  v.unk_id = 0U;
+  v.wp_max_chars = 2U;
+  v.v3_dec_flags = PTOK_V3_DEC_WORDPIECE | PTOK_V3_DEC_WP_CLEANUP;
+  v.cont_prefix_len = 2U;
+  v.cont_prefix[0] = '#';
+  v.cont_prefix[1] = '#';
+  v.n_mergeable = 4U;
+  v.max_token_id = 3U;
+  v.max_token_bytes = 5U;
+  v.hash_cap = 8U;
+  v.hash_mask = 7U;
+  v.hash_slots = hslots;
+  v.id_table = k_wp_ids;
+  v.blob = k_wp_blob;
+  v.blob_len = 10U;
+
+  /* (1) Full symbolic 1..2-byte WordPiece greedy subword encode + decode roundtrip & `[UNK]` fallback */
+  uint8_t sym[2] = {nondet_u8(), nondet_u8()};
+  __CPROVER_assume(
+    (sym[0] == 'a' || sym[0] == 'b' || sym[0] == 'c') &&
+    (sym[1] == 'a' || sym[1] == 'b' || sym[1] == 'c'));
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 1U && len <= 2U);
+
+  uint32_t toks[4];
+  size_t n_toks = 0U;
+  assert(ptok_wordpiece_encode_piece(&v, sym, len, toks, 4U, &n_toks) == PTOK_OK);
+  assert(n_toks >= 1U && n_toks <= 2U);
+
+  if (len == 2U && sym[0] == 'a' && sym[1] == 'b') {
+    assert(n_toks == 2U && toks[0] == 1U && toks[1] == 2U);
+  }
+  if (len == 2U && sym[0] == 'a' && sym[1] == 'c') {
+    /* Missing `"##c"` -> greedy backtrack fails -> emits single `[UNK]` */
+    assert(n_toks == 1U && toks[0] == 0U);
+  }
+
+  uint8_t dec[24];
+  size_t dec_len = 0U;
+  v.v3_dec_flags = PTOK_V3_DEC_WORDPIECE;
+  assert(ptok_decode_text(&v, toks, n_toks, dec, sizeof(dec), &dec_len) == PTOK_OK);
+  if (len == 2U && sym[0] == 'a' && sym[1] == 'b') {
+    assert(dec_len == 2U && dec[0] == 'a' && dec[1] == 'b');
+  }
+
+  /* (2) Concrete 3-byte `max_input_chars_per_word` overflow (`"aba"` > 2 -> `[UNK]`)
+         and end-to-end BERT pretok + WordPiece `cleanup` (`"a ."` -> `[1, 3]` -> `"a."`) */
+  static const uint8_t s_aba[3] = {'a', 'b', 'a'};
+  n_toks = 0U;
+  assert(ptok_wordpiece_encode_piece(&v, s_aba, 3U, toks, 4U, &n_toks) == PTOK_OK);
+  assert(n_toks == 1U && toks[0] == 0U);
+
+  v.v3_dec_flags = PTOK_V3_DEC_WORDPIECE | PTOK_V3_DEC_WP_CLEANUP;
+  static const uint8_t s_adot[3] = {'a', ' ', '.'};
+  assert(ptok_encode_ordinary(&v, s_adot, 3U, toks, 4U, &n_toks) == PTOK_OK);
+  assert(n_toks == 2U && toks[0] == 1U && toks[1] == 3U);
+  assert(ptok_decode_text(&v, toks, n_toks, dec, sizeof(dec), &dec_len) == PTOK_OK);
+  assert(dec_len == 2U && dec[0] == 'a' && dec[1] == '.');
 }

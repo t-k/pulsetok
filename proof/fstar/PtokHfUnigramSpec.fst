@@ -251,3 +251,180 @@ let lemma_viterbi_optimal_substructure
   = let Some e = v hd in
     let Some s_any = spec_unigram_decode v any_tl in
     lemma_append_cancel_left e.ue_bytes suffix s_any
+
+(* ==========================================================================
+   5. UAX #15 Hangul Algorithmic Syllable Decomposition & Composition Bijection
+   ========================================================================== *)
+
+let hangul_sbase : nat = 44032  (* 0xAC00 *)
+let hangul_lbase : nat = 4352   (* 0x1100 *)
+let hangul_vbase : nat = 4449   (* 0x1161 *)
+let hangul_tbase : nat = 4519   (* 0x11A7 *)
+let hangul_lcount : nat = 19
+let hangul_vcount : nat = 21
+let hangul_tcount : nat = 28
+let hangul_ncount : nat = 588   (* 21 * 28 *)
+let hangul_scount : nat = 11172 (* 19 * 588 *)
+
+type hangul_syllable = cp:nat{cp >= hangul_sbase /\ cp < hangul_sbase + hangul_scount}
+type hangul_jamo_triple = {
+  hj_l: (l:nat{l >= hangul_lbase /\ l < hangul_lbase + hangul_lcount});
+  hj_v: (v:nat{v >= hangul_vbase /\ v < hangul_vbase + hangul_vcount});
+  hj_t: (t:nat{t >= hangul_tbase /\ t < hangul_tbase + hangul_tcount});
+}
+
+let spec_hangul_decompose (s:hangul_syllable) : hangul_jamo_triple =
+  let s_idx = s - hangul_sbase in
+  let l = hangul_lbase + (s_idx / hangul_ncount) in
+  let v = hangul_vbase + ((s_idx % hangul_ncount) / hangul_tcount) in
+  let t = hangul_tbase + (s_idx % hangul_tcount) in
+  { hj_l = l; hj_v = v; hj_t = t }
+
+let spec_hangul_compose (j:hangul_jamo_triple) : hangul_syllable =
+  let l_idx = j.hj_l - hangul_lbase in
+  let v_idx = j.hj_v - hangul_vbase in
+  let t_idx = j.hj_t - hangul_tbase in
+  hangul_sbase + (l_idx * hangul_vcount + v_idx) * hangul_tcount + t_idx
+
+let lemma_hangul_decomp_compose_roundtrip (s:hangul_syllable)
+  : Lemma (ensures spec_hangul_compose (spec_hangul_decompose s) == s)
+  = ()
+
+let lemma_hangul_compose_decomp_roundtrip (j:hangul_jamo_triple)
+  : Lemma (ensures spec_hangul_decompose (spec_hangul_compose j) == j)
+  = ()
+
+(* ==========================================================================
+   6. WordPiece Greedy Subword Segmentation & Prefix-Stripping Soundness
+   ========================================================================== *)
+
+type wp_vocab = tok_id -> Tot (option (list U8.t))
+
+let rec spec_strip_prefix (pfx s:list U8.t) : Tot (option (list U8.t)) (decreases pfx) =
+  match pfx, s with
+  | [], _ -> Some s
+  | p :: ps, x :: xs -> if p = x then spec_strip_prefix ps xs else None
+  | _ :: _, [] -> None
+
+let rec lemma_strip_prefix_append (pfx rest:list U8.t)
+  : Lemma (ensures spec_strip_prefix pfx (L.append pfx rest) == Some rest)
+          (decreases pfx)
+  = match pfx with
+    | [] -> ()
+    | _ :: tl -> lemma_strip_prefix_append tl rest
+
+let rec lemma_strip_prefix_sound (pfx s rest:list U8.t)
+  : Lemma
+      (requires spec_strip_prefix pfx s == Some rest)
+      (ensures s == L.append pfx rest)
+      (decreases pfx)
+  = match pfx, s with
+    | [], _ -> ()
+    | _ :: ps, _ :: xs -> lemma_strip_prefix_sound ps xs rest
+
+let rec spec_wp_decode_cont
+  (v:wp_vocab)
+  (cont_pfx:list U8.t)
+  (toks:list tok_id)
+  : Tot (option (list U8.t)) (decreases toks)
+  = match toks with
+    | [] -> Some []
+    | id :: tl ->
+      (match v id with
+       | None -> None
+       | Some surf ->
+         (match spec_strip_prefix cont_pfx surf, spec_wp_decode_cont v cont_pfx tl with
+          | Some piece, Some rest -> Some (L.append piece rest)
+          | _, _ -> None))
+
+let spec_wordpiece_decode_word
+  (v:wp_vocab)
+  (cont_pfx:list U8.t)
+  (toks:list tok_id)
+  : Tot (option (list U8.t))
+  = match toks with
+    | [] -> Some []
+    | hd :: tl ->
+      (match v hd, spec_wp_decode_cont v cont_pfx tl with
+       | Some first_surf, Some rest -> Some (L.append first_surf rest)
+       | _, _ -> None)
+
+(* Abstract greedy longest-match oracle returning a positive-length split `(tok, rem)`
+   satisfying `v tok == Some (expected_pfx ++ matched)` and `bs == matched ++ rem` with `|rem| < |bs|`. *)
+noeq type wp_step_result (v:wp_vocab) (req_pfx bs:list U8.t) = {
+  ws_id: tok_id;
+  ws_matched: (m:list U8.t{Cons? m});
+  ws_rem: (r:list U8.t{
+    bs == L.append ws_matched r /\
+    L.length r < L.length bs /\
+    v ws_id == Some (L.append req_pfx ws_matched)});
+}
+
+type wp_step_oracle (v:wp_vocab) =
+  (req_pfx:list U8.t) -> (bs:list U8.t{Cons? bs}) -> Tot (option (wp_step_result v req_pfx bs))
+
+let rec spec_wp_encode_cont
+  (v:wp_vocab)
+  (cont_pfx:list U8.t)
+  (oracle:wp_step_oracle v)
+  (bs:list U8.t)
+  : Pure (option (list tok_id))
+      (requires True)
+      (ensures fun r ->
+        match r with
+        | None -> True
+        | Some toks -> spec_wp_decode_cont v cont_pfx toks == Some bs)
+      (decreases (L.length bs))
+  = match bs with
+    | [] -> Some []
+    | _ :: _ ->
+      (match oracle cont_pfx bs with
+       | None -> None
+       | Some stp ->
+         lemma_strip_prefix_append cont_pfx stp.ws_matched;
+         (match spec_wp_encode_cont v cont_pfx oracle stp.ws_rem with
+          | None -> None
+          | Some tl -> Some (stp.ws_id :: tl)))
+
+let spec_wordpiece_encode_word
+  (v:wp_vocab)
+  (cont_pfx:list U8.t)
+  (unk_id:tok_id)
+  (max_chars:nat)
+  (n_chars:nat)
+  (oracle:wp_step_oracle v)
+  (bs:list U8.t{Cons? bs})
+  : Pure (list tok_id)
+      (requires True)
+      (ensures fun toks ->
+        Cons? toks /\
+        (toks == [unk_id] \/
+         (n_chars <= max_chars /\ spec_wordpiece_decode_word v cont_pfx toks == Some bs)))
+  = if n_chars > max_chars then [unk_id]
+    else
+      match oracle [] bs with
+      | None -> [unk_id]
+      | Some stp ->
+        (match spec_wp_encode_cont v cont_pfx oracle stp.ws_rem with
+         | None -> [unk_id]
+         | Some tl -> stp.ws_id :: tl)
+
+let lemma_wordpiece_two_piece_at_max_chars
+  (v:wp_vocab)
+  (cont_pfx:list U8.t)
+  (unk_id:tok_id)
+  (max_chars:nat)
+  (oracle:wp_step_oracle v)
+  (bs:list U8.t{Cons? bs})
+  (stp0:wp_step_result v [] bs)
+  (stp1:wp_step_result v cont_pfx stp0.ws_rem)
+  : Lemma
+      (requires
+        Cons? stp0.ws_rem /\
+        stp1.ws_rem == [] /\
+        oracle [] bs == Some stp0 /\
+        oracle cont_pfx stp0.ws_rem == Some stp1)
+      (ensures
+        spec_wordpiece_encode_word v cont_pfx unk_id max_chars max_chars oracle bs ==
+        [stp0.ws_id; stp1.ws_id])
+  = ()

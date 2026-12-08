@@ -13,8 +13,8 @@ extern "C" {
 #define PTOK_MAX_INPUT_BYTES (268435456U)
 /* Maximum byte length of a single vocabulary token */
 #define PTOK_MAX_TOKEN_BYTES (4096U)
-/* Maximum special tokens per vocabulary handle (covers Llama-3 256+ and Qwen 150+ specials) */
-#define PTOK_MAX_SPECIAL_TOKENS (1024U)
+/* Maximum special tokens per vocabulary handle (covers `o200k_harmony` 1,091 specials, Llama-3 256+, Qwen 150+) */
+#define PTOK_MAX_SPECIAL_TOKENS (2048U)
 /* Sentinel rank representing an unmergeable/absent token */
 #define PTOK_RANK_NONE (0xFFFFFFFFU)
 
@@ -37,13 +37,18 @@ typedef enum ptok_profile {
   PTOK_PROFILE_METASPACE_SPLIT = 5,
   PTOK_PROFILE_METASPACE_NOSPLIT = 6,
   PTOK_PROFILE_RAW = 7,
-  PTOK_PROFILE_LLAMA3 = 8
+  PTOK_PROFILE_LLAMA3 = 8,
+  PTOK_PROFILE_BERT = 9,
+  PTOK_PROFILE_WHITESPACE_SPLIT = 10,
+  PTOK_PROFILE_WHITESPACE = 11,
+  PTOK_PROFILE_CLIP = 12
 } ptok_profile_t;
 
 typedef enum ptok_model_kind {
   PTOK_MODEL_BPE_BYTES = 0, /* tiktoken-style Byte-Level BPE (`merge_rank == token_id`) */
   PTOK_MODEL_BPE_PAIRS = 1, /* HuggingFace `tokenizer.json` BPE with explicit `(left_id, right_id)` merges */
-  PTOK_MODEL_UNIGRAM = 2    /* SentencePiece / HuggingFace `tokenizer.json` Unigram Viterbi DP */
+  PTOK_MODEL_UNIGRAM = 2,   /* SentencePiece / HuggingFace `tokenizer.json` Unigram Viterbi DP */
+  PTOK_MODEL_WORDPIECE = 3  /* BERT / MiniLM / BGE / Electra `tokenizer.json` greedy WordPiece */
 } ptok_model_kind_t;
 
 typedef enum ptok_metaspace_prepend {
@@ -83,6 +88,16 @@ typedef struct ptok_encode_opts {
   uint64_t disallowed_mask;  /* Bit i rejects specials[i] (i < 64) when use_custom_disallowed_mask */
   bool use_custom_disallowed_mask;
 } ptok_encode_opts_t;
+
+/* Extended 2,048-bit special-token bitset options supporting arbitrary per-token allow/disallow sets
+   across all `PTOK_MAX_SPECIAL_TOKENS` (2,048) entries (`bit (i % 64)` of `*_words[i / 64]`). */
+#define PTOK_SPECIAL_BITSET_WORDS (PTOK_MAX_SPECIAL_TOKENS / 64U)
+typedef struct ptok_special_bitset_opts {
+  ptok_special_mode_t special_mode;
+  uint64_t allowed_words[PTOK_SPECIAL_BITSET_WORDS];
+  uint64_t disallowed_words[PTOK_SPECIAL_BITSET_WORDS];
+  bool use_custom_disallowed;
+} ptok_special_bitset_opts_t;
 
 typedef struct ptok_vocab ptok_vocab_t;
 typedef struct ptok_encoder ptok_encoder_t;
@@ -160,6 +175,14 @@ void ptok_vocab_free(ptok_vocab_t *vocab);
 uint32_t ptok_vocab_max_token_id(const ptok_vocab_t *vocab);
 size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab);
 size_t ptok_vocab_special_count(const ptok_vocab_t *vocab);
+ptok_status_t ptok_vocab_special_info(
+  const ptok_vocab_t *vocab,
+  size_t index,
+  const uint8_t **out_bytes,
+  size_t *out_len,
+  uint32_t *out_token_id,
+  bool *out_is_special
+);
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
 ptok_model_kind_t ptok_vocab_model_kind(const ptok_vocab_t *vocab);
 
@@ -254,6 +277,28 @@ ptok_status_t ptok_encode_reuse(
   const uint8_t *text,
   size_t text_len,
   const ptok_encode_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+);
+
+ptok_status_t ptok_encode_bitset(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_special_bitset_opts_t *opts,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *out_len,
+  size_t *out_err_offset
+);
+
+ptok_status_t ptok_encode_bitset_reuse(
+  ptok_encoder_t *enc,
+  const uint8_t *text,
+  size_t text_len,
+  const ptok_special_bitset_opts_t *opts,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *out_len,

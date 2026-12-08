@@ -34,6 +34,28 @@ uint8_t ptok_ascii_lower_byte(uint8_t c)
   return c;
 }
 
+bool ptok_is_bert_cjk_cp(uint32_t cp)
+  _ensures(return <==> (
+    (cp >= 0x4E00U && cp <= 0x9FFFU) ||
+    (cp >= 0x3400U && cp <= 0x4DBFU) ||
+    (cp >= 0x20000U && cp <= 0x2A6DFU) ||
+    (cp >= 0x2A700U && cp <= 0x2B73FU) ||
+    (cp >= 0x2B740U && cp <= 0x2B81FU) ||
+    (cp >= 0x2B920U && cp <= 0x2CEAFU) ||
+    (cp >= 0xF900U && cp <= 0xFAFFU) ||
+    (cp >= 0x2F800U && cp <= 0x2FA1FU)))
+{
+  return
+    (cp >= 0x4E00U && cp <= 0x9FFFU) ||
+    (cp >= 0x3400U && cp <= 0x4DBFU) ||
+    (cp >= 0x20000U && cp <= 0x2A6DFU) ||
+    (cp >= 0x2A700U && cp <= 0x2B73FU) ||
+    (cp >= 0x2B740U && cp <= 0x2B81FU) ||
+    (cp >= 0x2B920U && cp <= 0x2CEAFU) ||
+    (cp >= 0xF900U && cp <= 0xFAFFU) ||
+    (cp >= 0x2F800U && cp <= 0x2FA1FU);
+}
+
 #ifndef C2PULSE
 
 #include "ptok_ucat_table.h"

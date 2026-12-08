@@ -66,9 +66,9 @@ verify_kernel() {
   echo "[pal] $label ... OK"
 }
 
-# 1. ptok_utf8_ucat.c (5 kernels)
+# 1. ptok_utf8_ucat.c (6 kernels)
 verify_kernel "ptok_utf8_ucat" "native/src/ptok_utf8_ucat.c" \
-  ptok_ucat_is_letter ptok_ucat_is_word_o200k ptok_ucat_is_ws ptok_ucat_is_non_ws_l_n ptok_ascii_lower_byte
+  ptok_ucat_is_letter ptok_ucat_is_word_o200k ptok_ucat_is_ws ptok_ucat_is_non_ws_l_n ptok_ascii_lower_byte ptok_is_bert_cjk_cp
 
 # 2. ptok_pretok.c (6 kernels)
 verify_kernel "ptok_pretok" "native/src/ptok_pretok.c" \
@@ -87,4 +87,4 @@ verify_kernel "ptok_bpe" "native/src/ptok_bpe.c" \
 verify_kernel "ptok_unigram" "native/src/ptok_unigram.c" \
   ptok_json_hex_nibble ptok_viterbi_score_better
 
-echo "All 23 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+echo "All 24 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

@@ -149,8 +149,14 @@ __attribute__((annotate("pal-pure"))) _Bool pal_c_assert_enabled(void);
 // pointer to its `field`. This is the portable definition; under C2PULSE the
 // translator pattern-matches this exact construct and lowers it to a verified
 // container projection, so no PAL-specific spelling is required.
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(C2PULSE)
+#include <stddef.h>
+#define _container_of(ptr, type, field) \
+    ((type *)((char *)(ptr) - offsetof(type, field)))
+#else
 #define _container_of(ptr, type, field) \
     ((type *)((char *)(ptr) - __builtin_offsetof(type, field)))
+#endif
 
 #define _preserves(p) _requires(p) _ensures(p)
 #define _allocated _refine((_slprop) _inline_pulse(freeable $(this)))

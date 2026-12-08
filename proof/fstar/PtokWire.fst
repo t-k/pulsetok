@@ -507,15 +507,20 @@ fn parse_hex_byte_token
   }
 }
 
-(* --- 5. Zero-Copy `PTOK` v1 & v2 Binary Header Magic & Parameter Validator --- *)
+(* --- 5. Zero-Copy `PTOK` v1, v2 & v3 Binary Header Magic & Parameter Validator --- *)
 
-(* v2 `flags` byte layout:
+(* v2/v3 `flags` byte layout:
      bit 0     (`f % 2`)       : `has_byte_fallback` (0..1)
-     bits 1..2 (`(f / 2) % 4`) : `model_kind` (0 = BPE_BYTES, 1 = BPE_PAIRS, 2 = UNIGRAM)
+     bits 1..2 (`(f / 2) % 4`) : `model_kind` (v2: 0..2 = BPE_BYTES, BPE_PAIRS, UNIGRAM; v3: 0..3 adds WORDPIECE)
      bits 3..7 (`f / 8`)       : `metaspace_prepend` (0 = NONE, 1 = ALWAYS, 2 = FIRST, 3 = UNCONDITIONAL; forces `f < 32`) *)
 let spec_valid_v2_flags (f:nat{f < 256}) : bool =
   ((f / 2) % 4) <= 2 &&
   (f / 8) <= 3
+
+(* In v3, all four 2-bit `model_kind` values `0..3` (BPE_BYTES, BPE_PAIRS, UNIGRAM, WORDPIECE) are valid,
+   so `flags` is valid iff `metaspace_prepend = f / 8 <= 3` (equivalently `f <= 31`). *)
+let spec_valid_v3_flags (f:nat{f < 256}) : bool =
+  f <= 31
 
 let spec_valid_ptok_header8 (s:Seq.seq U8.t{Seq.length s >= 8}) : bool =
   U8.v (Seq.index s 0) = 80 &&  (* 'P' *)
@@ -528,7 +533,10 @@ let spec_valid_ptok_header8 (s:Seq.seq U8.t{Seq.length s >= 8}) : bool =
     U8.v (Seq.index s 7) = 0) ||
    (U8.v (Seq.index s 4) = 2 &&
     U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 8 &&
-    spec_valid_v2_flags (U8.v (Seq.index s 7))))
+    spec_valid_v2_flags (U8.v (Seq.index s 7))) ||
+   (U8.v (Seq.index s 4) = 3 &&
+    U8.v (Seq.index s 5) >= 1 && U8.v (Seq.index s 5) <= 12 &&
+    spec_valid_v3_flags (U8.v (Seq.index s 7))))
 
 fn ptok_check_magic8
   (hdr:array U8.t)
@@ -565,6 +573,9 @@ fn ptok_check_magic8
       (U8.gte prof 1uy && U8.lte prof 8uy &&
        U8.lte mkind 2uy &&
        U8.lte mprep 3uy)
+    } else if (ver = 3uy) {
+      (U8.gte prof 1uy && U8.lte prof 12uy &&
+       U8.lte flg 31uy)
     } else {
       false
     }

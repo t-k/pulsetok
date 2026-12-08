@@ -1,9 +1,27 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "pulsetok.h"
 
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static uint64_t monotonic_ns(void) {
+  LARGE_INTEGER cnt, freq;
+  QueryPerformanceCounter(&cnt);
+  QueryPerformanceFrequency(&freq);
+  uint64_t q = (uint64_t)cnt.QuadPart / (uint64_t)freq.QuadPart;
+  uint64_t r = (uint64_t)cnt.QuadPart % (uint64_t)freq.QuadPart;
+  return q * 1000000000ULL + (r * 1000000000ULL) / (uint64_t)freq.QuadPart;
+}
+#else
 #include <time.h>
 
 static uint64_t monotonic_ns(void) {
@@ -11,6 +29,7 @@ static uint64_t monotonic_ns(void) {
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+#endif
 
 static int hex_val(char c) {
   if (c >= '0' && c <= '9') return c - '0';

@@ -3,8 +3,8 @@ set -eu
 cd "$(dirname "$0")/.."
 
 PY_VER="3.12"
-PYINC=$(uv run --python "$PY_VER" python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
-EXTSUF=$(uv run --python "$PY_VER" python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+PYINC=$(uv run --no-project --python "$PY_VER" python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
+EXTSUF=$(uv run --no-project --python "$PY_VER" python3 -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
 
 mkdir -p build
 
@@ -15,6 +15,7 @@ mkdir -p build
   native/generated/PtokWire.c \
   native/src/ptok_utf8_ucat.c \
   native/src/ptok_pretok.c \
+  native/src/ptok_unorm.c \
   native/src/ptok_vocab.c \
   native/src/ptok_unigram.c \
   native/src/ptok_hf_json.c \
@@ -46,7 +47,7 @@ with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
     -o "${TD_ROOT}/tokendagger/_tokendagger_core${EXTSUF}"
 fi
 
-uv run --python "$PY_VER" --no-build \
+uv run --no-project --python "$PY_VER" --no-build \
   --with tiktoken==0.14.0 \
   --with gigatoken==0.11.0 \
   --with rs-bpe==0.1.0 \

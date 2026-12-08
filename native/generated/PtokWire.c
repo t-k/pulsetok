@@ -32,7 +32,7 @@ bool PtokWire_ptok_check_magic8(uint8_t *hdr, uint32_t size)
       return prof >= 1U && prof <= 8U && mkind <= 2U && mprep <= 3U;
     }
     else
-      return false;
+      return ver == 3U && prof >= 1U && prof <= 12U && flg <= 31U;
   }
 }
 

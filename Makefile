@@ -1,38 +1,55 @@
+UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 ifeq ($(origin CC),default)
+ifeq ($(UNAME_S),Darwin)
 CC := /usr/bin/clang
+else
+CC := cc
 endif
+endif
+
+ifeq ($(UNAME_S),Darwin)
+SHLIB_EXT := dylib
+SHLIB_FLAGS := -dynamiclib -fPIC
+LDFLAGS_PLAT :=
+else
+SHLIB_EXT := so
+SHLIB_FLAGS := -shared -fPIC
+LDFLAGS_PLAT := -pthread
+endif
+
 CFLAGS ?= -std=c11 -O3 -flto -Wall -Wextra -Werror
 CPPFLAGS ?= -Inative/runtime -Inative/include -Inative/generated -Inative/src
 
 GEN_SRCS := native/generated/PtokWire.c
-CORE_SRCS := native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c
+CORE_SRCS := native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c
 LIB_SRCS := $(GEN_SRCS) $(CORE_SRCS)
+SHLIB_TARGET := build/libpulsetok.$(SHLIB_EXT)
 
 .PHONY: all build test diff-test bench verify-ucat verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean
 
 all: build
 
-build: build/test_main build/ptok_cli build/libpulsetok.dylib
+build: build/test_main build/ptok_cli $(SHLIB_TARGET)
 
 build/test_main: $(LIB_SRCS) test/test_main.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) test/test_main.c -o build/test_main
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS_PLAT) -o build/test_main
 
 build/ptok_cli: $(LIB_SRCS) tools/ptok_cli.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/ptok_cli.c -o build/ptok_cli
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/ptok_cli.c $(LDFLAGS_PLAT) -o build/ptok_cli
 
-build/libpulsetok.dylib: $(LIB_SRCS)
+$(SHLIB_TARGET): $(LIB_SRCS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -dynamiclib -fPIC $(CPPFLAGS) $(LIB_SRCS) -o build/libpulsetok.dylib
+	$(CC) $(CFLAGS) $(SHLIB_FLAGS) $(CPPFLAGS) $(LIB_SRCS) $(LDFLAGS_PLAT) -o $(SHLIB_TARGET)
 
 test: build/test_main build/ptok_cli
 	./build/test_main
 
-diff-test: build/ptok_cli build/libpulsetok.dylib
+diff-test: build/ptok_cli $(SHLIB_TARGET)
 	sh scripts/run-diff-test.sh
 
-bench: build/ptok_cli build/libpulsetok.dylib
+bench: build/ptok_cli $(SHLIB_TARGET)
 	sh scripts/run-bench.sh
 
 verify-ucat:

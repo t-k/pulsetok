@@ -1,4 +1,7 @@
+.venv/
 build/
+dist/
+*.egg-info/
 docs.local/
 .worktree/
 *.o
@@ -6,5 +9,5 @@ docs.local/
 *.dylib
 *.so
 .DS_Store
-tools/__pycache__/
+__pycache__/
 *.pyc

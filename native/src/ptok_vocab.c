@@ -102,13 +102,10 @@ uint32_t ptok_read_le32(_array const uint8_t *in_buf, size_t cap, size_t off)
 #include <stdlib.h>
 #include <string.h>
 #ifndef PTOK_CBMC
-#include <fcntl.h>
 #include <stdio.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #endif
 #ifdef PTOK_CBMC
+#include <assert.h>
 #undef memcpy
 #undef memmove
 #undef memset
@@ -440,6 +437,54 @@ static const ptok_special_def_t k_o200k_specials[] = {
   {"<|endofprompt|>", 200018U}
 };
 
+#ifndef PTOK_CBMC
+typedef struct harmony_preset_table {
+  ptok_special_def_t defs[1091];
+  char names[1075][24];
+} harmony_preset_table_t;
+
+static ptok_atomic_ptr g_harmony_preset_ptr = PTOK_ATOMIC_INIT(NULL);
+
+static const harmony_preset_table_t *get_o200k_harmony_preset(void) {
+  void *cur = ptok_atomic_ptr_load_acq(&g_harmony_preset_ptr);
+  if (cur != NULL) {
+    return (const harmony_preset_table_t *)cur;
+  }
+  harmony_preset_table_t *t = (harmony_preset_table_t *)calloc(1U, sizeof(harmony_preset_table_t));
+  if (t == NULL) {
+    return NULL;
+  }
+  size_t idx = 0U;
+  t->defs[idx++] = (ptok_special_def_t){"<|endoftext|>", 199999U};
+  t->defs[idx++] = (ptok_special_def_t){"<|endofprompt|>", 200018U};
+  t->defs[idx++] = (ptok_special_def_t){"<|startoftext|>", 199998U};
+  t->defs[idx++] = (ptok_special_def_t){"<|reserved_200000|>", 200000U};
+  t->defs[idx++] = (ptok_special_def_t){"<|reserved_200001|>", 200001U};
+  t->defs[idx++] = (ptok_special_def_t){"<|return|>", 200002U};
+  t->defs[idx++] = (ptok_special_def_t){"<|constrain|>", 200003U};
+  t->defs[idx++] = (ptok_special_def_t){"<|reserved_200004|>", 200004U};
+  t->defs[idx++] = (ptok_special_def_t){"<|channel|>", 200005U};
+  t->defs[idx++] = (ptok_special_def_t){"<|start|>", 200006U};
+  t->defs[idx++] = (ptok_special_def_t){"<|end|>", 200007U};
+  t->defs[idx++] = (ptok_special_def_t){"<|message|>", 200008U};
+  t->defs[idx++] = (ptok_special_def_t){"<|reserved_200009|>", 200009U};
+  t->defs[idx++] = (ptok_special_def_t){"<|reserved_200010|>", 200010U};
+  t->defs[idx++] = (ptok_special_def_t){"<|reserved_200011|>", 200011U};
+  t->defs[idx++] = (ptok_special_def_t){"<|call|>", 200012U};
+  for (uint32_t id = 200013U; id < 201088U; id++) {
+    size_t ni = (size_t)(id - 200013U);
+    snprintf(t->names[ni], sizeof(t->names[ni]), "<|reserved_%u|>", id);
+    t->defs[idx++] = (ptok_special_def_t){t->names[ni], id};
+  }
+  void *actual = NULL;
+  if (ptok_atomic_ptr_cas_null(&g_harmony_preset_ptr, (void *)t, &actual)) {
+    return t;
+  }
+  free(t);
+  return (const harmony_preset_table_t *)actual;
+}
+#endif
+
 ptok_status_t ptok_preset_lookup(
   const char *encoding_name,
   ptok_profile_t *out_profile,
@@ -474,6 +519,18 @@ ptok_status_t ptok_preset_lookup(
     *out_n_specials = sizeof(k_o200k_specials) / sizeof(k_o200k_specials[0]);
     return PTOK_OK;
   }
+#ifndef PTOK_CBMC
+  if (strcmp(encoding_name, "o200k_harmony") == 0) {
+    const harmony_preset_table_t *ht = get_o200k_harmony_preset();
+    if (ht == NULL) {
+      return PTOK_ERR_OOM;
+    }
+    *out_profile = PTOK_PROFILE_O200K;
+    *out_specials = ht->defs;
+    *out_n_specials = 1091U;
+    return PTOK_OK;
+  }
+#endif
   return PTOK_ERR_INVALID_ARG;
 }
 
@@ -554,6 +611,7 @@ static inline bool ieee754_double_is_finite(uint64_t bits) {
 
 typedef struct image_offsets {
   size_t off_v2_ext;
+  size_t off_v3_ext;
   size_t off_byte_rank;
   size_t off_pair2;
   size_t off_hash;
@@ -581,9 +639,13 @@ static bool compute_image_section_offsets_v12(
   const size_t img_max = 0x7FFFFFFFU;
   memset(out, 0, sizeof(*out));
   size_t cur = PTOK_IMAGE_HEADER_BYTES;
-  if (ver == 2U) {
+  if (ver >= 2U) {
     out->off_v2_ext = cur;
     if (!ptok_checked_add_bounded(cur, PTOK_V2_EXT_HDR_BYTES, img_max, &cur)) return false;
+  }
+  if (ver == 3U) {
+    out->off_v3_ext = cur;
+    if (!ptok_checked_add_bounded(cur, PTOK_V3_EXT_HDR_BYTES, img_max, &cur)) return false;
   }
   out->off_byte_rank = cur;
   if (!ptok_checked_add_bounded(cur, 256U * sizeof(uint32_t), img_max, &cur)) return false;
@@ -601,17 +663,17 @@ static bool compute_image_section_offsets_v12(
   out->off_spec = cur;
   if (!ptok_checked_add_bounded(cur, (size_t)n_specials * sizeof(ptok_special_entry_t), img_max, &cur)) return false;
   out->off_pair_merges = cur;
-  if (ver == 2U && pair_merge_cap > 0U) {
+  if (ver >= 2U && pair_merge_cap > 0U) {
     if ((size_t)pair_merge_cap > img_max / sizeof(ptok_pair_merge_slot_t)) return false;
     if (!ptok_checked_add_bounded(cur, (size_t)pair_merge_cap * sizeof(ptok_pair_merge_slot_t), img_max, &cur)) return false;
   }
   out->off_unigram_nodes = cur;
-  if (ver == 2U && n_unigram_nodes > 0U) {
+  if (ver >= 2U && n_unigram_nodes > 0U) {
     if ((size_t)n_unigram_nodes > img_max / sizeof(ptok_unigram_node_t)) return false;
     if (!ptok_checked_add_bounded(cur, (size_t)n_unigram_nodes * sizeof(ptok_unigram_node_t), img_max, &cur)) return false;
   }
   out->off_unigram_edges = cur;
-  if (ver == 2U && n_unigram_edges > 0U) {
+  if (ver >= 2U && n_unigram_edges > 0U) {
     if ((size_t)n_unigram_edges > img_max / sizeof(ptok_unigram_edge_t)) return false;
     if (!ptok_checked_add_bounded(cur, (size_t)n_unigram_edges * sizeof(ptok_unigram_edge_t), img_max, &cur)) return false;
   }
@@ -672,7 +734,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   uint8_t hash_exp = image[6U];
   uint8_t flg = image[7U];
 #ifndef PTOK_CBMC
-  if (ver == 2U && ((uintptr_t)image % 8U) != 0U) {
+  if (ver >= 2U && ((uintptr_t)image % 8U) != 0U) {
     return PTOK_ERR_INVALID_ARG;
   }
 #endif
@@ -680,7 +742,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   ptok_model_kind_t model_kind = PTOK_MODEL_BPE_BYTES;
   ptok_metaspace_prepend_t metaspace_prepend = PTOK_METASPACE_NONE;
   bool has_byte_fallback = false;
-  if (ver == 2U) {
+  if (ver >= 2U) {
     has_byte_fallback = ((flg & 1U) != 0U);
     model_kind = (ptok_model_kind_t)((flg / 2U) % 4U);
     metaspace_prepend = (ptok_metaspace_prepend_t)(flg / 8U);
@@ -698,8 +760,9 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   uint32_t hash_cap = 1U << hash_exp;
   uint32_t min_mergeable = (ver == 1U || model_kind == PTOK_MODEL_BPE_BYTES) ? 256U : 1U;
   uint32_t min_max_id = (ver == 1U || model_kind == PTOK_MODEL_BPE_BYTES) ? 255U : 0U;
+  uint32_t max_specs_for_ver = (ver <= 2U) ? 1024U : PTOK_MAX_SPECIAL_TOKENS;
   if (n_mergeable < min_mergeable || n_mergeable > (hash_cap >> 1U) ||
-      n_specials > PTOK_MAX_SPECIAL_TOKENS ||
+      n_specials > max_specs_for_ver ||
       max_token_id < min_max_id || max_token_id > 2097152U ||
       max_token_bytes == 0U || max_token_bytes > PTOK_MAX_TOKEN_BYTES ||
       has_pair2 > 1U || (size_t)total_bytes != image_len) {
@@ -723,9 +786,25 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   uint32_t n_unigram_nodes = 0U;
   uint32_t n_unigram_edges = 0U;
   double unk_log_score = -10.0;
+  uint32_t wp_max_chars = 100U;
+  uint32_t v3_dec_flags = 0U;
+  uint8_t norm_steps[PTOK_MAX_NORM_STEPS];
+  memset(norm_steps, 0, sizeof(norm_steps));
+  uint8_t cont_prefix_len = 0U;
+  uint8_t end_suffix_len = 0U;
+  uint8_t dec_strip_byte = 0U;
+  uint8_t dec_strip_start = 0U;
+  uint8_t dec_strip_stop = 0U;
+  bool has_nonspecial_added = false;
+  uint8_t cont_prefix[16];
+  uint8_t end_suffix[16];
+  memset(cont_prefix, 0, sizeof(cont_prefix));
+  memset(end_suffix, 0, sizeof(end_suffix));
 
-  if (ver == 2U) {
-    if (image_len < PTOK_IMAGE_HEADER_BYTES + PTOK_V2_EXT_HDR_BYTES) {
+  if (ver >= 2U) {
+    size_t min_hdr = PTOK_IMAGE_HEADER_BYTES + PTOK_V2_EXT_HDR_BYTES +
+                     (ver == 3U ? PTOK_V3_EXT_HDR_BYTES : 0U);
+    if (image_len < min_hdr) {
       return PTOK_ERR_CORRUPT_VOCAB;
     }
     const size_t eoff = PTOK_IMAGE_HEADER_BYTES;
@@ -754,6 +833,44 @@ ptok_status_t ptok_vocab_from_image_borrowed(
     }
     memcpy(&unk_log_score, &ubits, sizeof(double));
 
+    if (ver == 3U) {
+      const size_t v3off = PTOK_IMAGE_HEADER_BYTES + PTOK_V2_EXT_HDR_BYTES;
+      wp_max_chars = ptok_read_le32(image, image_len, v3off + 0U);
+      v3_dec_flags = ptok_read_le32(image, image_len, v3off + 4U);
+      if (v3_dec_flags > 31U) {
+        return PTOK_ERR_CORRUPT_VOCAB;
+      }
+      memcpy(norm_steps, image + v3off + 8U, PTOK_MAX_NORM_STEPS);
+      bool saw_zero_op = false;
+      for (size_t ns = 0U; ns < PTOK_MAX_NORM_STEPS; ns++) {
+        if (norm_steps[ns] > PTOK_NORM_OP_MAX || (saw_zero_op && norm_steps[ns] != 0U)) {
+          return PTOK_ERR_CORRUPT_VOCAB;
+        }
+        if (norm_steps[ns] == 0U) saw_zero_op = true;
+      }
+      cont_prefix_len = image[v3off + 16U];
+      end_suffix_len = image[v3off + 17U];
+      dec_strip_byte = image[v3off + 18U];
+      dec_strip_start = image[v3off + 19U];
+      dec_strip_stop = image[v3off + 20U];
+      uint8_t ns_flag = image[v3off + 21U];
+      if (cont_prefix_len > PTOK_MAX_AFFIX_BYTES || end_suffix_len > PTOK_MAX_AFFIX_BYTES || ns_flag > 1U) {
+        return PTOK_ERR_CORRUPT_VOCAB;
+      }
+      has_nonspecial_added = (ns_flag != 0U);
+      for (size_t rp = 22U; rp < 32U; rp++) {
+        if (image[v3off + rp] != 0U) return PTOK_ERR_CORRUPT_VOCAB;
+      }
+      memcpy(cont_prefix, image + v3off + 32U, 16U);
+      memcpy(end_suffix, image + v3off + 48U, 16U);
+      for (size_t z = cont_prefix_len; z < 16U; z++) {
+        if (cont_prefix[z] != 0U) return PTOK_ERR_CORRUPT_VOCAB;
+      }
+      for (size_t z = end_suffix_len; z < 16U; z++) {
+        if (end_suffix[z] != 0U) return PTOK_ERR_CORRUPT_VOCAB;
+      }
+    }
+
     if (model_kind == PTOK_MODEL_BPE_BYTES) {
       if (pair_merge_exp != 0U || n_pair_merges != 0U ||
           n_unigram_nodes != 0U || n_unigram_edges != 0U) {
@@ -776,6 +893,12 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           n_unigram_edges > 16777216U ||
           unk_id > max_token_id ||
           unk_log_score < -1.0e200 || unk_log_score > 1.0e200) {
+        return PTOK_ERR_CORRUPT_VOCAB;
+      }
+    } else if (ver == 3U && model_kind == PTOK_MODEL_WORDPIECE) {
+      if (pair_merge_exp != 0U || n_pair_merges != 0U ||
+          n_unigram_nodes != 0U || n_unigram_edges != 0U ||
+          unk_id > max_token_id || wp_max_chars == 0U || wp_max_chars > 65536U) {
         return PTOK_ERR_CORRUPT_VOCAB;
       }
     } else {
@@ -806,15 +929,15 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   const ptok_id_entry_t *id_table = (const ptok_id_entry_t *)(const void *)(image + offs.off_id);
   const ptok_special_entry_t *specials = (const ptok_special_entry_t *)(const void *)(image + offs.off_spec);
   const ptok_pair_merge_slot_t *pair_merges =
-    (ver == 2U && pair_merge_cap > 0U)
+    (ver >= 2U && pair_merge_cap > 0U)
       ? (const ptok_pair_merge_slot_t *)(const void *)(image + offs.off_pair_merges)
       : NULL;
   const ptok_unigram_node_t *unigram_nodes =
-    (ver == 2U && n_unigram_nodes > 0U)
+    (ver >= 2U && n_unigram_nodes > 0U)
       ? (const ptok_unigram_node_t *)(const void *)(image + offs.off_unigram_nodes)
       : NULL;
   const ptok_unigram_edge_t *unigram_edges =
-    (ver == 2U && n_unigram_edges > 0U)
+    (ver >= 2U && n_unigram_edges > 0U)
       ? (const ptok_unigram_edge_t *)(const void *)(image + offs.off_unigram_edges)
       : NULL;
   const uint8_t *blob = image + offs.off_blob;
@@ -824,9 +947,14 @@ ptok_status_t ptok_vocab_from_image_borrowed(
     uint32_t off = specials[s].off;
     uint32_t len = specials[s].len;
     uint32_t tid = specials[s].token_id;
+    uint8_t max_pad0 = (ver == 3U && has_nonspecial_added) ? 2U : 0U;
+    bool id_match = (ver == 3U)
+      ? (id_table[tid].off != PTOK_RANK_NONE)
+      : (id_table[tid].off == off && id_table[tid].len == len);
     if (len == 0U || len > max_token_bytes || off > blob_len || blob_len - off < len ||
-        tid > max_token_id || id_table[tid].off != off || id_table[tid].len != len ||
-        specials[s].first_byte != blob[off]) {
+        tid > max_token_id || !id_match ||
+        specials[s].first_byte != blob[off] ||
+        specials[s].pad[0] > max_pad0 || specials[s].pad[1] != 0U || specials[s].pad[2] != 0U) {
       return PTOK_ERR_CORRUPT_VOCAB;
     }
     for (uint32_t j = 0U; j < len; j++) {
@@ -859,7 +987,12 @@ ptok_status_t ptok_vocab_from_image_borrowed(
     }
     for (uint32_t s = 0U; s < n_specials; s++) {
       uint32_t tid = specials[s].token_id;
-      if (id_kind[tid] != 0U) {
+      if (id_kind[tid] == 0U) {
+        if (id_table[tid].off != specials[s].off || id_table[tid].len != specials[s].len) {
+          free(id_kind);
+          return PTOK_ERR_CORRUPT_VOCAB;
+        }
+      } else if (ver < 3U || id_kind[tid] != 2U) {
         free(id_kind);
         return PTOK_ERR_CORRUPT_VOCAB;
       }
@@ -888,7 +1021,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           return PTOK_ERR_CORRUPT_VOCAB;
         }
         bool id_ok = (id_table[r].off == off && id_table[r].len == len);
-        if (!id_ok && ver == 2U && decode_byte_fallback && len == 6U) {
+        if (!id_ok && ver >= 2U && decode_byte_fallback && len == 6U) {
           uint8_t fb_val = 0U;
           if (PtokWire_parse_hex_byte_token((uint8_t *)(blob + off), 6U, &fb_val) &&
               id_table[r].off != PTOK_RANK_NONE && id_table[r].len == 1U &&
@@ -938,7 +1071,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           return PTOK_ERR_CORRUPT_VOCAB;
         }
         bool byte_map_ok = (id_table[r].len == 1U && blob[id_table[r].off] == (uint8_t)b);
-        if (!byte_map_ok && ver == 2U && has_byte_fallback && !decode_byte_fallback &&
+        if (!byte_map_ok && ver >= 2U && has_byte_fallback && !decode_byte_fallback &&
             id_table[r].len == 6U) {
           uint8_t fb_val = 0U;
           if (PtokWire_parse_hex_byte_token((uint8_t *)(blob + id_table[r].off), 6U, &fb_val) &&
@@ -1037,9 +1170,16 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           uint32_t ll = surf_len_by_id[lid];
           uint32_t rl = surf_len_by_id[rid];
           uint32_t ml = surf_len_by_id[mid];
-          if (ll + rl != ml ||
+          uint32_t r_off = surf_off_by_id[rid];
+          uint32_t r_eff_len = rl;
+          if (cont_prefix_len > 0U && rl > cont_prefix_len &&
+              memcmp(blob + r_off, cont_prefix, (size_t)cont_prefix_len) == 0) {
+            r_off += cont_prefix_len;
+            r_eff_len -= cont_prefix_len;
+          }
+          if (ll + r_eff_len != ml ||
               memcmp(blob + surf_off_by_id[lid], blob + surf_off_by_id[mid], (size_t)ll) != 0 ||
-              memcmp(blob + surf_off_by_id[rid], blob + surf_off_by_id[mid] + ll, (size_t)rl) != 0) {
+              memcmp(blob + r_off, blob + surf_off_by_id[mid] + ll, (size_t)r_eff_len) != 0) {
             free(surf_off_by_id);
             free(surf_len_by_id);
             free(id_kind);
@@ -1234,6 +1374,17 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   v->n_unigram_edges = n_unigram_edges;
   v->unigram_nodes = unigram_nodes;
   v->unigram_edges = unigram_edges;
+  v->wp_max_chars = wp_max_chars;
+  v->v3_dec_flags = v3_dec_flags;
+  memcpy(v->norm_steps, norm_steps, PTOK_MAX_NORM_STEPS);
+  v->cont_prefix_len = cont_prefix_len;
+  v->end_suffix_len = end_suffix_len;
+  v->dec_strip_byte = dec_strip_byte;
+  v->dec_strip_start = dec_strip_start;
+  v->dec_strip_stop = dec_strip_stop;
+  v->has_nonspecial_added = has_nonspecial_added;
+  memcpy(v->cont_prefix, cont_prefix, 16U);
+  memcpy(v->end_suffix, end_suffix, 16U);
   populate_special_masks(v);
   *out_vocab = v;
   return PTOK_OK;
@@ -1247,7 +1398,26 @@ ptok_status_t ptok_vocab_build_from_desc(
     return PTOK_ERR_INVALID_ARG;
   }
   *out_vocab = NULL;
-  bool emit_v1 = (desc->model_kind == PTOK_MODEL_BPE_BYTES &&
+  bool has_spec_id_alias = false;
+  for (size_t s = 0U; s < desc->n_specials && !has_spec_id_alias; s++) {
+    for (size_t prev = 0U; prev < s; prev++) {
+      if (desc->specials[prev].token_id == desc->specials[s].token_id) {
+        has_spec_id_alias = true;
+        break;
+      }
+    }
+  }
+  bool need_v3 = (desc->model_kind == PTOK_MODEL_WORDPIECE ||
+                  desc->profile > PTOK_PROFILE_LLAMA3 ||
+                  desc->norm_steps[0] != PTOK_NORM_OP_NONE ||
+                  desc->cont_prefix_len > 0U ||
+                  desc->end_suffix_len > 0U ||
+                  desc->v3_dec_flags != 0U ||
+                  desc->has_nonspecial_added ||
+                  desc->n_specials > 1024U ||
+                  has_spec_id_alias);
+  bool emit_v1 = (!need_v3 &&
+                  desc->model_kind == PTOK_MODEL_BPE_BYTES &&
                   desc->profile >= PTOK_PROFILE_R50K &&
                   desc->profile <= PTOK_PROFILE_O200K &&
                   desc->metaspace_prepend == PTOK_METASPACE_NONE &&
@@ -1255,7 +1425,7 @@ ptok_status_t ptok_vocab_build_from_desc(
                   !desc->decode_byte_fallback &&
                   !desc->decode_metaspace &&
                   !desc->byte_level_prefix_space);
-  uint8_t ver = emit_v1 ? 1U : 2U;
+  uint8_t ver = need_v3 ? 3U : (emit_v1 ? 1U : 2U);
 
   size_t min_items = (ver == 1U || desc->model_kind == PTOK_MODEL_BPE_BYTES) ? 256U : 1U;
   if (desc->n_mergeables < min_items || desc->n_mergeables > 2097152U ||
@@ -1342,7 +1512,7 @@ ptok_status_t ptok_vocab_build_from_desc(
   ptok_id_entry_t *id_table = (ptok_id_entry_t *)(void *)(img + offs.off_id);
   ptok_special_entry_t *spec_table = (ptok_special_entry_t *)(void *)(img + offs.off_spec);
   ptok_pair_merge_slot_t *pm_table =
-    (ver == 2U && pair_merge_cap > 0U)
+    (ver >= 2U && pair_merge_cap > 0U)
       ? (ptok_pair_merge_slot_t *)(void *)(img + offs.off_pair_merges)
       : NULL;
   uint8_t *blob_out = img + offs.off_blob;
@@ -1424,24 +1594,30 @@ ptok_status_t ptok_vocab_build_from_desc(
     uint32_t tid = desc->specials[s].token_id;
     uint32_t soff = desc->specials[s].off;
     uint32_t slen = desc->specials[s].len;
-    if (id_table[tid].off != PTOK_RANK_NONE) {
-      free(img);
-      return PTOK_ERR_CORRUPT_VOCAB;
-    }
+    bool alias_prev = false;
     for (size_t prev = 0U; prev < s; prev++) {
       if (desc->specials[prev].len == slen &&
           memcmp(blob_out + desc->specials[prev].off, blob_out + soff, (size_t)slen) == 0) {
         free(img);
         return PTOK_ERR_CORRUPT_VOCAB;
       }
+      if (desc->specials[prev].token_id == tid) {
+        alias_prev = true;
+      }
     }
-    id_table[tid].off = soff;
-    id_table[tid].len = slen;
+    if (id_table[tid].off != PTOK_RANK_NONE && !alias_prev) {
+      free(img);
+      return PTOK_ERR_CORRUPT_VOCAB;
+    }
+    if (!alias_prev) {
+      id_table[tid].off = soff;
+      id_table[tid].len = slen;
+    }
     spec_table[s].off = soff;
     spec_table[s].len = slen;
     spec_table[s].token_id = tid;
     spec_table[s].first_byte = blob_out[soff];
-    spec_table[s].pad[0] = 0U;
+    spec_table[s].pad[0] = (ver == 3U && desc->has_nonspecial_added) ? desc->specials[s].added_kind : 0U;
     spec_table[s].pad[1] = 0U;
     spec_table[s].pad[2] = 0U;
   }
@@ -1478,7 +1654,7 @@ ptok_status_t ptok_vocab_build_from_desc(
     }
   }
 
-  if (ver == 2U) {
+  if (ver >= 2U) {
     if (desc->n_unigram_nodes > 0U) {
       memcpy(img + offs.off_unigram_nodes, desc->unigram_nodes,
              (size_t)desc->n_unigram_nodes * sizeof(ptok_unigram_node_t));
@@ -1506,10 +1682,31 @@ ptok_status_t ptok_vocab_build_from_desc(
     ptok_write_le32(img, offs.total, eoff + 20U, desc->n_unigram_edges);
     ptok_write_le32(img, offs.total, eoff + 24U, (uint32_t)(ubits & 0xFFFFFFFFULL));
     ptok_write_le32(img, offs.total, eoff + 28U, (uint32_t)(ubits >> 32U));
+
+    if (ver == 3U) {
+      const size_t v3off = offs.off_v3_ext;
+      memset(img + v3off, 0, PTOK_V3_EXT_HDR_BYTES);
+      uint32_t wpm = desc->wp_max_chars == 0U ? 100U : desc->wp_max_chars;
+      ptok_write_le32(img, offs.total, v3off + 0U, wpm);
+      ptok_write_le32(img, offs.total, v3off + 4U, desc->v3_dec_flags);
+      memcpy(img + v3off + 8U, desc->norm_steps, PTOK_MAX_NORM_STEPS);
+      img[v3off + 16U] = desc->cont_prefix_len;
+      img[v3off + 17U] = desc->end_suffix_len;
+      img[v3off + 18U] = desc->dec_strip_byte;
+      img[v3off + 19U] = desc->dec_strip_start;
+      img[v3off + 20U] = desc->dec_strip_stop;
+      img[v3off + 21U] = desc->has_nonspecial_added ? 1U : 0U;
+      if (desc->cont_prefix_len > 0U) {
+        memcpy(img + v3off + 32U, desc->cont_prefix, desc->cont_prefix_len);
+      }
+      if (desc->end_suffix_len > 0U) {
+        memcpy(img + v3off + 48U, desc->end_suffix, desc->end_suffix_len);
+      }
+    }
   }
 
   uint8_t hdr_flags = 0U;
-  if (ver == 2U) {
+  if (ver >= 2U) {
     hdr_flags = (uint8_t)((desc->has_byte_fallback ? 1U : 0U) |
                           ((uint8_t)desc->model_kind * 2U) |
                           ((uint8_t)desc->metaspace_prepend * 8U));
@@ -1697,7 +1894,7 @@ ptok_status_t ptok_vocab_load_tiktoken_file(
   if (path == NULL || out_vocab == NULL) {
     return PTOK_ERR_INVALID_ARG;
   }
-  FILE *fp = fopen(path, "rb");
+  FILE *fp = ptok_fopen_utf8(path, "rb");
   if (fp == NULL) {
     return PTOK_ERR_IO;
   }
@@ -1753,7 +1950,7 @@ ptok_status_t ptok_vocab_save_image_file(const ptok_vocab_t *vocab, const char *
     return PTOK_ERR_INVALID_ARG;
   }
   size_t total = vocab->image_size;
-  FILE *fp = fopen(path, "wb");
+  FILE *fp = ptok_fopen_utf8(path, "wb");
   if (fp == NULL) {
     return PTOK_ERR_IO;
   }
@@ -1773,26 +1970,15 @@ ptok_status_t ptok_vocab_mmap_image_file(
   if (path == NULL || out_vocab == NULL) {
     return PTOK_ERR_INVALID_ARG;
   }
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) {
-    return PTOK_ERR_IO;
-  }
-  struct stat st_buf;
-  if (fstat(fd, &st_buf) != 0 || st_buf.st_size < (off_t)PTOK_IMAGE_HEADER_BYTES ||
-      (uint64_t)st_buf.st_size > 0x7FFFFFFFULL) {
-    close(fd);
-    return PTOK_ERR_IO;
-  }
-  size_t map_len = (size_t)st_buf.st_size;
-  void *addr = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
-  close(fd);
-  if (addr == MAP_FAILED) {
+  void *addr = NULL;
+  size_t map_len = 0U;
+  if (!ptok_mmap_readonly(path, PTOK_IMAGE_HEADER_BYTES, &addr, &map_len)) {
     return PTOK_ERR_IO;
   }
   ptok_vocab_t *v = NULL;
   ptok_status_t st = ptok_vocab_from_image_borrowed((const uint8_t *)addr, map_len, verify_crc, &v);
   if (st != PTOK_OK) {
-    munmap(addr, map_len);
+    ptok_munmap_readonly(addr, map_len);
     return st;
   }
   v->is_mmapped = true;
@@ -1810,7 +1996,7 @@ void ptok_vocab_free(ptok_vocab_t *vocab) {
 #ifdef PTOK_CBMC
   free(vocab->lazy_lin_masks);
 #else
-  void *lin_masks = atomic_load_explicit(&vocab->lazy_lin_masks, memory_order_relaxed);
+  void *lin_masks = ptok_atomic_ptr_load_rlx(&vocab->lazy_lin_masks);
   free(lin_masks);
 #endif
   free(vocab->owned_pair_merges);
@@ -1821,7 +2007,7 @@ void ptok_vocab_free(ptok_vocab_t *vocab) {
   }
 #ifndef PTOK_CBMC
   if (vocab->is_mmapped && vocab->mmap_addr != NULL) {
-    munmap(vocab->mmap_addr, vocab->mmap_len);
+    ptok_munmap_readonly(vocab->mmap_addr, vocab->mmap_len);
   }
 #endif
   free(vocab);
@@ -1835,7 +2021,7 @@ const ptok_lin_prefix_masks_t *ptok_vocab_get_lin_masks(const ptok_vocab_t *voca
   if (vocab == NULL || vocab->hash_slots == NULL) {
     return NULL;
   }
-  void *cur = atomic_load_explicit(&vocab->lazy_lin_masks, memory_order_acquire);
+  void *cur = ptok_atomic_ptr_load_acq(&vocab->lazy_lin_masks);
   if (cur != NULL) {
     return (const ptok_lin_prefix_masks_t *)cur;
   }
@@ -1862,15 +2048,13 @@ const ptok_lin_prefix_masks_t *ptok_vocab_get_lin_masks(const ptok_vocab_t *voca
       built->quad4[ptok_lin_quad4_hash(p[0], p[1], p[2], p[3])] |= bit;
     }
   }
-  void *expected = NULL;
+  void *actual = NULL;
   ptok_vocab_t *mut_v = (ptok_vocab_t *)vocab;
-  if (atomic_compare_exchange_strong_explicit(
-        &mut_v->lazy_lin_masks, &expected, (void *)built,
-        memory_order_acq_rel, memory_order_acquire)) {
+  if (ptok_atomic_ptr_cas_null(&mut_v->lazy_lin_masks, (void *)built, &actual)) {
     return built;
   }
   free(built);
-  return (const ptok_lin_prefix_masks_t *)expected;
+  return (const ptok_lin_prefix_masks_t *)actual;
 #endif
 }
 
@@ -1884,6 +2068,33 @@ size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab) {
 
 size_t ptok_vocab_special_count(const ptok_vocab_t *vocab) {
   return vocab == NULL ? 0U : (size_t)vocab->n_specials;
+}
+
+ptok_status_t ptok_vocab_special_info(
+  const ptok_vocab_t *vocab,
+  size_t index,
+  const uint8_t **out_bytes,
+  size_t *out_len,
+  uint32_t *out_token_id,
+  bool *out_is_special
+) {
+  if (vocab == NULL || index >= (size_t)vocab->n_specials) {
+    return PTOK_ERR_INVALID_ARG;
+  }
+  const ptok_special_entry_t *sp = &vocab->specials[index];
+  if (out_bytes != NULL) {
+    *out_bytes = vocab->blob + sp->off;
+  }
+  if (out_len != NULL) {
+    *out_len = (size_t)sp->len;
+  }
+  if (out_token_id != NULL) {
+    *out_token_id = sp->token_id;
+  }
+  if (out_is_special != NULL) {
+    *out_is_special = (sp->pad[0] == 0U);
+  }
+  return PTOK_OK;
 }
 
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab) {
@@ -1970,17 +2181,17 @@ ptok_status_t ptok_decode_bytes(
         if (tlen == 1U) {
           dst[0] = src[0];
         } else if (tlen == 2U) {
-          __builtin_memcpy(dst, src, 2U);
+          memcpy(dst, src, 2U);
         } else if (tlen >= 3U) {
-          __builtin_memcpy(dst, src, 2U);
-          __builtin_memcpy(dst + tlen - 2U, src + tlen - 2U, 2U);
+          memcpy(dst, src, 2U);
+          memcpy(dst + tlen - 2U, src + tlen - 2U, 2U);
         }
       } else if (tlen <= 8U) {
-        __builtin_memcpy(dst, src, 4U);
-        __builtin_memcpy(dst + tlen - 4U, src + tlen - 4U, 4U);
+        memcpy(dst, src, 4U);
+        memcpy(dst + tlen - 4U, src + tlen - 4U, 4U);
       } else if (tlen <= 16U) {
-        __builtin_memcpy(dst, src, 8U);
-        __builtin_memcpy(dst + tlen - 8U, src + tlen - 8U, 8U);
+        memcpy(dst, src, 8U);
+        memcpy(dst + tlen - 8U, src + tlen - 8U, 8U);
       } else {
         memcpy(dst, src, (size_t)tlen);
       }
@@ -2058,18 +2269,64 @@ static inline bool decode_emit_byte(
   return checked_add_sz(p, 1U, io_pos);
 }
 
-static inline bool emit_metaspace_filtered_byte(
+typedef struct decode_strip_ctx {
+  bool active;
+  uint8_t strip_byte;
+  uint8_t max_start;
+  uint8_t max_stop;
+  uint8_t stripped_start;
+  bool start_done;
+  uint8_t pending_tail;
+} decode_strip_ctx_t;
+
+static inline bool decode_emit_byte_ex(
+  uint8_t b,
+  decode_strip_ctx_t *sc,
+  uint8_t *out_bytes,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  if (sc == NULL || !sc->active) {
+    return decode_emit_byte(b, out_bytes, out_cap, io_pos);
+  }
+  if (!sc->start_done) {
+    if (b == sc->strip_byte && sc->stripped_start < sc->max_start) {
+      sc->stripped_start++;
+      return true;
+    }
+    sc->start_done = true;
+  }
+  if (sc->max_stop > 0U) {
+    if (b == sc->strip_byte) {
+      if (sc->pending_tail < sc->max_stop) {
+        sc->pending_tail++;
+        return true;
+      }
+      return decode_emit_byte(sc->strip_byte, out_bytes, out_cap, io_pos);
+    }
+    while (sc->pending_tail > 0U) {
+      sc->pending_tail--;
+      if (!decode_emit_byte(sc->strip_byte, out_bytes, out_cap, io_pos)) {
+        return false;
+      }
+    }
+  }
+  return decode_emit_byte(b, out_bytes, out_cap, io_pos);
+}
+
+static inline bool emit_metaspace_filtered_byte_ex(
   uint8_t b,
   bool apply_meta,
   bool strip_this_tok,
   uint8_t pend[2],
   size_t *io_npend,
+  decode_strip_ctx_t *sc,
   uint8_t *out_bytes,
   size_t out_cap,
   size_t *io_pos
 ) {
   if (!apply_meta) {
-    return decode_emit_byte(b, out_bytes, out_cap, io_pos);
+    return decode_emit_byte_ex(b, sc, out_bytes, out_cap, io_pos);
   }
   size_t npend = *io_npend;
   if (npend == 0U) {
@@ -2078,7 +2335,7 @@ static inline bool emit_metaspace_filtered_byte(
       *io_npend = 1U;
       return true;
     }
-    return decode_emit_byte(b, out_bytes, out_cap, io_pos);
+    return decode_emit_byte_ex(b, sc, out_bytes, out_cap, io_pos);
   }
   if (npend == 1U) {
     if (b == 0x96U) {
@@ -2086,7 +2343,7 @@ static inline bool emit_metaspace_filtered_byte(
       *io_npend = 2U;
       return true;
     }
-    if (!decode_emit_byte(0xE2U, out_bytes, out_cap, io_pos)) {
+    if (!decode_emit_byte_ex(0xE2U, sc, out_bytes, out_cap, io_pos)) {
       return false;
     }
     if (b == 0xE2U) {
@@ -2095,17 +2352,17 @@ static inline bool emit_metaspace_filtered_byte(
       return true;
     }
     *io_npend = 0U;
-    return decode_emit_byte(b, out_bytes, out_cap, io_pos);
+    return decode_emit_byte_ex(b, sc, out_bytes, out_cap, io_pos);
   }
   if (b == 0x81U) {
     *io_npend = 0U;
     if (strip_this_tok) {
       return true;
     }
-    return decode_emit_byte(0x20U, out_bytes, out_cap, io_pos);
+    return decode_emit_byte_ex(0x20U, sc, out_bytes, out_cap, io_pos);
   }
-  if (!decode_emit_byte(0xE2U, out_bytes, out_cap, io_pos) ||
-      !decode_emit_byte(0x96U, out_bytes, out_cap, io_pos)) {
+  if (!decode_emit_byte_ex(0xE2U, sc, out_bytes, out_cap, io_pos) ||
+      !decode_emit_byte_ex(0x96U, sc, out_bytes, out_cap, io_pos)) {
     return false;
   }
   if (b == 0xE2U) {
@@ -2114,7 +2371,88 @@ static inline bool emit_metaspace_filtered_byte(
     return true;
   }
   *io_npend = 0U;
-  return decode_emit_byte(b, out_bytes, out_cap, io_pos);
+  return decode_emit_byte_ex(b, sc, out_bytes, out_cap, io_pos);
+}
+
+static size_t apply_wp_cleanup_in_place(uint8_t *buf, size_t len) {
+  static const struct {
+    uint8_t pat[4];
+    uint8_t plen;
+    uint8_t rep[3];
+    uint8_t rlen;
+  } k_apos_rules[6] = {
+    {{' ', '\'', ' ', 0U},   3U, {'\'', 0U, 0U},      1U},
+    {{' ', 'n', '\'', 't'},  4U, {'n', '\'', 't'},    3U},
+    {{' ', '\'', 'm', 0U},   3U, {'\'', 'm', 0U},     2U},
+    {{' ', '\'', 's', 0U},   3U, {'\'', 's', 0U},     2U},
+    {{' ', '\'', 'v', 'e'},  4U, {'\'', 'v', 'e'},    3U},
+    {{' ', '\'', 'r', 'e'},  4U, {'\'', 'r', 'e'},    3U},
+  };
+  bool any_space = false;
+  for (size_t k = 0U; k < len; k++) {
+    if (buf[k] == 0x20U) {
+      any_space = true;
+      break;
+    }
+  }
+  if (!any_space) {
+    return len;
+  }
+
+  /* Pass 1: exact single-pass fusion of non-overlapping `" ."`, `" ?"`, `" !"`, `" ,"` rules */
+  bool rem_space = false;
+  bool any_apos = false;
+  {
+    size_t rp = 0U;
+    size_t wp = 0U;
+    while (rp < len) {
+      uint8_t b0 = buf[rp];
+      if (b0 == 0x20U && rp + 1U < len) {
+        uint8_t b1 = buf[rp + 1U];
+        if (b1 == '.' || b1 == '?' || b1 == '!' || b1 == ',') {
+          buf[wp++] = b1;
+          rp += 2U;
+          continue;
+        }
+      }
+      if (b0 == 0x20U) rem_space = true;
+      if (b0 == '\'') any_apos = true;
+      buf[wp++] = b0;
+      rp++;
+    }
+    len = wp;
+  }
+  if (!rem_space || !any_apos) {
+    return len;
+  }
+
+  /* Pass 2: sequential contraction rules (`" ' "`, `" n't"`, `" 'm"`, `" 's"`, `" 've"`, `" 're"`) */
+  for (size_t r = 0U; r < 6U; r++) {
+    const uint8_t *pat = k_apos_rules[r].pat;
+    const uint8_t *rep = k_apos_rules[r].rep;
+    size_t plen = (size_t)k_apos_rules[r].plen;
+    size_t rlen = (size_t)k_apos_rules[r].rlen;
+    size_t rp = 0U;
+    size_t wp = 0U;
+    while (rp < len) {
+      bool hit = false;
+      if (buf[rp] == 0x20U && len - rp >= plen && buf[rp + 1U] == pat[1]) {
+        hit = (plen == 3U && buf[rp + 2U] == pat[2]) ||
+              (plen == 4U && buf[rp + 2U] == pat[2] && buf[rp + 3U] == pat[3]);
+      }
+      if (hit) {
+        buf[wp] = rep[0];
+        if (rlen >= 2U) buf[wp + 1U] = rep[1];
+        if (rlen >= 3U) buf[wp + 2U] = rep[2];
+        wp += rlen;
+        rp += plen;
+      } else {
+        buf[wp++] = buf[rp++];
+      }
+    }
+    len = wp;
+  }
+  return len;
 }
 
 ptok_status_t ptok_decode_text(
@@ -2131,19 +2469,162 @@ ptok_status_t ptok_decode_text(
   }
   bool apply_meta = vocab->decode_metaspace;
   bool check_bf = vocab->decode_byte_fallback && !vocab->is_byte_level;
-  if (!apply_meta && !check_bf) {
+  uint32_t df = vocab->v3_dec_flags;
+  if (!apply_meta && !check_bf && df == 0U) {
     return ptok_decode_bytes(vocab, tokens, n_tokens, out_bytes, out_cap, out_len);
   }
 
-  /* Zero-allocation streaming `ByteFallback` + `Metaspace` decoder matching HuggingFace `tokenizers`:
-     - Contiguous runs of `<0xXX>` byte-fallback tokens are validated as RFC 3629 UTF-8 in-place using
-       Pulse-extracted `PtokWire_utf8_decode_step`; valid runs decode to their UTF-8 string (fused as a
-       single logical token), while invalid UTF-8 runs emit one `U+FFFD` (`0xEF 0xBF 0xBD`) per byte!
-     - When `apply_meta` is true, every `'▁'` (`0xE2 0x96 0x81`) in logical token `0` is removed if
-       `decode_strip_metaspace` is set, and replaced by `' '` (`0x20`) otherwise. */
   const ptok_id_entry_t *id_tbl = vocab->id_table;
   uint32_t max_id = vocab->max_token_id;
   const uint8_t *blob = vocab->blob;
+  decode_strip_ctx_t sc;
+  memset(&sc, 0, sizeof(sc));
+  if ((df & PTOK_V3_DEC_STRIP) != 0U) {
+    sc.active = true;
+    sc.strip_byte = vocab->dec_strip_byte;
+    sc.max_start = vocab->dec_strip_start;
+    sc.max_stop = vocab->dec_strip_stop;
+  }
+
+  /* WordPiece decoder (`##` prefix join + optional per-token punctuation/contraction cleanup) */
+  if ((df & PTOK_V3_DEC_WORDPIECE) != 0U) {
+    bool do_cleanup = ((df & PTOK_V3_DEC_WP_CLEANUP) != 0U);
+#ifdef PTOK_CBMC
+    uint8_t stack_tok[16];
+#else
+    uint8_t stack_tok[260];
+#endif
+    uint8_t *heap_tok = NULL;
+#ifndef PTOK_CBMC
+    size_t heap_cap = 0U;
+#endif
+    size_t pos = 0U;
+    size_t pfx_len = (size_t)vocab->cont_prefix_len;
+
+    for (size_t i = 0U; i < n_tokens; i++) {
+      uint32_t tid = tokens[i];
+      if (tid > max_id || id_tbl[tid].off == PTOK_RANK_NONE) {
+        free(heap_tok);
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      const uint8_t *src = blob + id_tbl[tid].off;
+      size_t slen = (size_t)id_tbl[tid].len;
+      bool has_pfx = false;
+      if (i > 0U && pfx_len > 0U && slen >= pfx_len) {
+#ifdef PTOK_CBMC
+        has_pfx = true;
+        for (size_t pi = 0U; pi < pfx_len; pi++) {
+          if (src[pi] != vocab->cont_prefix[pi]) {
+            has_pfx = false;
+            break;
+          }
+        }
+#else
+        has_pfx = (memcmp(src, vocab->cont_prefix, pfx_len) == 0);
+#endif
+      }
+      size_t need = slen + 2U;
+      uint8_t *tbuf = stack_tok;
+#ifndef PTOK_CBMC
+      if (need > sizeof(stack_tok)) {
+        if (need > heap_cap) {
+          uint8_t *nb = (uint8_t *)realloc(heap_tok, need);
+          if (nb == NULL) {
+            free(heap_tok);
+            return PTOK_ERR_OOM;
+          }
+          heap_tok = nb;
+          heap_cap = need;
+        }
+        tbuf = heap_tok;
+      }
+#else
+      assert(need <= sizeof(stack_tok));
+#endif
+      size_t tlen = 0U;
+      if (i == 0U) {
+#ifdef PTOK_CBMC
+        for (size_t bi = 0U; bi < slen; bi++) {
+          tbuf[bi] = src[bi];
+        }
+#else
+        memcpy(tbuf, src, slen);
+#endif
+        tlen = slen;
+      } else if (has_pfx) {
+        tlen = slen - pfx_len;
+        if (tlen > 0U) {
+#ifdef PTOK_CBMC
+          for (size_t bi = 0U; bi < tlen; bi++) {
+            tbuf[bi] = src[pfx_len + bi];
+          }
+#else
+          memcpy(tbuf, src + pfx_len, tlen);
+#endif
+        }
+      } else {
+        tbuf[0] = 0x20U;
+#ifdef PTOK_CBMC
+        for (size_t bi = 0U; bi < slen; bi++) {
+          tbuf[1U + bi] = src[bi];
+        }
+#else
+        memcpy(tbuf + 1U, src, slen);
+#endif
+        tlen = slen + 1U;
+      }
+      if (do_cleanup && tlen > 0U) {
+        tlen = apply_wp_cleanup_in_place(tbuf, tlen);
+      }
+      for (size_t j = 0U; j < tlen; j++) {
+        if (!decode_emit_byte_ex(tbuf[j], &sc, out_bytes, out_cap, &pos)) {
+          free(heap_tok);
+          *out_len = (size_t)-1;
+          return PTOK_ERR_BUFFER_TOO_SMALL;
+        }
+      }
+    }
+    free(heap_tok);
+    *out_len = pos;
+    return pos > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
+  }
+
+  /* BPEDecoder (`end_of_word_suffix` e.g. `"</w>"` -> `" "` on `i < n - 1`, `""` on `i == n - 1`) */
+  if ((df & PTOK_V3_DEC_BPE_SUFFIX) != 0U) {
+    size_t pos = 0U;
+    size_t sfx_len = (size_t)vocab->end_suffix_len;
+    for (size_t i = 0U; i < n_tokens; i++) {
+      uint32_t tid = tokens[i];
+      if (tid > max_id || id_tbl[tid].off == PTOK_RANK_NONE) {
+        return PTOK_ERR_INVALID_TOKEN_ID;
+      }
+      const uint8_t *src = blob + id_tbl[tid].off;
+      size_t slen = (size_t)id_tbl[tid].len;
+      size_t j = 0U;
+      while (j < slen) {
+        if (sfx_len > 0U && slen - j >= sfx_len &&
+            memcmp(src + j, vocab->end_suffix, sfx_len) == 0) {
+          if (i + 1U < n_tokens) {
+            if (!decode_emit_byte_ex(0x20U, &sc, out_bytes, out_cap, &pos)) {
+              *out_len = (size_t)-1;
+              return PTOK_ERR_BUFFER_TOO_SMALL;
+            }
+          }
+          j += sfx_len;
+        } else {
+          if (!decode_emit_byte_ex(src[j], &sc, out_bytes, out_cap, &pos)) {
+            *out_len = (size_t)-1;
+            return PTOK_ERR_BUFFER_TOO_SMALL;
+          }
+          j++;
+        }
+      }
+    }
+    *out_len = pos;
+    return pos > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
+  }
+
+  /* Zero-allocation streaming `ByteFallback` + `Metaspace` + `Strip` decoder matching HuggingFace `tokenizers` */
   bool strip_tok0 = vocab->decode_strip_metaspace;
   size_t pos = 0U;
   size_t logical_idx = 0U;
@@ -2167,17 +2648,17 @@ ptok_status_t ptok_decode_text(
       uint8_t pend[2] = {0U, 0U};
       size_t npend = 0U;
       for (uint32_t j = 0U; j < tlen; j++) {
-        if (!emit_metaspace_filtered_byte(
-              blob[off + j], apply_meta, strip_this, pend, &npend, out_bytes, out_cap, &pos)) {
+        if (!emit_metaspace_filtered_byte_ex(
+              blob[off + j], apply_meta, strip_this, pend, &npend, &sc, out_bytes, out_cap, &pos)) {
           *out_len = (size_t)-1;
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }
       }
-      if (npend >= 1U && !decode_emit_byte(pend[0], out_bytes, out_cap, &pos)) {
+      if (npend >= 1U && !decode_emit_byte_ex(pend[0], &sc, out_bytes, out_cap, &pos)) {
         *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
-      if (npend == 2U && !decode_emit_byte(pend[1], out_bytes, out_cap, &pos)) {
+      if (npend == 2U && !decode_emit_byte_ex(pend[1], &sc, out_bytes, out_cap, &pos)) {
         *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
@@ -2224,29 +2705,30 @@ ptok_status_t ptok_decode_text(
     }
 
     if (run_utf8_ok) {
+      bool apply_meta_bf = apply_meta && ((df & PTOK_V3_DEC_META_BEFORE_BF) == 0U);
       uint8_t pend[2] = {0U, 0U};
       size_t npend = 0U;
       for (size_t r = i; r < run_end; r++) {
         uint8_t b = blob[id_tbl[tokens[r]].off];
-        if (!emit_metaspace_filtered_byte(
-              b, apply_meta, strip_this, pend, &npend, out_bytes, out_cap, &pos)) {
+        if (!emit_metaspace_filtered_byte_ex(
+              b, apply_meta_bf, strip_this, pend, &npend, &sc, out_bytes, out_cap, &pos)) {
           *out_len = (size_t)-1;
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }
       }
-      if (npend >= 1U && !decode_emit_byte(pend[0], out_bytes, out_cap, &pos)) {
+      if (npend >= 1U && !decode_emit_byte_ex(pend[0], &sc, out_bytes, out_cap, &pos)) {
         *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
-      if (npend == 2U && !decode_emit_byte(pend[1], out_bytes, out_cap, &pos)) {
+      if (npend == 2U && !decode_emit_byte_ex(pend[1], &sc, out_bytes, out_cap, &pos)) {
         *out_len = (size_t)-1;
         return PTOK_ERR_BUFFER_TOO_SMALL;
       }
     } else {
       for (size_t r = i; r < run_end; r++) {
-        if (!decode_emit_byte(0xEFU, out_bytes, out_cap, &pos) ||
-            !decode_emit_byte(0xBFU, out_bytes, out_cap, &pos) ||
-            !decode_emit_byte(0xBDU, out_bytes, out_cap, &pos)) {
+        if (!decode_emit_byte_ex(0xEFU, &sc, out_bytes, out_cap, &pos) ||
+            !decode_emit_byte_ex(0xBFU, &sc, out_bytes, out_cap, &pos) ||
+            !decode_emit_byte_ex(0xBDU, &sc, out_bytes, out_cap, &pos)) {
           *out_len = (size_t)-1;
           return PTOK_ERR_BUFFER_TOO_SMALL;
         }

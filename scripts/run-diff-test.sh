@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-uv run --python 3.12 --no-build \
+uv run --no-project --python 3.12 --no-build \
   --with tiktoken==0.14.0 \
   --with tokenizers==0.23.3 \
   --with regex \

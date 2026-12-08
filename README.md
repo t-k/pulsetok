@@ -1,16 +1,22 @@
 # pulsetok
 
-`pulsetok` is a zero-dependency, formally verified **C11 LLM Tokenizer** (`libpulsetok.dylib` = **170.6 KiB**) achieving **#1 native performance across every cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
-- **Phase 1 — OpenAI `tiktoken` Byte-Level BPE**: `r50k_base` / `gpt2` / `p50k_base` / `p50k_edit`, `cl100k_base`, and `o200k_base`, plus precompiled zero-copy `PTOK` v1 `mmap` images and special-token policies.
-- **Phase 2 — HuggingFace `tokenizer.json` BPE**: Pure C11 RFC 8259 fail-close loader (`ptok_vocab_load_hf_json_{mem,file}`) and zero-copy `PTOK` v2 `mmap` images supporting GPT-2 / RoBERTa (`ByteLevel` `use_regex=true|false`, `add_prefix_space=true|false`) / Llama 3 (`PTOK_PROFILE_LLAMA3`, `ignore_merges=true`, up to `1,024` special tokens) / Qwen 2.5–3 & DeepSeek (`ByteLevel` + `IndividualDigits`), Llama 2 / Mistral / Gemma (`Metaspace` `▁` + `<0xXX>` `byte_fallback` + `Prepend/Replace` normalizer), explicit `(left_id, right_id) -> (rank, merged_id)` merges (`rank != merged_id`), and streaming zero-allocation `ptok_decode_text`.
-- **Phase 3 & All-Cell Complete Domination**: SentencePiece / HuggingFace `Unigram` Viterbi DP (`"type": "Unigram"`, `<0xXX>` `byte_fallback`, `fuse_unk`, `ByteLevel` Unigram), **Pair-Verified Bounded Linear Backtracking BPE** (soundness of the local 2-token pair-window criterion is proved on the pure BPE specification in F\* via `theorem_pair_verified_bpe_encode_piece`, while the C11 encoder runs a `4 * N + 16` step-budgeted scan with 1-token-right-confirmed `(left_tok, 16B)` step memoization and seamless $O(N \log N)$ 4-ary Floyd min-heap fallback, verified via CBMC + unit/differential tests), **Seam-Verified Multi-Thread Single-Piece Parallel BPE**, user-space spin-then-park persistent `pthread` worker pool (`ptok_encode_ordinary_parallel_reuse`, with quiescent post-`fork()` pool reclamation on macOS/glibc and defensive in-flight detach — see [`pulsetok.h`](native/include/pulsetok.h) for the POSIX multi-threaded `fork()` contract), 128-byte direct-mapped L2 piece cache + 2 MiB bounded 8-slot large-piece cache, overlapping inline 1/2/4/8-byte exact byte decoder, and lazy `PyLong` token-ID interning.
+`pulsetok` is a zero-dependency, cross-platform (**macOS, Linux `glibc`/`musl`, and Windows MSVC/MinGW**), formally verified **C11 LLM Tokenizer & Drop-In Python Package** (`libpulsetok.dylib` = **317.6 KiB**, wheel = **185.5 KiB**) achieving **#1 native performance across every cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
+- **Drop-In `tiktoken` & HuggingFace Python Package (`pip install .` / `uv build --wheel`)**:
+  - `import pulsetok as tiktoken`: Full drop-in replacement supporting all 7 official presets (`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, `o200k_harmony` with `1,091` special tokens), `get_encoding`, `encoding_for_model`, `encoding_name_for_model`, `list_encoding_names`, custom `Encoding(name, pat_str=..., mergeable_ranks=..., special_tokens=...)` extensions, 2,048-bit arbitrary `allowed_special` / `disallowed_special` sets, GIL-free multi-threaded C11 `encode_batch` / `encode_ordinary_batch` / `count_batch`, zero-overhead `encode_to_numpy`, `decode_with_offsets`, automatic SHA-256-verified `.tiktoken` fetching (`TIKTOKEN_CACHE_DIR` / `DATA_GYM_CACHE_DIR` compatible), and automatic `.ptok` `mmap` caching (`0.019 ms` warm startup).
+  - `from pulsetok import Tokenizer`: `Tokenizer.from_file`, `Tokenizer.from_str`, `Tokenizer.from_buffer`, `Tokenizer.from_pretrained("org/model")`, `.as_tiktoken()`, and `.as_hf()`.
+- **Phase 1 — OpenAI `tiktoken` Byte-Level BPE**: `r50k_base` / `gpt2` / `p50k_base` / `p50k_edit`, `cl100k_base`, `o200k_base`, and `o200k_harmony`, plus precompiled zero-copy `PTOK` v1/v3 `mmap` images and 2,048-bit special-token policies (`ptok_encode_bitset`).
+- **Phase 2 & 3 — HuggingFace `tokenizer.json` BPE & Unigram**: Pure C11 RFC 8259 fail-close loader (`ptok_vocab_load_hf_json_{mem,file}`) and zero-copy `PTOK` v2/v3 `mmap` images supporting GPT-2 / RoBERTa (`ByteLevel`), Llama 3 (`PTOK_PROFILE_LLAMA3`, `ignore_merges=true`), Qwen 2.5–3 & DeepSeek (`ByteLevel` + `IndividualDigits`), Llama 2 / Mistral / Gemma (`Metaspace` `▁` + `<0xXX>` `byte_fallback` + `Sequence([Replace("▁"," "), ByteFallback, Fuse, Strip(" ",1,0)])`), SentencePiece / HuggingFace `Unigram` Viterbi DP (`T5`, `mT5`, `XLM-RoBERTa`, `DeBERTa-v2`, `ALBERT`), **Pair-Verified Bounded Linear Backtracking BPE**, **Seam-Verified Multi-Thread Single-Piece Parallel BPE**, and persistent cross-platform worker pools (`pthreads` on POSIX, Win32 `_beginthreadex` + `SRWLOCK` + `CONDITION_VARIABLE` on Windows).
+- **Phase 4 — WordPiece, Unicode Normalizers, CLIP, Extended Pre-Tokenizers & Non-Special `AddedToken`s**:
+  - **Models & Affixes**: Greedy longest-match-first `WordPiece` (`bert-base-*`, `all-MiniLM-*`, `BAAI/bge-*`, `Electra`, `max_input_chars_per_word`, `continuing_subword_prefix`) and affixed `BPE` (`continuing_subword_prefix="##"`, `end_of_word_suffix="</w>"` for OpenAI `CLIP` & `CharBPETokenizer`).
+  - **Unicode Normalizers (verified across all `1,112,064` Unicode scalars)**: `NFC`, `NFD`, `NFKC`, `NFKD` (including UAX #15 Hangul Jamo composition/decomposition and SIMD pure-ASCII fast path), `Lowercase` (including `U+0130` `'İ' -> "i\u0307"`), `StripAccents`, `BertNormalizer` (`clean_text`, `handle_chinese_chars`, `strip_accents`, `lowercase`), `Strip`, `Replace(Regex("\\s+"), " ")`, `Replace(" ", "▁")`, `Prepend("▁")`, and `Sequence`.
+  - **Pre-Tokenizers, Decoders & AddedVocabulary**: `BertPreTokenizer`, `WhitespaceSplit`, `Punctuation` (`[WhitespaceSplit, Punctuation]`), `Whitespace`, OpenAI `CLIP` `Split(..., behavior="Removed", invert=true)`, `WordPiece` decoder (`cleanup=true|false`), `BPEDecoder`, `Strip` decoder, and non-special `AddedToken` (`special: false`, both `normalized: false` pre-normalizer and `normalized: true` post-normalizer, e.g. DeepSeek-R1 `<think>` / Qwen `<tool_call>`).
 
 Engineered with a **layered formal verification stack**:
-- **Pure F\*** (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`) — BPE round-trip, unassigned-gap rejection, **Local-to-Global Pair-Boundary BPE Optimality Theorem (`lemma_local_windows_imply_global_bpe`, `theorem_pair_verified_bpe_encode_piece`)**, GPT-2 256-byte ↔ Unicode bijection, `<0xXX>` canonical bijection, Metaspace `never`/`always` round-trip, and integer-score Unigram Viterbi soundness & Bellman optimal substructure (`targeted-mutation-fstar`: **42/42 + 63/63 killed, 0 `SPEC GAP`s**).
-- **Pulse + Unpatched KaRaMeL C11 Extraction** (`PtokWire.fst` → `native/generated/PtokWire.{c,h}`) — RFC 3629 UTF-8 decoder, RFC 4648 Base64 decoder, GPT-2 ByteLevel codec, `<0xXX>` parser, subslice equality, and `PTOK` v1/v2 first-8-byte header validator (**114/114 v2 header mutants killed, 0 `SPEC GAP`s**).
-- **23 C-with-PAL (`c2pulse --portable`) Separation-Logic Kernels** — verified with `--report_assumes error` (zero assumes).
-- **17 CBMC Bounded Model-Checking Harnesses** — `--bounds-check --pointer-check --memory-leak-check --malloc-may-fail --unwinding-assertions` (`0 of 6,723` failed).
-- **Z3 `QF_BV` SIMD / CRC32C / Heap-Key Equivalence Proofs** (`7/7 unsat`), **TLA+ / TLC** (`20,080` reachable states), **PICT** (`101` rows), **Exhaustive 1,112,064-Scalar Unicode Audit**, **ASan / UBSan / TSan**, and **16,268 Differential Oracle Checks** against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (**0 divergences**).
+- **Pure F\*** (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`) — BPE round-trip, unassigned-gap rejection, **Local-to-Global Pair-Boundary BPE Optimality Theorem (`lemma_local_windows_imply_global_bpe`, `theorem_pair_verified_bpe_encode_piece`)**, GPT-2 256-byte ↔ Unicode bijection, `<0xXX>` canonical bijection, Metaspace round-trip, Unigram Viterbi soundness & Bellman optimal substructure, **UAX #15 Hangul syllable ↔ Jamo decomposition/composition bijection (`lemma_hangul_decomp_compose_roundtrip`, `lemma_hangul_compose_decomp_roundtrip`)**, and **WordPiece greedy subword soundness & boundary completeness (`spec_wordpiece_encode_word`, `lemma_wordpiece_two_piece_at_max_chars`)** (`targeted-mutation-fstar`: **42/42 + 81/81 killed, 0 `SPEC GAP`s**).
+- **Pulse + Unpatched KaRaMeL C11 Extraction** (`PtokWire.fst` → `native/generated/PtokWire.{c,h}`) — RFC 3629 UTF-8 decoder, RFC 4648 Base64 decoder, GPT-2 ByteLevel codec, `<0xXX>` parser, subslice equality, and `PTOK` v1/v2/v3 first-8-byte header validator (**616/616 module mutants killed, 0 `SPEC GAP`s**).
+- **24 C-with-PAL (`c2pulse --portable`) Separation-Logic Kernels** — verified with `--report_assumes error` (zero assumes).
+- **18 CBMC Bounded Model-Checking Harnesses** — `--bounds-check --pointer-check --memory-leak-check --malloc-may-fail --unwinding-assertions` (covering all pre-tokenizer families, BPE variants, Unigram Viterbi, and WordPiece + `cleanup` round-trip).
+- **Z3 `QF_BV` SIMD / CRC32C / Heap-Key Equivalence Proofs** (`7/7 unsat`), **TLA+ / TLC** (`20,080` reachable states), **PICT** (`101` rows), **Exhaustive 1,112,064-Scalar Unicode Category & Normalization Audit**, **ASan / UBSan / TSan**, **6-Target Linux/Windows Cross-Compilation + Linux MicroVM Execution**, and **16,751 Differential Oracle Checks** against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (**0 divergences**).
 
 ## Head-to-Head Comparison Across 8 Tokenizer Engines (Apple Silicon ARM64)
 
@@ -25,17 +31,17 @@ Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust a
 
 ### 1. Compiled Native Binary Footprint & Capabilities
 
-| Engine | Language | Native Binary Size | Relative Size | `tiktoken` Exact? | HF `tokenizer.json` BPE & Unigram? |
+| Engine | Language | Native Binary Size | Relative Size | `tiktoken` Exact? | HF `tokenizer.json` Models |
 | --- | --- | ---: | ---: | --- | --- |
-| **`pulsetok` (`libpulsetok.dylib`)** | **Verified C11** | **170.6 KiB** (`174,688` B) | **1.0x** | **Yes (16,268/16,268 diff checks)** | **Yes (BPE + Metaspace + Unigram)** |
-| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **207.6 KiB** (`212,552` B) | **1.2x** | **Yes** | **Yes (BPE + Metaspace + Unigram)** |
-| `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 1.9x | Yes | `.tiktoken` only |
-| `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 2.0x+ | Yes | `.tiktoken` only |
-| OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 16.7x | Reference | `.tiktoken` only |
-| `Gigatoken` (`gigatoken.abi3.so`) | Rust | 9,257.4 KiB (`9,479,568` B) | 54.3x | Yes | BPE only (**no Unigram**) |
-| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 55.1x | **No** (`cl100k` lookahead divergence) | Reference (BPE + Unigram) |
-| `splintr-rs` (`_core.abi3.so`, bundled vocabs) | Rust | 36,420.0 KiB (`37,294,032` B) | 213.6x | Yes | Built-in presets |
-| GitHub `rs-bpe` (`bpe.so`, bundled vocabs) | Rust | 48,374.5 KiB (`49,535,472` B) | 283.7x | Yes | OpenAI presets |
+| **`pulsetok` (`libpulsetok.dylib` / `.so`)** | **Verified C11** | **317.6 KiB** (`325,248` B, incl. full Unicode NFC–NFKD tables) | **1.0x** | **Yes (all 7 presets + 16,751/16,751 diff checks)** | **Yes (BPE + Metaspace + Unigram + WordPiece + CLIP + Normalizers)** |
+| **`pulsetok` (`_pulsetok_pyext.so`)** | **Verified C11 + CPython API** | **373.8 KiB** (`382,728` B; wheel `185.5 KiB`) | **1.2x** | **Yes (`import pulsetok as tiktoken`)** | **Yes (BPE + Metaspace + Unigram + WordPiece + CLIP + Normalizers)** |
+| `Quicktok` (`_quicktok.so`) | C++ | 326.8 KiB (`334,624` B) | 1.03x | Yes | `.tiktoken` only |
+| `TokenDagger` (`_tokendagger_core.so`) | C++17 + `libpcre2-8` | 346.0 KiB (+ `libpcre2`) | 1.1x+ | Yes | `.tiktoken` only |
+| OpenAI `tiktoken` (`_tiktoken.so`) | Rust | 2,849.1 KiB (`2,917,472` B) | 9.0x | Reference | `.tiktoken` only |
+| `Gigatoken` (`gigatoken.abi3.so`) | Rust | 9,257.4 KiB (`9,479,568` B) | 29.1x | Yes | BPE only (**no Unigram / no WordPiece**) |
+| HuggingFace `tokenizers` (`tokenizers.abi3.so`) | Rust | 9,393.8 KiB (`9,619,248` B) | 29.6x | **No** (`cl100k` lookahead divergence) | Reference (BPE + Unigram + WordPiece) |
+| `splintr-rs` (`_core.abi3.so`, bundled vocabs) | Rust | 36,420.0 KiB (`37,294,032` B) | 114.7x | Yes | Built-in presets |
+| GitHub `rs-bpe` (`bpe.so`, bundled vocabs) | Rust | 48,374.5 KiB (`49,535,472` B) | 152.3x | Yes | OpenAI presets |
 
 ### 2. Warm-Cache Vocabulary Initialization Latency
 
@@ -109,14 +115,42 @@ Output & concurrency contracts:
 | SentencePiece `Unigram` Viterbi + `<0xXX>` | English Prose | 5.7 | 5.7 | **224.1** | **347.3** | **1,914.8 (336x vs HF)** |
 | SentencePiece `Unigram` Viterbi + `<0xXX>` | Japanese + Emoji | 8.8 | 8.7 | **189.4** | **244.7** | **1,331.0 (153x vs HF)** |
 
+## Python Quickstart (`tiktoken` & HuggingFace Drop-In)
+
+```sh
+pip install .
+# or build a standalone wheel:
+uv build --wheel
+```
+
+```python
+# 1. Drop-in `tiktoken` replacement (all 7 OpenAI presets + custom Encoding extensions)
+import pulsetok as tiktoken
+
+enc = tiktoken.encoding_for_model("gpt-4o")
+ids = enc.encode("Hello world! 日本語 🚀", allowed_special="all")
+assert enc.decode(ids) == "Hello world! 日本語 🚀"
+batch_ids = enc.encode_batch(["doc 1", "doc 2"], num_threads=8)
+
+# 2. HuggingFace `tokenizer.json` (Llama 3, Qwen 3, Mistral, Gemma, T5 Unigram, BERT/BGE WordPiece, CLIP)
+from pulsetok import Tokenizer
+
+tok = Tokenizer.from_file("path/to/tokenizer.json")
+# or: tok = Tokenizer.from_pretrained("BAAI/bge-small-en-v1.5")
+ids = tok.encode("Formally verified C11 tokenization.")
+text = tok.decode(ids)
+hf_compat = tok.as_hf()        # `.encode(s).ids` / `.tokens`
+tk_compat = tok.as_tiktoken()  # `tiktoken.Encoding` interface
+```
+
 ## Building & Running Verification Gates
 
 ```sh
-make build           # Builds test_main, ptok_cli, and libpulsetok.dylib (-std=c11 -O3 -flto -Wall -Wextra -Werror)
-make test            # Runs C11 unit, PTOK v1/v2 tamper, 300-special, 64 KiB thread stack, and 16-thread parallel tests
-make diff-test       # Runs 16,268 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + 8T Py stress
+make build           # Builds test_main, ptok_cli, and libpulsetok.{dylib,so} (-std=c11 -O3 -flto -Wall -Wextra -Werror)
+make test            # Runs C11 unit, PTOK v1/v2/v3 tamper, WordPiece/CLIP/Unorm, and 16-thread parallel tests
+make diff-test       # Runs 16,751 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + drop-in package
 make bench           # Runs 8-engine head-to-head benchmark (saves build/bench_results.json)
-make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 23 PAL kernels, 17 CBMC proofs, unit, and diff tests
+make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 24 PAL kernels, 18 CBMC proofs, unit, and diff tests
 make verify-mutation # Runs targeted-mutation-fstar and targeted-mutation-c (tmtc)
 ```
 

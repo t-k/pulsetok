@@ -86,6 +86,18 @@ def render(report):
                                  "C 8T": "pulsetok_c_8t_parallel_mbs"},
                                 {"HF tokenizers (warm)": "hf_warm_py_mbs"}))
 
+    hub_rows = report.get("hf_wordpiece_clip_workloads", [])
+    if hub_rows:
+        lines.extend((
+            "", "## Published BERT and CLIP tokenizer.json encode", "",
+            "pulsetok clears its caches before every call. Hugging Face tokenizers keeps its cache.", "", TABLE,
+        ))
+    for row in hub_rows:
+        lines.append(comparison(row, "model",
+                                {"Python": "pulsetok_py_cold_mbs", "C 1T": "pulsetok_c_1t_cold_mbs",
+                                 "C 8T": "pulsetok_c_8t_parallel_cold_mbs"},
+                                {"HF tokenizers (warm)": "hf_warm_py_mbs"}))
+
     lines.extend((
         "", "## Parallel encode · cache diagnostic", "",
         "pulsetok clears its result cache before every call. Gigatoken uses its minimum cache budget and repeats the input on the same encoder. The ratio describes these two cache settings.", "",

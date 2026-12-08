@@ -55,7 +55,8 @@ jobs:
             (.binary_sizes_bytes.tokendagger_cpp_so > 0) and
             (.workloads | length > 0) and
             (.workloads | all(.tokendagger_py_mbs != null)) and
-            (.phase2_phase3_hf_workloads | length > 0)
+            (.phase2_phase3_hf_workloads | length > 0) and
+            (.hf_wordpiece_clip_workloads | length == 4)
           ' build/bench_results.json
 
       - name: Write benchmark job summary

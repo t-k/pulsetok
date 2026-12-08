@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 import gigatoken as gt
 import quicktok
@@ -56,6 +57,55 @@ TIKTOKEN_URLS = {
     "cl100k_base": ("https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken", "gpt4"),
     "o200k_base": ("https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken", "o200k"),
 }
+
+# Published `tokenizer.json` files, pinned by repository revision and SHA-256.
+HF_HUB_MODELS = {
+    "bert-base-uncased": (
+        "BERT WordPiece (bert-base-uncased)",
+        "https://huggingface.co/google-bert/bert-base-uncased/resolve/"
+        "86b5e0934494bd15c9632b12f734a8a67f723594/tokenizer.json",
+        "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98",
+    ),
+    "clip-vit-base-patch32": (
+        "CLIP BPE (clip-vit-base-patch32)",
+        "https://huggingface.co/openai/clip-vit-base-patch32/resolve/"
+        "3d74acf9a28c67741b2f4f2ea7635f0aaf6f0268/tokenizer.json",
+        "b556ac8c99757ffb677208af34bc8c6721572114111a6e0aaf5fa69ff0b8d842",
+    ),
+}
+
+
+def fetch_hub_tokenizer_json(key: str) -> str:
+    """Return the pinned `tokenizer.json` text, downloading it into `build/vocab` on first use."""
+    _label, url, want_sha = HF_HUB_MODELS[key]
+    path = VOCAB_DIR / f"hub_{key}.tokenizer.json"
+    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != want_sha:
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            raw = resp.read(64 * 1024 * 1024)
+        got_sha = hashlib.sha256(raw).hexdigest()
+        if got_sha != want_sha:
+            raise RuntimeError(f"{url}: SHA-256 {got_sha} does not match the pinned {want_sha}")
+        path.write_bytes(raw)
+    return path.read_text(encoding="utf-8")
+
+
+def pulsetok_loadable_spec(key: str, json_text: str) -> str:
+    """Return the JSON text pulsetok compiles for `key`.
+
+    pulsetok rejects an added token that is both `special` and `normalized`, which CLIP declares for
+    `<|startoftext|>`. The benchmark clears that flag for pulsetok only. HuggingFace `tokenizers` reads the
+    published file, and every timed input is first checked for identical token IDs.
+    """
+    if key != "clip-vit-base-patch32":
+        return json_text
+    spec = json.loads(json_text)
+    patched = 0
+    for tok in spec["added_tokens"]:
+        if tok.get("special") and tok.get("normalized"):
+            tok["normalized"] = False
+            patched += 1
+    assert patched == 1, f"expected one special normalized added token in {key}, found {patched}"
+    return json.dumps(spec, ensure_ascii=False)
 
 
 def load_pulsetok_ctypes() -> ctypes.CDLL:
@@ -273,6 +323,7 @@ def main() -> int:
         "init_latency_ms": {},
         "workloads": [],
         "phase2_phase3_hf_workloads": [],
+        "hf_wordpiece_clip_workloads": [],
     }
     default_gt_cache = gt.get_max_cache_bytes()
 
@@ -738,6 +789,121 @@ def main() -> int:
                     "pulsetok_py_warm_mbs": round(pt_py, 2),
                     "pulsetok_c_1t_warm_mbs": round(pt_1t, 2),
                     "pulsetok_c_8t_parallel_mbs": round(pt_8t, 2),
+                }
+            )
+        lib.ptok_encoder_free(e_ptr)
+        lib.ptok_vocab_free(v_ptr)
+    print()
+
+    # Section 5: published BERT WordPiece and CLIP BPE `tokenizer.json` files
+    print("=== 5. BERT WordPiece & CLIP BPE (published tokenizer.json) Throughput (MiB/s) ===")
+    hub_hdr = (
+        f"{'HF Model / Workload':50} | {'HF(cold)':>8} | {'HF(warm)':>8} | {'Py cold':>8} | {'Py warm':>8} | "
+        f"{'C 1T cold':>9} | {'C 1T warm':>9} | {'C 8T cold':>9}"
+    )
+    print(hub_hdr)
+    print("-" * len(hub_hdr))
+    lib.ptok_decode_text.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint8),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.ptok_decode_text.restype = ctypes.c_int
+
+    for mkey, (mlabel, murl, msha) in HF_HUB_MODELS.items():
+        jstr = fetch_hub_tokenizer_json(mkey)
+        jpath = VOCAB_DIR / f"hub_{mkey}.pulsetok.json"
+        ppath = VOCAB_DIR / f"hub_{mkey}.ptok"
+        jpath.write_text(pulsetok_loadable_spec(mkey, jstr), encoding="utf-8")
+        subprocess.run([str(CLI), "compile-hf", str(jpath), str(ppath)], check=True)
+
+        hf_t = HFTokenizer.from_str(jstr)
+        hf_t.no_truncation()
+        hf_t.no_padding()
+        pt_t = _pulsetok_pyext.Encoder(str(ppath), True)
+        v_ptr = ctypes.c_void_p()
+        e_ptr = ctypes.c_void_p()
+        assert lib.ptok_vocab_mmap_image_file(str(ppath).encode(), True, ctypes.byref(v_ptr)) == 0
+        assert lib.ptok_encoder_create(v_ptr, ctypes.byref(e_ptr)) == 0
+
+        for wshort, text in [("Prose 1MiB", prose_1m), ("JA+Emoji 1MiB", ja_1m)]:
+            raw_b = text.encode("utf-8")
+            nb = len(raw_b)
+            ocap = nb * 3 + 64
+            t_arr = (ctypes.c_uint32 * ocap)()
+            o_len = ctypes.c_size_t()
+
+            exp_hf = hf_t.encode(text, add_special_tokens=False).ids
+            assert pt_t.encode_ordinary_cold(text) == exp_hf, f"{mkey} cold mismatch"
+            assert pt_t.encode_ordinary(text) == exp_hf, f"{mkey} warm mismatch"
+            assert pt_t.encode_ordinary_parallel(text, 8) == exp_hf, f"{mkey} parallel mismatch"
+            assert (
+                lib.ptok_encode_ordinary_reuse(e_ptr, raw_b, nb, t_arr, ocap, ctypes.byref(o_len)) == 0
+                and list(t_arr[: o_len.value]) == exp_hf
+            ), f"{mkey} C 1T mismatch"
+            assert (
+                lib.ptok_encode_ordinary_parallel(v_ptr, raw_b, nb, 8, t_arr, ocap, ctypes.byref(o_len)) == 0
+                and list(t_arr[: o_len.value]) == exp_hf
+            ), f"{mkey} C 8T mismatch"
+            # These models lower-case or replace text, so compare the decoded text with HuggingFace.
+            d_cap = nb * 4 + 64
+            d_arr = (ctypes.c_uint8 * d_cap)()
+            d_len = ctypes.c_size_t()
+            assert (
+                lib.ptok_decode_text(v_ptr, t_arr, len(exp_hf), d_arr, d_cap, ctypes.byref(d_len)) == 0
+                and bytes(d_arr[: d_len.value]).decode("utf-8") == hf_t.decode(exp_hf, skip_special_tokens=False)
+            ), f"{mkey} C decode_text mismatch"
+
+            def hub_hf_cold_call():
+                if hasattr(hf_t.model, "_clear_cache"):
+                    hf_t.model._clear_cache()
+                return hf_t.encode(text, add_special_tokens=False).ids
+
+            hf_cold = median_mbs(nb, 4, hub_hf_cold_call)
+            hf_warm = median_mbs(nb, 6, lambda: hf_t.encode(text, add_special_tokens=False).ids)
+            pt_py_cold = median_mbs(nb, 8, lambda: pt_t.encode_ordinary_cold(text))
+            pt_py = median_mbs(nb, 8, lambda: pt_t.encode_ordinary(text))
+
+            # Cold calls clear the encoder caches first, so a repeated input is tokenized again every time.
+            def hub_c_1t_cold() -> int:
+                lib.ptok_encoder_clear_cache(e_ptr)
+                return lib.ptok_encode_ordinary_reuse(e_ptr, raw_b, nb, t_arr, ocap, ctypes.byref(o_len))
+
+            def hub_c_8t_cold() -> int:
+                lib.ptok_encoder_clear_cache(e_ptr)
+                return lib.ptok_encode_ordinary_parallel_reuse(e_ptr, raw_b, nb, 8, t_arr, ocap, ctypes.byref(o_len))
+
+            pt_1t_cold = median_mbs(nb, 10, hub_c_1t_cold)
+            pt_1t = median_mbs(
+                nb,
+                10,
+                lambda: lib.ptok_encode_ordinary_reuse(e_ptr, raw_b, nb, t_arr, ocap, ctypes.byref(o_len)),
+            )
+            pt_8t_cold = median_mbs(nb, 10, hub_c_8t_cold)
+            assert list(t_arr[: o_len.value]) == exp_hf, f"{mkey} C 8T cold mismatch"
+            row_name = f"{mlabel} / {wshort}"
+            print(
+                f"{row_name:50} | {hf_cold:8.1f} | {hf_warm:8.1f} | {pt_py_cold:8.1f} | {pt_py:8.1f} | "
+                f"{pt_1t_cold:9.1f} | {pt_1t:9.1f} | {pt_8t_cold:9.1f}"
+            )
+            report["hf_wordpiece_clip_workloads"].append(  # type: ignore[attr-defined]
+                {
+                    "model": mlabel,
+                    "tokenizer_json_url": murl,
+                    "tokenizer_json_sha256": msha,
+                    "workload": wshort,
+                    "bytes": nb,
+                    "tokens": len(exp_hf),
+                    "hf_cold_py_mbs": round(hf_cold, 2),
+                    "hf_warm_py_mbs": round(hf_warm, 2),
+                    "pulsetok_py_cold_mbs": round(pt_py_cold, 2),
+                    "pulsetok_py_warm_mbs": round(pt_py, 2),
+                    "pulsetok_c_1t_cold_mbs": round(pt_1t_cold, 2),
+                    "pulsetok_c_1t_warm_mbs": round(pt_1t, 2),
+                    "pulsetok_c_8t_parallel_cold_mbs": round(pt_8t_cold, 2),
                 }
             )
         lib.ptok_encoder_free(e_ptr)

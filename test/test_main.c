@@ -594,6 +594,18 @@ static void test_pretok_profiles_and_simd_boundaries(void) {
     assert(ptok_pretok_next_piece(PTOK_PROFILE_CL100K, &byte, 1U, 0U, &valid) == 1U);
     assert(valid == (value < 128U));
   }
+#ifndef PTOK_CBMC
+  /* Exercise both unchecked entry points with a nonzero offset and every two-byte prefix. */
+  for (unsigned lead = 0U; lead <= UINT8_MAX; lead++) {
+    for (unsigned next = 0U; next <= UINT8_MAX; next++) {
+      uint8_t bytes[] = {'#', (uint8_t)lead, (uint8_t)next, 'a', '\r', '\n', 'Z'};
+      assert(ptok_pretok_next_cl100k_bytes(bytes, sizeof(bytes), 1U) ==
+             ptok_pretok_next_piece(PTOK_PROFILE_CL100K, bytes, sizeof(bytes), 1U, NULL));
+      assert(ptok_pretok_next_o200k_bytes(bytes, sizeof(bytes), 1U) ==
+             ptok_pretok_next_piece(PTOK_PROFILE_O200K, bytes, sizeof(bytes), 1U, NULL));
+    }
+  }
+#endif
   assert(ptok_pretok_next_piece(PTOK_PROFILE_CL100K, (const uint8_t *)"'start", 6U, 0U, &valid) == 2U && valid);
   assert(ptok_pretok_next_piece(PTOK_PROFILE_O200K, (const uint8_t *)"'start", 6U, 0U, &valid) == 6U && valid);
   assert(ptok_pretok_next_piece(PTOK_PROFILE_R50K, (const uint8_t *)"12345", 5U, 0U, &valid) == 5U);

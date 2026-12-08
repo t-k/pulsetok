@@ -617,6 +617,9 @@ static bool classify_exact_split_regex(
 }
 
 /* Recursively inspect `pre_tokenizer`, `normalizer`, or `decoder` JSON subtree (`depth <= 64`) */
+#if defined(__clang__) && !defined(C2PULSE)
+__attribute__((minsize))
+#endif
 static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int section_kind) {
   if (c->depth >= PTOK_JSON_MAX_DEPTH) {
     return false;
@@ -2175,6 +2178,9 @@ static bool parse_model_object(
   }
 }
 
+#if defined(__clang__) && !defined(C2PULSE)
+__attribute__((minsize))
+#endif
 ptok_status_t ptok_vocab_load_hf_json_mem(
   const uint8_t *json_bytes,
   size_t json_len,

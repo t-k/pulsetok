@@ -243,7 +243,8 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
   enc->cache_gen = 1U;
   enc->pair_cache_gen = 1U;
 #ifndef PTOK_CBMC
-  if (vocab->model_kind == PTOK_MODEL_BPE_BYTES) {
+  if (vocab->model_kind == PTOK_MODEL_BPE_BYTES &&
+      (vocab->profile == PTOK_PROFILE_CL100K || vocab->profile == PTOK_PROFILE_O200K)) {
     enc->short_cache = (ptok_short_piece_slot_t *)calloc(PTOK_SHORT_CACHE_CAP, sizeof(*enc->short_cache));
   }
   enc->owner_pid = ptok_getpid();
@@ -2117,6 +2118,49 @@ static inline ptok_status_t encode_short_piece(
   }
   return st;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static ptok_status_t encode_pretok_bytes(
+  const ptok_vocab_t *vocab, ptok_encoder_t *enc, const uint8_t *text, size_t text_len,
+  uint32_t *out_tokens, size_t out_cap, size_t *io_pos,
+  size_t (*next_piece)(const uint8_t *, size_t, size_t)
+) {
+  size_t pos = 0U;
+  size_t wp = *io_pos;
+  const uint32_t *byte_ranks = vocab->byte_to_rank;
+  const uint32_t *pair_ranks = vocab->pair2_to_rank;
+  /* A byte-BPE piece emits at most one token for each input byte. */
+  while (pos < text_len) {
+    size_t length = next_piece(text, text_len, pos);
+    const uint8_t *piece = text + pos;
+    if (length == 1U) {
+      out_tokens[wp++] = byte_ranks[piece[0]];
+    } else if (length == 2U && pair_ranks != NULL) {
+      uint32_t rank = pair_ranks[((uint32_t)piece[0] << 8U) | (uint32_t)piece[1]];
+      if (rank == PTOK_RANK_NONE) {
+        out_tokens[wp++] = byte_ranks[piece[0]];
+        out_tokens[wp++] = byte_ranks[piece[1]];
+      } else {
+        out_tokens[wp++] = rank;
+      }
+    } else {
+      ptok_status_t st = length <= 7U && length >= 3U && enc != NULL && enc->short_cache != NULL
+        ? encode_short_piece(vocab, enc, piece, length, out_tokens, out_cap, &wp)
+        : encode_piece_into(vocab, enc, piece, length, out_tokens, out_cap, &wp);
+      if (st != PTOK_OK) {
+        *io_pos = wp;
+        return st;
+      }
+    }
+    pos += length;
+  }
+  *io_pos = wp;
+  return PTOK_OK;
+}
 #endif
 
 static ptok_status_t encode_pretok_loop(
@@ -2129,6 +2173,16 @@ static ptok_status_t encode_pretok_loop(
   size_t out_cap,
   size_t *io_pos
 ) {
+#ifndef PTOK_CBMC
+  if (vocab->model_kind == PTOK_MODEL_BPE_BYTES && out_tokens != NULL &&
+      *io_pos <= out_cap && out_cap - *io_pos >= text_len) {
+    if (prof == PTOK_PROFILE_CL100K || prof == PTOK_PROFILE_O200K) {
+      return encode_pretok_bytes(
+        vocab, opt_enc, text, text_len, out_tokens, out_cap, io_pos,
+        prof == PTOK_PROFILE_CL100K ? ptok_pretok_next_cl100k_bytes : ptok_pretok_next_o200k_bytes);
+    }
+  }
+#endif
   size_t pos = 0U;
   bool raw_byte_fallback = (vocab->model_kind == PTOK_MODEL_BPE_BYTES || vocab->is_byte_level);
   while (pos < text_len) {
@@ -2177,16 +2231,7 @@ static ptok_status_t encode_pretok_loop(
         continue;
       }
     }
-    ptok_status_t st;
-#ifndef PTOK_CBMC
-    if (step >= 3U && step <= 7U && opt_enc != NULL && opt_enc->short_cache != NULL &&
-        out_tokens != NULL && *io_pos <= out_cap && out_cap - *io_pos >= step) {
-      st = encode_short_piece(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
-    } else
-#endif
-    {
-      st = encode_piece_into(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
-    }
+    ptok_status_t st = encode_piece_into(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
     if (st != PTOK_OK) {
       return st;
     }

@@ -828,6 +828,22 @@ static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t s
   return cur - pos;
 }
 
+#ifndef PTOK_CBMC
+size_t ptok_pretok_next_cl100k_bytes(const uint8_t *text, size_t len, size_t pos) {
+  uint32_t cp = 0U;
+  uint8_t cat = 0U;
+  uint8_t step = pretok_cat_step(text, len, pos, &cp, &cat);
+  return step == 0U ? 1U : pretok_cl100k_impl(text, len, pos, step, cat, true);
+}
+
+size_t ptok_pretok_next_o200k_bytes(const uint8_t *text, size_t len, size_t pos) {
+  uint32_t cp = 0U;
+  uint8_t cat = 0U;
+  uint8_t step = pretok_cat_step(text, len, pos, &cp, &cat);
+  return step == 0U ? 1U : pretok_o200k(text, len, pos, step, cat);
+}
+#endif
+
 size_t ptok_pretok_next_piece(
   ptok_profile_t profile,
   const uint8_t *text,

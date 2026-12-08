@@ -393,3 +393,26 @@
                  (bvugt fast_utf8_3b_cp #x0000ffff))))
 (check-sat)
 (pop)
+
+; --- Theorems 8–9: carry-free eight-byte ASCII letter masks in ptok_pretok.c ---
+(define-fun ascii_word8 () (_ BitVec 64)
+  (concat b7 b6 b5 b4 b3 b2 b1 b0))
+(define-fun packed_stop8 ((fold (_ BitVec 64))) (_ BitVec 64)
+  (let ((ascii (bvand (bvor ascii_word8 fold) #x7f7f7f7f7f7f7f7f)))
+    (bvand #x8080808080808080
+      (bvor ascii_word8
+        (bvnot (bvxor (bvadd ascii #x1f1f1f1f1f1f1f1f)
+                      (bvadd ascii #x0505050505050505)))))))
+(define-fun stop_byte ((b (_ BitVec 8)) (fold (_ BitVec 8))) (_ BitVec 8)
+  (ite (is_not_lower (bvor b fold)) #x80 #x00))
+(define-fun scalar_stop8 ((fold (_ BitVec 8))) (_ BitVec 64)
+  (concat (stop_byte b7 fold) (stop_byte b6 fold) (stop_byte b5 fold) (stop_byte b4 fold)
+          (stop_byte b3 fold) (stop_byte b2 fold) (stop_byte b1 fold) (stop_byte b0 fold)))
+(push)
+(assert (not (= (packed_stop8 #x0000000000000000) (scalar_stop8 #x00))))
+(check-sat)
+(pop)
+(push)
+(assert (not (= (packed_stop8 #x2020202020202020) (scalar_stop8 #x20))))
+(check-sat)
+(pop)

@@ -172,6 +172,7 @@ bool ptok_metaspace_expanded_len(
 
 #include "ptok_simd.h"
 #include "ptok_ucat_table.h"
+#include <string.h>
 
 static inline uint8_t pretok_cat_step(
   const uint8_t *text, size_t len, size_t pos, uint32_t *cp, uint8_t *cat
@@ -186,8 +187,32 @@ static inline uint8_t pretok_cat_step(
 }
 
 
+#if defined(PTOK_SIMD_BACKEND_NEON) && !defined(PTOK_CBMC)
+static inline size_t ascii_lower_run8(const uint8_t *text, uint64_t fold_mask) {
+  const uint64_t high_bits = 0x8080808080808080ULL;
+  uint64_t word;
+  memcpy(&word, text, sizeof(word));
+  uint64_t ascii = (word | fold_mask) & ~high_bits;
+  /* Each sum fits in one byte. The high bits differ exactly on [a, z]. */
+  uint64_t at_least_a = ascii + 0x1F1F1F1F1F1F1F1FULL;
+  uint64_t after_z = ascii + 0x0505050505050505ULL;
+  uint64_t stop = (word | ~(at_least_a ^ after_z)) & high_bits;
+  return stop == 0ULL ? 8U : (size_t)(ptok_simd_ctz64(stop) >> 3U);
+}
+#endif
+
 static inline size_t skip_letters_fast(const uint8_t *text, size_t len, size_t cur) {
 #ifndef PTOK_CBMC
+#ifdef PTOK_SIMD_BACKEND_NEON
+  while (len - cur >= 8U) {
+    size_t run = ascii_lower_run8(text + cur, 0x2020202020202020ULL);
+    cur += run;
+    if (run < 8U) {
+      if (text[cur] < 0x80U) return cur;
+      break;
+    }
+  }
+#else
   while (len - cur >= 16U) {
     uint32_t run = ptok_simd_ascii_alpha_run16(text + cur);
     cur += (size_t)run;
@@ -195,6 +220,7 @@ static inline size_t skip_letters_fast(const uint8_t *text, size_t len, size_t c
       break;
     }
   }
+#endif
 #endif
   while (cur < len) {
     uint8_t b = text[cur];
@@ -218,6 +244,16 @@ static inline size_t skip_letters_fast(const uint8_t *text, size_t len, size_t c
 
 static inline size_t skip_lower_o200k_fast(const uint8_t *text, size_t len, size_t cur) {
 #ifndef PTOK_CBMC
+#ifdef PTOK_SIMD_BACKEND_NEON
+  while (len - cur >= 8U) {
+    size_t run = ascii_lower_run8(text + cur, 0ULL);
+    cur += run;
+    if (run < 8U) {
+      if (text[cur] < 0x80U) return cur;
+      break;
+    }
+  }
+#else
   while (len - cur >= 16U) {
     uint32_t run = ptok_simd_ascii_lower_run16(text + cur);
     cur += (size_t)run;
@@ -225,6 +261,7 @@ static inline size_t skip_lower_o200k_fast(const uint8_t *text, size_t len, size
       break;
     }
   }
+#endif
 #endif
   while (cur < len) {
     uint8_t b = text[cur];

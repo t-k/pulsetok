@@ -249,7 +249,7 @@ static inline int64_t ptok_getpid(void) {
 static inline size_t ptok_online_cpus(void) {
   SYSTEM_INFO si;
   GetSystemInfo(&si);
-  return si.dwNumberOfProcessors > 1U ? (size_t)si.dwNumberOfProcessors : 4U;
+  return si.dwNumberOfProcessors > 0U ? (size_t)si.dwNumberOfProcessors : 4U;
 }
 
 static inline void ptok_cpu_relax(void) {
@@ -379,7 +379,7 @@ static inline int64_t ptok_getpid(void) {
 static inline size_t ptok_online_cpus(void) {
 #if defined(_SC_NPROCESSORS_ONLN)
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-  return ncpu > 1L ? (size_t)ncpu : 4U;
+  return ncpu > 0L ? (size_t)ncpu : 4U;
 #else
   return 4U;
 #endif

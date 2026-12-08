@@ -248,8 +248,11 @@ ptok_status_t ptok_encode_ordinary_reuse(
   size_t *out_len
 );
 
-/* Phase 3: Multi-threaded ordinary encoding using verified independent `\n` + ASCII-alpha split
-   points (produces bit-for-bit identical token IDs to single-thread `ptok_encode_ordinary`). */
+/* Multi-threaded ordinary encoding using independent pre-tokenizer boundaries.
+   Plain CL100K/O200K byte-BPE can also split before a space between ASCII letters.
+   The thread count is an upper bound, capped at the online CPU count and 16 workers.
+   A zero thread count selects the automatic limit.
+   Produces bit-for-bit identical token IDs to single-thread `ptok_encode_ordinary`. */
 ptok_status_t ptok_encode_ordinary_parallel(
   const ptok_vocab_t *vocab,
   const uint8_t *text,

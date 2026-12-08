@@ -975,6 +975,44 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
   assert(ptok_encode_ordinary_parallel(v_uni, big_txt, big_len, 8U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
   assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
 
+  uint8_t boundary[3] = {'a', ' ', 'Z'};
+  assert(!ptok_is_safe_word_space_split(boundary, sizeof(boundary), 0U));
+  assert(!ptok_is_safe_word_space_split(boundary, sizeof(boundary), 2U));
+  assert(!ptok_is_safe_word_space_split(boundary, sizeof(boundary), 3U));
+  assert(!ptok_is_safe_word_space_split(boundary, 0U, 0U));
+  for (unsigned byte = 0U; byte <= UINT8_MAX; byte++) {
+    bool alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z');
+    boundary[0] = (uint8_t)byte;
+    assert(ptok_is_safe_word_space_split(boundary, sizeof(boundary), 1U) == alpha);
+    boundary[0] = 'a';
+    boundary[2] = (uint8_t)byte;
+    assert(ptok_is_safe_word_space_split(boundary, sizeof(boundary), 1U) == alpha);
+    boundary[2] = 'Z';
+    boundary[1] = (uint8_t)byte;
+    assert(ptok_is_safe_word_space_split(boundary, sizeof(boundary), 1U) == (byte == ' '));
+    boundary[1] = ' ';
+  }
+
+  /* A long line can be split before the space in a pair of adjacent ASCII words. */
+  const char *phrase = "Alpha beta We've GOT delta HTTPServer ";
+  size_t phrase_len = strlen(phrase);
+  for (size_t i = 0U; i < big_len; i++) {
+    big_txt[i] = (uint8_t)phrase[i % phrase_len];
+  }
+  const ptok_profile_t word_profiles[] = {PTOK_PROFILE_CL100K, PTOK_PROFILE_O200K};
+  for (size_t i = 0U; i < sizeof(word_profiles) / sizeof(word_profiles[0]); i++) {
+    ptok_vocab_t *v_words = build_synthetic_vocab(word_profiles[i]);
+    ptok_encoder_t *enc_words = NULL;
+    assert(ptok_encoder_create(v_words, &enc_words) == PTOK_OK);
+    assert(ptok_encode_ordinary(v_words, big_txt, big_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+    assert(ptok_encode_ordinary_parallel_reuse(
+             enc_words, big_txt, big_len, 2U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
+    assert(ptok_online_cpus() <= 1U || enc_words->pool != NULL);
+    assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+    ptok_encoder_free(enc_words);
+    ptok_vocab_free(v_words);
+  }
+
   /* R50K regression: `"\n\nB"` and `"\n\n漢"` right at 2-thread target split (`32768`) where `\n\n` has a
      merged token (`"\n\n" -> 270`) in the vocabulary! Single-thread R50K `\s+(?!\S)` splits `\n` and `\nB`
      (does NOT merge `\n\n`!), and parallel 2T/4T/8T MUST NOT split after `\n\n`! */

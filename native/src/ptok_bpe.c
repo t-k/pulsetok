@@ -2495,17 +2495,47 @@ ptok_status_t ptok_encode_ordinary(
   return PTOK_OK;
 }
 
-/* Phase 3: Safe independent chunk boundary finder using PAL-verified `ptok_is_safe_newline_split`
-   (for `R50K`/`CL100K`/`O200K`/`QWEN2`) or ASCII space boundary (for `METASPACE_SPLIT`). */
+static bool vocab_allows_word_space_split(const ptok_vocab_t *vocab) {
+  return (vocab->profile == PTOK_PROFILE_CL100K || vocab->profile == PTOK_PROFILE_O200K) &&
+    vocab->model_kind == PTOK_MODEL_BPE_BYTES && !vocab->byte_level_prefix_space &&
+    vocab->norm_steps[0] == PTOK_NORM_OP_NONE && !vocab->has_nonspecial_added &&
+    vocab->metaspace_prepend == PTOK_METASPACE_NONE;
+}
+
+/* Find an independent boundary for the active pre-tokenizer. */
 static size_t find_safe_parallel_split(
   ptok_profile_t prof,
   const uint8_t *text,
   size_t text_len,
   size_t min_pos,
-  size_t max_pos
+  size_t max_pos,
+  bool allow_word_space
 ) {
   if (min_pos == 0U) min_pos = 1U;
   if (max_pos > text_len) max_pos = text_len;
+  size_t word_space = 0U;
+  if (allow_word_space) {
+    /* The left word stops before the space. The right scanner still sees its
+       optional space prefix. Look near the target before considering distant newlines. */
+    size_t end = max_pos;
+    if (end > min_pos && end - min_pos > 4096U) {
+      end = min_pos + 4096U;
+    }
+    for (size_t p = min_pos; p < end; p++) {
+#ifndef PTOK_CBMC
+      const uint8_t *space = memchr(text + p, 32, end - p);
+      if (space == NULL) {
+        break;
+      }
+      p = (size_t)(space - text);
+#endif
+      if (ptok_is_safe_word_space_split(text, text_len, p)) {
+        word_space = p;
+        max_pos = p;
+        break;
+      }
+    }
+  }
   if (prof == PTOK_PROFILE_METASPACE_SPLIT) {
     for (size_t p = min_pos; p < max_pos; p++) {
       if (text[p] == 0x20U) {
@@ -2530,11 +2560,11 @@ static size_t find_safe_parallel_split(
 #ifndef PTOK_CBMC
       const void *nl = memchr(text + (p - 1U), 10, (max_pos - p) + 1U);
       if (nl == NULL) {
-        return 0U;
+        break;
       }
       size_t cand = (size_t)((const uint8_t *)nl - text) + 1U;
       if (cand >= max_pos) {
-        return 0U;
+        break;
       }
       if (ptok_is_safe_newline_split(text, text_len, cand)) {
         return cand;
@@ -2565,7 +2595,7 @@ static size_t find_safe_parallel_split(
 #endif
     }
   }
-  return 0U;
+  return word_space;
 }
 
 #ifndef PTOK_CBMC
@@ -3275,8 +3305,9 @@ static ptok_status_t encode_ordinary_parallel_core(
   size_t out_cap,
   size_t *out_len
 ) {
-  if (n_threads == 0U) {
-    n_threads = ptok_online_cpus();
+  size_t online_cpus = ptok_online_cpus();
+  if (n_threads == 0U || n_threads > online_cpus) {
+    n_threads = online_cpus;
   }
   if (n_threads > PTOK_MAX_PAR_WORKERS) {
     n_threads = PTOK_MAX_PAR_WORKERS;
@@ -3301,12 +3332,13 @@ static ptok_status_t encode_ordinary_parallel_core(
   bounds[0] = 0U;
   size_t n_chunks = 0U;
   size_t cur_start = 0U;
+  bool allow_word_space = vocab_allows_word_space_split(vocab);
   for (size_t c = 1U; c < n_threads; c++) {
     size_t target = (text_len * c) / n_threads;
     if (target <= cur_start + 4096U) {
       continue;
     }
-    size_t sp = find_safe_parallel_split(prof, text, text_len, target, text_len - 4096U);
+    size_t sp = find_safe_parallel_split(prof, text, text_len, target, text_len - 4096U, allow_word_space);
     if (sp == 0U) {
       break;
     }
@@ -3467,7 +3499,8 @@ ptok_status_t ptok_encode_ordinary_parallel(
   /* In CBMC mode, exercise the exact chunk boundary splitter sequentially on inputs >= 2 bytes */
   if (n_threads >= 2U && text_len >= 2U && !vocab->has_nonspecial_added &&
       vocab->norm_steps[0] == PTOK_NORM_OP_NONE) {
-    size_t sp = find_safe_parallel_split(vocab->profile, text, text_len, 1U, text_len);
+    bool allow_word_space = vocab_allows_word_space_split(vocab);
+    size_t sp = find_safe_parallel_split(vocab->profile, text, text_len, 1U, text_len, allow_word_space);
     if (sp > 0U && sp < text_len) {
       size_t wp = 0U;
       ptok_status_t st0 = encode_span_ordinary_ex(vocab, NULL, text, sp, true, out_tokens, out_cap, &wp);

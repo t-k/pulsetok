@@ -120,6 +120,18 @@ bool ptok_is_safe_newline_split(_array const uint8_t *text, size_t len, size_t p
   return (cur >= 65U && cur <= 90U) || (cur >= 97U && cur <= 122U);
 }
 
+bool ptok_is_safe_word_space_split(_array const uint8_t *text, size_t len, size_t pos)
+  _requires(text._length == len)
+  _ensures(return ==> (pos > 0U && pos + 1U < len))
+{
+  if (pos == 0U || pos >= len || len - pos <= 1U || text[pos] != 32U) {
+    return false;
+  }
+  uint8_t left = ptok_ascii_lower_byte(text[pos - 1U]);
+  uint8_t right = ptok_ascii_lower_byte(text[pos + 1U]);
+  return left >= 97U && left <= 122U && right >= 97U && right <= 122U;
+}
+
 bool ptok_metaspace_expanded_len(
   _array const uint8_t *text,
   size_t len,

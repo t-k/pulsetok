@@ -11,7 +11,9 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-echo "[tla] BpeMergeHeap ..."
-"$tla_bin" -workers auto -metadir "$tmp/BpeMergeHeap" \
-  -config "verification/tla/BpeMergeHeap.cfg" "verification/tla/BpeMergeHeap.tla"
-echo "[tla] BpeMergeHeap ... OK"
+for model in BpeMergeHeap ParallelSlotLimit; do
+  echo "[tla] $model ..."
+  "$tla_bin" -workers auto -metadir "$tmp/$model" \
+    -config "verification/tla/$model.cfg" "verification/tla/$model.tla"
+  echo "[tla] $model ... OK"
+done

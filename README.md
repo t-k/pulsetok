@@ -1,6 +1,6 @@
 # pulsetok
 
-`pulsetok` is a zero-dependency, cross-platform (**macOS, Linux `glibc`/`musl`, and Windows MSVC/MinGW**), formally verified **C11 LLM Tokenizer & Drop-In Python Package** (`libpulsetok.dylib` = **317.6 KiB**, wheel = **185.5 KiB**) achieving **#1 native performance across every cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
+`pulsetok` is a zero-dependency, cross-platform (**macOS, Linux `glibc`/`musl`, and Windows MSVC/MinGW**), formally verified **C11 LLM Tokenizer & Drop-In Python Package** (`libpulsetok.dylib` = **317.6 KiB**, wheel = **185.5 KiB**) compared with 7 Rust and C++ tokenizers and combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
 - **Drop-In `tiktoken` & HuggingFace Python Package (`pip install pulsetok`)**:
   - `import pulsetok as tiktoken`: Full drop-in replacement supporting all 7 official presets (`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, `o200k_harmony` with `1,091` special tokens), `get_encoding`, `encoding_for_model`, `encoding_name_for_model`, `list_encoding_names`, custom `Encoding(name, pat_str=..., mergeable_ranks=..., special_tokens=...)` extensions, 2,048-bit arbitrary `allowed_special` / `disallowed_special` sets, GIL-free multi-threaded C11 `encode_batch` / `encode_ordinary_batch` / `count_batch`, zero-overhead `encode_to_numpy`, `decode_with_offsets`, automatic SHA-256-verified `.tiktoken` fetching (`TIKTOKEN_CACHE_DIR` / `DATA_GYM_CACHE_DIR` compatible), and automatic `.ptok` `mmap` caching (`0.019 ms` warm startup).
   - `from pulsetok import Tokenizer`: `Tokenizer.from_file`, `Tokenizer.from_str`, `Tokenizer.from_buffer`, `Tokenizer.from_pretrained("org/model")`, `.as_tiktoken()`, and `.as_hf()`.
@@ -14,13 +14,13 @@
 Engineered with a **layered formal verification stack**:
 - **Pure F\*** (`PtokBpeSpec.fst`, `PtokHfUnigramSpec.fst`) — BPE round-trip, unassigned-gap rejection, **Local-to-Global Pair-Boundary BPE Optimality Theorem (`lemma_local_windows_imply_global_bpe`, `theorem_pair_verified_bpe_encode_piece`)**, GPT-2 256-byte ↔ Unicode bijection, `<0xXX>` canonical bijection, Metaspace round-trip, Unigram Viterbi soundness & Bellman optimal substructure, **UAX #15 Hangul syllable ↔ Jamo decomposition/composition bijection (`lemma_hangul_decomp_compose_roundtrip`, `lemma_hangul_compose_decomp_roundtrip`)**, and **WordPiece greedy subword soundness & boundary completeness (`spec_wordpiece_encode_word`, `lemma_wordpiece_two_piece_at_max_chars`)** (`targeted-mutation-fstar`: **42/42 + 81/81 killed, 0 `SPEC GAP`s**).
 - **Pulse + Unpatched KaRaMeL C11 Extraction** (`PtokWire.fst` → `native/generated/PtokWire.{c,h}`) — RFC 3629 UTF-8 decoder, RFC 4648 Base64 decoder, GPT-2 ByteLevel codec, `<0xXX>` parser, subslice equality, and `PTOK` v1/v2/v3 first-8-byte header validator (**616/616 module mutants killed, 0 `SPEC GAP`s**).
-- **24 C-with-PAL (`c2pulse --portable`) Separation-Logic Kernels** — verified with `--report_assumes error` (zero assumes).
+- **25 C-with-PAL (`c2pulse --portable`) Separation-Logic Kernels** — verified with `--report_assumes error` (zero assumes).
 - **21 CBMC Bounded Model-Checking Harnesses** — `--bounds-check --pointer-check --memory-leak-check --malloc-may-fail --unwinding-assertions` (parallel content-cached runner with CaDiCaL 3.1 covering all 11 pre-tokenizer families, BPE variants, Unigram Viterbi, `ByteFallback` multi-byte UTF-8 fusion, and WordPiece + `cleanup` round-trip).
 - **Z3 `QF_BV` SIMD / CRC32C / Heap-Key Equivalence Proofs** (`7/7 unsat`), **TLA+ / TLC** (`20,080` reachable states), **PICT** (`101` rows), **Exhaustive 1,112,064-Scalar Unicode Category & Normalization Audit**, **ASan / UBSan / TSan**, **6-Target Linux/Windows Cross-Compilation + Linux MicroVM Execution**, and **16,913 Differential Oracle Checks** against `tiktoken` 0.14.0 and HuggingFace `tokenizers` 0.23.3 (**0 divergences**).
 
 ## Head-to-Head Comparison Across 8 Tokenizer Engines (Apple Silicon ARM64)
 
-Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust and C++ OSS tokenizer engines**:
+The tables below report a local Apple Silicon run. Relative throughput depends on the CPU, tokenizer, workload, and Python or C API. For example, Gigatoken led some warm encoding rows on the three-CPU GitHub-hosted runner. Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust and C++ OSS tokenizer engines**:
 1. **`Gigatoken` 0.11.0** (Rust, Rayon multi-threading + 512 MiB persistent worker-local piece cache)
 2. **`Quicktok` (`quicktok-v1` 0.4.0)** (C++ handwritten scanner + 2-byte trie + validity memos)
 3. **`splintr-rs` 0.22.2** (Rust custom pre-tokenizer + piece memoization cache)
@@ -167,7 +167,7 @@ make build           # Builds test_main, ptok_cli, and libpulsetok.{dylib,so} (-
 make test            # Runs C11 unit, PTOK v1/v2/v3 tamper, WordPiece/CLIP/Unorm, and 16-thread parallel tests
 make diff-test       # Runs 16,913 differential checks across tiktoken 0.14.0 & HuggingFace tokenizers 0.23.3 + drop-in package
 make bench           # Runs 8-engine head-to-head benchmark (saves build/bench_results.json)
-make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 24 PAL kernels, 21 CBMC proofs, unit, and diff tests
+make verify-all      # Runs verify-ucat, PICT, TLA+, Z3 QF_BV, F*/Pulse+KaRaMeL, 25 PAL kernels, 21 CBMC proofs, unit, and diff tests
 make verify-mutation # Runs targeted-mutation-fstar and targeted-mutation-c (tmtc)
 ```
 

@@ -68,6 +68,10 @@ bool ptok_is_safe_newline_split(_array const uint8_t *text, size_t len, size_t p
   _requires(text._length == len)
   _ensures(return ==> (pos >= 2U && pos < len));
 
+bool ptok_is_safe_word_space_split(_array const uint8_t *text, size_t len, size_t pos)
+  _requires(text._length == len)
+  _ensures(return ==> (pos > 0U && pos + 1U < len));
+
 bool ptok_metaspace_expanded_len(
   _array const uint8_t *text,
   size_t len,

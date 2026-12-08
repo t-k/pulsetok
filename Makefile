@@ -23,6 +23,7 @@ CPPFLAGS ?= -Inative/runtime -Inative/include -Inative/generated -Inative/src
 GEN_SRCS := native/generated/PtokWire.c
 CORE_SRCS := native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c
 LIB_SRCS := $(GEN_SRCS) $(CORE_SRCS)
+LIB_HEADERS := $(wildcard native/include/*.h native/runtime/*.h native/generated/*.h native/src/*.h)
 SHLIB_TARGET := build/libpulsetok.$(SHLIB_EXT)
 
 .PHONY: all build test diff-test bench verify-ucat verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean
@@ -31,15 +32,15 @@ all: build
 
 build: build/test_main build/ptok_cli $(SHLIB_TARGET)
 
-build/test_main: $(LIB_SRCS) test/test_main.c
+build/test_main: $(LIB_SRCS) $(LIB_HEADERS) test/test_main.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) test/test_main.c $(LDFLAGS_PLAT) -o build/test_main
 
-build/ptok_cli: $(LIB_SRCS) tools/ptok_cli.c
+build/ptok_cli: $(LIB_SRCS) $(LIB_HEADERS) tools/ptok_cli.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/ptok_cli.c $(LDFLAGS_PLAT) -o build/ptok_cli
 
-$(SHLIB_TARGET): $(LIB_SRCS)
+$(SHLIB_TARGET): $(LIB_SRCS) $(LIB_HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) $(CPPFLAGS) $(LIB_SRCS) $(LDFLAGS_PLAT) -o $(SHLIB_TARGET)
 

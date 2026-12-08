@@ -138,7 +138,7 @@ PIDS="$!"
 
 verify_kernel_bg 2 "ptok_pretok" "native/src/ptok_pretok.c" \
   ptok_match_contraction ptok_scan_crlf_run ptok_scan_crlf_or_slash_run ptok_ws_resolve_tail \
-  ptok_is_safe_newline_split ptok_metaspace_expanded_len &
+  ptok_is_safe_newline_split ptok_is_safe_word_space_split ptok_metaspace_expanded_len &
 PIDS="$PIDS $!"
 
 verify_kernel_bg 3 "ptok_vocab" "native/src/ptok_vocab.c" \
@@ -174,4 +174,4 @@ if [ "$failed" != "0" ]; then
   exit 1
 fi
 
-echo "All 24 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."
+echo "All 25 C-with-PAL kernels verified (unbounded separation-logic & arithmetic proofs, zero assumes)."

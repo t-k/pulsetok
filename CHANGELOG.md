@@ -5,6 +5,18 @@ All notable changes to `pulsetok` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-08
+
+### Changed
+
+- Accelerated CL100K and O200K byte-level BPE with packed ASCII scans, a short-piece cache, and faster paths for long repetitive input.
+- Improved parallel encoding by balancing chunks, reusing unchanged input spans, and yielding CPU time to runnable workers when oversubscribed.
+- Sped up Python decoding of token lists and reduced the macOS Python extension size.
+
+### Added
+
+- An on-demand eight-engine benchmark and a libFuzzer smoke test for the JSON and PTOK vocabulary loaders.
+
 ## [0.2.1] - 2026-12-08
 
 The first public release includes all features described in the [0.2.0 changelog](https://github.com/t-k/pulsetok/blob/v0.2.1/CHANGELOG.md#020---2026-12-08).

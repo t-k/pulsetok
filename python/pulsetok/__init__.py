@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - repo-checkout fallback when `build/` i
         else:
             raise
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 _SPECIAL_DISALLOW_ALL = 0
 _SPECIAL_ALLOW_ALL = 1

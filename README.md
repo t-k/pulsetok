@@ -1,6 +1,6 @@
 # pulsetok
 
-`pulsetok` is a zero-dependency, cross-platform (**macOS, Linux `glibc`/`musl`, and Windows MSVC/MinGW**), formally verified **C11 LLM Tokenizer & Drop-In Python Package** (`libpulsetok.dylib` = **317.6 KiB**, wheel = **185.5 KiB**) compared with 7 Rust and C++ tokenizers and combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
+`pulsetok` is a zero-dependency, cross-platform (**macOS, Linux `glibc`/`musl`, and Windows MSVC/MinGW**), formally verified **C11 LLM Tokenizer & Drop-In Python Package** compared with 7 Rust and C++ tokenizers and combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
 - **Drop-In `tiktoken` & HuggingFace Python Package (`pip install pulsetok`)**:
   - `import pulsetok as tiktoken`: Full drop-in replacement supporting all 7 official presets (`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, `o200k_harmony` with `1,091` special tokens), `get_encoding`, `encoding_for_model`, `encoding_name_for_model`, `list_encoding_names`, custom `Encoding(name, pat_str=..., mergeable_ranks=..., special_tokens=...)` extensions, 2,048-bit arbitrary `allowed_special` / `disallowed_special` sets, GIL-free multi-threaded C11 `encode_batch` / `encode_ordinary_batch` / `count_batch`, zero-overhead `encode_to_numpy`, `decode_with_offsets`, automatic SHA-256-verified `.tiktoken` fetching (`TIKTOKEN_CACHE_DIR` / `DATA_GYM_CACHE_DIR` compatible), and automatic `.ptok` `mmap` caching (`0.019 ms` warm startup).
   - `from pulsetok import Tokenizer`: `Tokenizer.from_file`, `Tokenizer.from_str`, `Tokenizer.from_buffer`, `Tokenizer.from_pretrained("org/model")`, `.as_tiktoken()`, and `.as_hf()`.
@@ -20,7 +20,7 @@ Engineered with a **layered formal verification stack**:
 
 ## Head-to-Head Comparison Across 8 Tokenizer Engines (Apple Silicon ARM64)
 
-The tables below report a local Apple Silicon run. Relative throughput depends on the CPU, tokenizer, workload, and Python or C API. For example, Gigatoken led some warm encoding rows on the three-CPU GitHub-hosted runner. Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust and C++ OSS tokenizer engines**:
+The tables below report a local Apple Silicon run. Relative throughput depends on the CPU, tokenizer, workload, and Python or C API. The [v0.2.2 benchmark run](https://github.com/t-k/pulsetok/actions/runs/48053449523) reports results for the three-CPU GitHub-hosted runner. Benchmarked via `make bench` (`tools/bench_compare.py`) against **7 major Rust and C++ OSS tokenizer engines**:
 1. **`Gigatoken` 0.11.0** (Rust, Rayon multi-threading + 512 MiB persistent worker-local piece cache)
 2. **`Quicktok` (`quicktok-v1` 0.4.0)** (C++ handwritten scanner + 2-byte trie + validity memos)
 3. **`splintr-rs` 0.22.2** (Rust custom pre-tokenizer + piece memoization cache)

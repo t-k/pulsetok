@@ -2824,6 +2824,29 @@ static void test_bert_chunk_cache_tiers_and_reuse(void) {
   assert(bert_encode_str(enc, word, 129U, out, CAP) == 1U && out[0] == 0U);
   assert(bert_wide_slot(enc, word, 129U) == NULL);
 
+  /* Text split by a special token: a span can start after an earlier span has already filled
+     or overflowed the buffer. Every buffer size gives the outcome of the stateless path and
+     nothing is written past the buffer. */
+  ptok_special_bitset_opts_t allow_all;
+  memset(&allow_all, 0, sizeof(allow_all));
+  allow_all.special_mode = PTOK_SPECIAL_ALLOW_ALL;
+  const uint8_t *spans = (const uint8_t *)"ab cd9 [UNK] ab ! unaffable [UNK] abcde ab";
+  size_t spans_len = strlen((const char *)spans);
+  uint32_t spans_want[CAP];
+  size_t spans_n = 0U;
+  assert(ptok_encode_bitset(v, spans, spans_len, &allow_all, spans_want, CAP, &spans_n, NULL) == PTOK_OK);
+  assert(spans_n > 6U);
+  for (size_t cap = 1U; cap <= spans_len + 16U; cap++) {
+    uint32_t tmp_want[CAP];
+    size_t n_want = 0U, n_got = 0U;
+    ptok_status_t st_want = ptok_encode_bitset(v, spans, spans_len, &allow_all, tmp_want, cap, &n_want, NULL);
+    memset(out, 0xA5, sizeof(out));
+    ptok_status_t st_got = ptok_encode_bitset_reuse(enc, spans, spans_len, &allow_all, out, cap, &n_got, NULL);
+    assert(st_want == st_got && n_want == n_got);
+    assert(st_want != PTOK_OK || memcmp(out, spans_want, spans_n * sizeof(uint32_t)) == 0);
+    assert(out[cap] == 0xA5A5A5A5U);
+  }
+
   /* Two chunks that share a set both stay cached: the older one moves to the second slot. */
   ptok_encoder_clear_cache(enc);
   static const char *singles[12] = {"a", "b", "c", "d", "e", "ab", "cd", "un", "i", "9", "z", "f"};

@@ -698,7 +698,7 @@ static void test_bpe_small_vs_heap_and_specials(void) {
          PTOK_ERR_BUFFER_TOO_SMALL && n_toks == exp_mlen);
 
   /* Overlapping prefixes of different lengths must produce distinct cached results. */
-  const char *short_pieces[] = {"aa", "aaa", "aaaa", "aaaaa", "aaaaaa", "aaaaaaa", "aaaaaaaa", "aaaaaab"};
+  const char *short_pieces[] = {"aa", "aaa", "aaaa", "aaaaa", "aaaaaa", "aaaaaaa", "aaaaaaaa", "aaaaaaab", "aaaaaab"};
   for (size_t pass = 0U; pass < 3U; pass++) {
     if (pass == 2U) {
       ptok_encoder_clear_cache(enc);
@@ -725,6 +725,19 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   uint32_t hh = ptok_hash_bytes32((const uint8_t *)"hellohello", 10U) & PTOK_PIECE_CACHE_MASK;
   assert(wenc->piece_cache[hh].gen == 1U);
   assert(ptok_encode_ordinary_reuse(wenc, (const uint8_t *)"aaa", 3U, toks, 32U, &n_toks) == PTOK_OK);
+#ifndef PTOK_CBMC
+  if (wenc->short_cache != NULL) {
+    bool cached = false;
+    for (size_t i = 0U; i < PTOK_SHORT_CACHE_CAP; i++) {
+      cached |= wenc->short_cache[i].gen == 1U;
+    }
+    assert(cached);
+    ptok_short_piece_slot_t *short_cache = wenc->short_cache;
+    wenc->short_cache = NULL;
+    assert(ptok_encode_ordinary_reuse(wenc, (const uint8_t *)"aaa", 3U, toks, 32U, &n_toks) == PTOK_OK);
+    wenc->short_cache = short_cache;
+  }
+#endif
   wenc->cache_gen = 0xFFFFFFFFU;
   ptok_encoder_clear_cache(wenc);
   assert(wenc->cache_gen == 1U && wenc->piece_cache[hh].gen == 0U);
@@ -752,6 +765,8 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   memset(a66, 'a', sizeof(a66));
   uint32_t t64[66], t65[66], t66[66];
   size_t n64 = 0U, n65 = 0U, n66 = 0U;
+  assert(ptok_encode_ordinary(v_inv, a66, 3U, t64, 66U, &n64) == PTOK_OK);
+  assert(n64 == 1U && t64[0] == 256U);
   assert(ptok_encode_ordinary(v_inv, a66, 64U, t64, 66U, &n64) == PTOK_OK);
   assert(n64 == 22U && t64[0] == 256U && t64[20] == 256U && t64[21] == 'a');
   assert(ptok_encode_ordinary(v_inv, a66, 65U, t65, 66U, &n65) == PTOK_OK);

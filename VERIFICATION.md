@@ -16,7 +16,7 @@
 
 ## Coverage-guided loader smoke test
 
-Linux CI runs `make fuzz-smoke` with libFuzzer, ASan and UBSan. It starts from BPE, Unigram and WordPiece JSON fixtures and the PTOK images produced by the CLI. It exercises both public vocabulary loaders and checks that successfully serialized vocabularies reopen with checksum validation enabled. The defaults are 2,000 runs or 25 seconds, with a 4 KiB input limit. Set `FUZZ_RUNS` and `FUZZ_SECONDS` for a longer run in an isolated environment with Clang and its sanitizer runtimes. The separate TSan step checks the threaded runtime.
+Linux CI runs `make fuzz-smoke` with libFuzzer, ASan and UBSan. It starts from BPE, Unigram and WordPiece JSON fixtures and the PTOK images produced by the CLI. It exercises both public vocabulary loaders and checks that successfully serialized vocabularies reopen with checksum validation enabled. The defaults are 2,000 runs or 25 seconds, with a 16 KiB input limit. Set `FUZZ_RUNS` and `FUZZ_SECONDS` for a longer run in an isolated environment with Clang and its sanitizer runtimes. The separate TSan step checks the threaded runtime.
 
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 

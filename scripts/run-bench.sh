@@ -48,6 +48,25 @@ with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
     -o "${TD_ROOT}/tokendagger/_tokendagger_core${EXTSUF}"
 fi
 
+# Build BlingFire's tokenizer library from a pinned commit: its PyPI wheel has no arm64 macOS binary.
+# The benchmark reports BlingFire as n/a when this build is unavailable.
+BF_ROOT="build/blingfire"
+BF_COMMIT="18e9a19e586095fb60d629fa850fb610d5bca605"
+if [ ! -f "${BF_ROOT}/libblingfiretokdll.dylib" ]; then
+  mkdir -p "${BF_ROOT}/src"
+  if (cd "${BF_ROOT}/src" && git init -q . && \
+      git fetch -q --depth 1 https://github.com/microsoft/BlingFire.git "$BF_COMMIT" && \
+      git checkout -q FETCH_HEAD); then
+    /usr/bin/clang++ -std=c++11 -O3 -DNDEBUG -DHAVE_ICONV_LIB -DHAVE_NO_SPECSTRINGS \
+      -DBLING_FIRE_NOAP -DBLING_FIRE_NOWINDOWS -DBLING_FIRE_MAC -dynamiclib -fPIC -w \
+      -I"${BF_ROOT}/src/blingfireclient.library/inc" -I"${BF_ROOT}/src/blingfirecompile.library/inc" \
+      "${BF_ROOT}"/src/blingfireclient.library/src/*.cpp "${BF_ROOT}"/src/blingfiretools/blingfiretokdll/*.cpp \
+      -o "${BF_ROOT}/libblingfiretokdll.dylib" || echo "BlingFire build failed; continuing without it" >&2
+  else
+    echo "BlingFire source fetch failed; continuing without it" >&2
+  fi
+fi
+
 uv run --no-project --python "$PY_VER" --no-build \
   --with tiktoken==0.14.0 \
   --with gigatoken==0.11.0 \
@@ -56,4 +75,9 @@ uv run --no-project --python "$PY_VER" --no-build \
   --with quicktok-v1==0.4.0 \
   --with tokenizers==0.23.3 \
   --with regex \
+  --with numpy \
+  --with tokie==0.3.0 \
+  --with kitoken==0.11.1 \
+  --with "tensorflow>=2.21,<2.22" \
+  --with tensorflow-text==2.21.1 \
   python3 tools/bench_compare.py

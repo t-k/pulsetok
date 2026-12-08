@@ -2548,14 +2548,14 @@ static void test_hf_json_untyped_model_inference(void) {
 #undef UNTYPED_VOCAB
 }
 
-/* The BERT profile encodes raw text chunk by chunk through a cache when an encoder is supplied.
-   The stateless API always takes the general path, so the two must agree on every input. */
-static void test_bert_chunked_path_matches_general_path(void) {
+/* A small BERT WordPiece model for the chunked-path tests. `norm` is the normalizer object. */
 #define BERT_EQ_VOCAB \
   "\"vocab\":{\"[UNK]\":0,\"a\":1,\"b\":2,\"ab\":3,\"##a\":4,\"##b\":5,\"c\":6,\"d\":7,\"##d\":8,\"9\":9," \
   "\"##9\":10,\"cd\":11,\"e\":12,\"##e\":13,\"\\u00e9\":14,\"\\u4e2d\":15,\"\\u6587\":16,\"!\":17,\"_\":18," \
   "\"#\":19,\"##c\":20,\"un\":21,\"##aff\":22,\"##able\":23,\"\\u00df\":24,\"i\":25,\"##\\u0307\":26," \
-  "\"A\":27,\"##B\":28,\"B\":29,\"\\u00c9\":30,\"\\u8c48\":31,\"\\u3001\":32,\"##\\u0301\":33,\"E\":34}"
+  "\"A\":27,\"##B\":28,\"B\":29,\"\\u00c9\":30,\"\\u8c48\":31,\"\\u3001\":32,\"##\\u0301\":33,\"E\":34," \
+  "\"abc\":35,\"abcd\":36,\"abcde\":37,\"z\":38,\"abcdefgh\":39,\"##abcdefgh\":40,\"##cd\":41,\"##cde\":42," \
+  "\"~\":43,\"f\":44,\"##f\":45}"
 #define BERT_EQ_JSON(norm) \
   "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],\"normalizer\":" norm "," \
   "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false}," \
@@ -2564,17 +2564,26 @@ static void test_bert_chunked_path_matches_general_path(void) {
 #define BERT_NORM(clean, chinese, strip, lower) \
   "{\"type\":\"BertNormalizer\",\"clean_text\":" clean ",\"handle_chinese_chars\":" chinese \
   ",\"strip_accents\":" strip ",\"lowercase\":" lower "}"
+
+/* The BERT profile encodes raw text chunk by chunk through a cache when an encoder is supplied.
+   The stateless API always takes the general path, so the two must agree on every input. */
+static void test_bert_chunked_path_matches_general_path(void) {
   const char *configs[] = {
     BERT_EQ_JSON(BERT_NORM("true", "true", "null", "true")),
     BERT_EQ_JSON(BERT_NORM("true", "true", "false", "false")),
     BERT_EQ_JSON(BERT_NORM("false", "false", "false", "true")),
     BERT_EQ_JSON(BERT_NORM("true", "false", "true", "false")),
-    /* Steps out of BertNormalizer order: the chunked path must stay off. */
+    /* Steps out of BertNormalizer order, and a step BertNormalizer never emits: the chunked path
+       must stay off. */
     BERT_EQ_JSON("{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFD\"},{\"type\":\"Lowercase\"},{\"type\":\"StripAccents\"}]}"),
+    BERT_EQ_JSON("{\"type\":\"NFKC\"}"),
   };
+  /* 2: chunks also end at ideographs, 1: chunks end at ASCII separators only, 0: no chunking. */
+  static const uint8_t want_chunk_mode[] = {2U, 2U, 1U, 1U, 0U, 0U};
   /* Fragments cover every byte class and the characters each normalizer step treats specially. */
   static const struct { const char *bytes; size_t len; } frags[] = {
     {"a", 1}, {"B", 1}, {"ab", 2}, {"Cd9", 3}, {"unaffable", 9}, {"zz", 2},
+    {"A", 1}, {"Z", 1}, {"aaff", 4}, {"abcde", 5}, {"abcd9", 5}, {"f", 1}, {"~", 1},
     {" ", 1}, {"\t", 1}, {"\n", 1}, {"\r", 1}, {"\x0b", 1}, {"\x01", 1}, {"\x00", 1}, {"\x7f", 1},
     {"!", 1}, {"_", 1}, {"#", 1},
     {"\xc3\xa9", 2},         /* e with acute */
@@ -2603,9 +2612,11 @@ static void test_bert_chunked_path_matches_general_path(void) {
     assert(ptok_vocab_model_kind(v) == PTOK_MODEL_WORDPIECE);
     ptok_encoder_t *enc = NULL;
     assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+    assert(enc->bert_chunk_mode == want_chunk_mode[c]);
+    assert((enc->bert_chunk_cache != NULL) == (want_chunk_mode[c] != 0U));
 
     uint64_t rng = 0x9E3779B97F4A7C15ULL + (uint64_t)c;
-    size_t n_cases = (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 6U;
+    size_t n_cases = (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 8U;
     for (size_t t = 0U; t < n_cases; t++) {
       size_t n = 0U;
       if (t < (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS) {
@@ -2627,9 +2638,9 @@ static void test_bert_chunked_path_matches_general_path(void) {
           n += frags[f].len;
         }
       } else {
-        /* One word at each size limit: cache key widths 16, 32, and 128 bytes, and token counts
-           around the small slot (21), the wide slot (64), and the per-word character limit (100). */
-        static const size_t word_lens[6] = {16U, 17U, 22U, 33U, 65U, 129U};
+        /* One word at each size limit: cache key widths 16 and 128 bytes, and token counts around
+           the small slot (10), the wide slot (64), and the per-word character limit (100). */
+        static const size_t word_lens[8] = {10U, 11U, 16U, 17U, 64U, 65U, 100U, 101U};
         n = word_lens[t - ((size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U)];
         memset(text, 'a', n);
       }
@@ -2677,10 +2688,157 @@ static void test_bert_chunked_path_matches_general_path(void) {
     ptok_encoder_free(enc);
     ptok_vocab_free(v);
   }
+}
+
+/* Slot of the small cache tier that holds `key` in the encoder's current generation, or NULL. */
+static ptok_bert_chunk_slot_t *bert_small_slot(ptok_encoder_t *enc, const char *key) {
+  size_t len = strlen(key);
+  uint64_t words[2] = {0ULL, 0ULL};
+  assert(len <= sizeof(words));
+  memcpy(words, key, len);
+  for (size_t i = 0U; i < (size_t)PTOK_BERT_CHUNK_CACHE_CAP; i++) {
+    ptok_bert_chunk_slot_t *slot = &enc->bert_chunk_cache[i];
+    if (slot->gen == enc->cache_gen && (size_t)slot->key_len == len &&
+        slot->key[0] == words[0] && slot->key[1] == words[1]) {
+      return slot;
+    }
+  }
+  return NULL;
+}
+
+/* Slot of the wide cache tier that holds a key of `len` bytes starting like `key`, or NULL. */
+static ptok_piece_cache_slot_t *bert_wide_slot(ptok_encoder_t *enc, const uint8_t *key, size_t len) {
+  for (size_t i = 0U; i < (size_t)PTOK_BERT_WIDE_CACHE_CAP; i++) {
+    ptok_piece_cache_slot_t *slot = &enc->bert_wide_cache[i];
+    if (slot->gen == enc->cache_gen && (size_t)slot->key_len == len &&
+        memcmp(slot->key, key, len < sizeof(slot->key) ? len : sizeof(slot->key)) == 0) {
+      return slot;
+    }
+  }
+  return NULL;
+}
+
+static size_t bert_small_live(const ptok_encoder_t *enc) {
+  size_t live = 0U;
+  for (size_t i = 0U; i < (size_t)PTOK_BERT_CHUNK_CACHE_CAP; i++) {
+    live += (enc->bert_chunk_cache[i].gen == enc->cache_gen) ? 1U : 0U;
+  }
+  return live;
+}
+
+static size_t bert_encode_str(ptok_encoder_t *enc, const uint8_t *text, size_t len, uint32_t *out, size_t cap) {
+  size_t n = 0U;
+  assert(ptok_encode_ordinary_reuse(enc, text, len, out, cap, &n) == PTOK_OK);
+  return n;
+}
+
+/* The chunk cache is invisible in the token output, so these checks look at the cache itself:
+   which tier an entry lands in, and that a later call really reads the stored tokens (a stored
+   token is overwritten with a marker value, which must then come back). */
+static void test_bert_chunk_cache_tiers_and_reuse(void) {
+  const char *json = BERT_EQ_JSON(BERT_NORM("true", "true", "null", "true"));
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, strlen(json), &v) == PTOK_OK);
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  assert(enc->bert_chunk_mode == 2U && enc->bert_chunk_cache != NULL && enc->bert_wide_cache != NULL);
+  assert(bert_small_live(enc) == 0U);
+  enum { CAP = 400, MARK = 7 };
+  uint32_t out[CAP];
+  uint8_t word[200];
+
+  /* A short word lands in the small tier, and the next call reads it from there on both the
+     bounds-check-free write path (roomy buffer) and the checked one (exact buffer). */
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, CAP) == 1U && out[0] == 3U);
+  ptok_bert_chunk_slot_t *small = bert_small_slot(enc, "ab");
+  assert(small != NULL && small->n_toks == 1U && small->toks[0] == 3U);
+  assert(bert_small_live(enc) == 1U);
+  small->toks[0] = MARK;
+  assert(bert_encode_str(enc, (const uint8_t *)"ab ab", 5U, out, CAP) == 2U && out[0] == MARK && out[1] == MARK);
+  assert(bert_encode_str(enc, (const uint8_t *)"ab ab", 5U, out, 2U) == 2U && out[0] == MARK && out[1] == MARK);
+
+  /* Clearing the cache drops the entry: the word is encoded again. */
+  ptok_encoder_clear_cache(enc);
+  assert(bert_small_slot(enc, "ab") == NULL && bert_small_live(enc) == 0U);
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, CAP) == 1U && out[0] == 3U);
+
+  /* Key length: 16 bytes fit the small tier, 17 go to the wide tier only. */
+  const char *key16 = "abcdefghabcdefgh";
+  assert(bert_encode_str(enc, (const uint8_t *)key16, 16U, out, CAP) == 2U && out[0] == 39U && out[1] == 40U);
+  small = bert_small_slot(enc, key16);
+  assert(small != NULL && small->n_toks == 2U && bert_wide_slot(enc, (const uint8_t *)key16, 16U) == NULL);
+  small->toks[1] = MARK;
+  assert(bert_encode_str(enc, (const uint8_t *)key16, 16U, out, CAP) == 2U && out[1] == MARK);
+  size_t live_before = bert_small_live(enc);
+  const uint8_t *key17 = (const uint8_t *)"abcdefghabcdefgha";
+  assert(bert_encode_str(enc, key17, 17U, out, CAP) == 3U && out[2] == 4U);
+  ptok_piece_cache_slot_t *wide = bert_wide_slot(enc, key17, 17U);
+  assert(wide != NULL && wide->n_toks == 3U && bert_small_live(enc) == live_before);
+  wide->toks[2] = MARK;
+  assert(bert_encode_str(enc, key17, 17U, out, CAP) == 3U && out[2] == MARK);
+  assert(bert_encode_str(enc, key17, 17U, out, 3U) == 3U && out[2] == MARK);
+
+  /* Token count: 10 tokens fit a small slot; 11 leave a marker there and go to the wide tier. */
+  memset(word, 'a', sizeof(word));
+  assert(bert_encode_str(enc, word, 10U, out, CAP) == 10U);
+  small = bert_small_slot(enc, "aaaaaaaaaa");
+  assert(small != NULL && small->n_toks == 10U && small->toks[0] == 1U && small->toks[9] == 4U);
+  assert(bert_wide_slot(enc, word, 10U) == NULL);
+  small->toks[9] = MARK;
+  assert(bert_encode_str(enc, word, 10U, out, CAP) == 10U && out[9] == MARK);
+  assert(bert_encode_str(enc, word, 11U, out, CAP) == 11U && out[10] == 4U);
+  small = bert_small_slot(enc, "aaaaaaaaaaa");
+  wide = bert_wide_slot(enc, word, 11U);
+  assert(small != NULL && small->n_toks == PTOK_BERT_CHUNK_IN_WIDE && wide != NULL && wide->n_toks == 11U);
+  wide->toks[10] = MARK;
+  assert(bert_encode_str(enc, word, 11U, out, CAP) == 11U && out[10] == MARK);
+  assert(bert_encode_str(enc, word, 11U, out, 11U) == 11U && out[10] == MARK);
+
+  /* The wide tier holds at most 64 tokens and 128 key bytes; anything larger is not cached. */
+  assert(bert_encode_str(enc, word, 64U, out, CAP) == 64U);
+  wide = bert_wide_slot(enc, word, 64U);
+  assert(wide != NULL && wide->n_toks == 64U);
+  wide->toks[63] = MARK;
+  assert(bert_encode_str(enc, word, 64U, out, CAP) == 64U && out[63] == MARK);
+  assert(bert_encode_str(enc, word, 65U, out, CAP) == 65U && bert_wide_slot(enc, word, 65U) == NULL);
+  for (size_t i = 0U; i < sizeof(word); i++) {
+    word[i] = (uint8_t)("abcdefgh"[i % 8U]);
+  }
+  /* A word over the model's 100-character limit is one unknown token. */
+  assert(bert_encode_str(enc, word, 128U, out, CAP) == 1U && out[0] == 0U);
+  wide = bert_wide_slot(enc, word, 128U);
+  assert(wide != NULL && wide->n_toks == 1U);
+  wide->toks[0] = MARK;
+  assert(bert_encode_str(enc, word, 128U, out, CAP) == 1U && out[0] == MARK);
+  assert(bert_encode_str(enc, word, 129U, out, CAP) == 1U && out[0] == 0U);
+  assert(bert_wide_slot(enc, word, 129U) == NULL);
+
+  /* Two chunks that share a set both stay cached: the older one moves to the second slot. */
+  ptok_encoder_clear_cache(enc);
+  static const char *singles[12] = {"a", "b", "c", "d", "e", "ab", "cd", "un", "i", "9", "z", "f"};
+  for (size_t i = 0U; i < 12U; i++) {
+    assert(bert_encode_str(enc, (const uint8_t *)singles[i], strlen(singles[i]), out, CAP) == 1U);
+    assert(bert_small_slot(enc, singles[i]) != NULL);
+  }
+  assert(bert_small_live(enc) == ((size_t)PTOK_BERT_CHUNK_CACHE_CAP < 12U ? (size_t)PTOK_BERT_CHUNK_CACHE_CAP : 12U));
+  /* Every entry still cached is read back, whichever slot of its set it is in. */
+  for (size_t i = 0U; i < 12U; i++) {
+    ptok_bert_chunk_slot_t *slot = bert_small_slot(enc, singles[i]);
+    if (slot != NULL) {
+      uint32_t real = slot->toks[0];
+      slot->toks[0] = MARK + 100U;
+      assert(bert_encode_str(enc, (const uint8_t *)singles[i], strlen(singles[i]), out, CAP) == 1U);
+      assert(out[0] == MARK + 100U);
+      slot->toks[0] = real;
+    }
+  }
+
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
 #undef BERT_EQ_VOCAB
 #undef BERT_EQ_JSON
 #undef BERT_NORM
-}
 
 int main(void) {
   test_ucat_and_utf8_boundaries();
@@ -2694,6 +2852,7 @@ int main(void) {
   test_phase4_v3_wordpiece_unorm_clip_bitset();
   test_hf_json_untyped_model_inference();
   test_bert_chunked_path_matches_general_path();
+  test_bert_chunk_cache_tiers_and_reuse();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

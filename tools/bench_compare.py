@@ -12,10 +12,12 @@ Compares pulsetok (formally verified C11) against:
 
 from __future__ import annotations
 
+import array
 import ctypes
 import hashlib
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -52,6 +54,32 @@ if TD_DIR.exists():
         HAS_TOKENDAGGER = getattr(tokendagger, "core", None) is not None
     except Exception:
         HAS_TOKENDAGGER = False
+
+# Other WordPiece / CLIP engines for section 5. Each is optional: a missing engine shows as n/a.
+try:
+    import numpy as np
+except Exception:
+    np = None  # type: ignore[assignment]
+try:
+    import tokie  # type: ignore[import-not-found]
+except Exception:
+    tokie = None  # type: ignore[assignment]
+try:
+    import kitoken  # type: ignore[import-not-found]
+except Exception:
+    kitoken = None  # type: ignore[assignment]
+try:
+    import tensorflow as tf  # type: ignore[import-not-found]
+    import tensorflow_text as tf_text  # type: ignore[import-not-found]
+except Exception:
+    tf = None  # type: ignore[assignment]
+    tf_text = None  # type: ignore[assignment]
+
+# BlingFire is built from source by scripts/run-bench.sh; its bundled model matches bert-base-uncased.
+BLINGFIRE_DIR = BUILD_DIR / "blingfire"
+BLINGFIRE_LIB = BLINGFIRE_DIR / "libblingfiretokdll.dylib"
+BLINGFIRE_BERT_MODEL = BLINGFIRE_DIR / "src" / "dist-pypi" / "blingfire" / "bert_base_tok.bin"
+BERT_SPECIAL_LITERAL = re.compile(r"\[(UNK|CLS|SEP|PAD|MASK)\]")
 
 TIKTOKEN_URLS = {
     "cl100k_base": ("https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken", "gpt4"),
@@ -279,6 +307,76 @@ def median_mbs(n_bytes: int, iters: int, fn, rounds: int = 5) -> float:
     times.sort()
     best_med = times[len(times) // 2]
     return (n_bytes * iters / (1024.0 * 1024.0)) / best_med
+
+
+def rival_mbs(n_bytes: int, text: str, make_call) -> tuple[float, bool]:
+    """Throughput of another engine's call, and whether it had to be timed with a single run.
+
+    `make_call(text)` returns a zero-argument callable. An engine that takes more than about half a second on the
+    first 64 KiB of the input is timed once on the whole input instead of repeatedly.
+    """
+    head = text.encode("utf-8")[:65536].decode("utf-8", "ignore")
+    head_call = make_call(head)
+    t0 = time.perf_counter()
+    head_call()
+    if time.perf_counter() - t0 > 0.5:
+        call = make_call(text)
+        t0 = time.perf_counter()
+        call()
+        return (n_bytes / (1024.0 * 1024.0)) / (time.perf_counter() - t0), True
+    return median_mbs(n_bytes, 4, make_call(text), 3), False
+
+
+def build_section5_rivals(mkey: str, json_path: pathlib.Path) -> list[tuple[str, str, object, object]]:
+    """Engines other than HuggingFace `tokenizers` that can load this model.
+
+    Each entry is `(json_key, label, make_call, to_ids)`: `make_call(text)` returns the timed callable and `to_ids`
+    turns its result into a list of token IDs for the comparison with HuggingFace.
+    """
+    rivals: list[tuple[str, str, object, object]] = []
+    if kitoken is not None:
+        try:
+            kt = kitoken.Kitoken.from_tokenizers_file(str(json_path))
+            rivals.append(("kitoken_py", "kitoken", lambda text: (lambda: kt.encode(text, True)), list))
+        except BaseException as exc:  # noqa: BLE001 - an engine that cannot load the file is reported as n/a
+            print(f"  (kitoken cannot load {mkey}: {str(exc)[:120]})")
+    if tokie is not None:
+        try:
+            tk = tokie.Tokenizer.from_json(str(json_path))
+            rivals.append(("tokie_u32", "tokie(u32)", lambda text: (lambda: tk.encode(text)), lambda a: a.tolist()))
+            rivals.append(("tokie_list", "tokie(lst)", lambda text: (lambda: tk.encode(text).tolist()), list))
+        except BaseException as exc:  # noqa: BLE001
+            print(f"  (tokie cannot load {mkey}: {str(exc)[:120]})")
+    if mkey == "bert-base-uncased" and tf is not None and tf_text is not None:
+        vocab = json.loads(json_path.read_text(encoding="utf-8"))["model"]["vocab"]
+        fast_bert = tf_text.FastBertTokenizer(
+            vocab=[tok for tok, _ in sorted(vocab.items(), key=lambda kv: kv[1])],
+            lower_case_nfd_strip_accents=True,
+            token_out_type=tf.int32,
+        )
+
+        def tf_call(text: str):
+            tensor = tf.constant([text])
+            return lambda: fast_bert.tokenize(tensor)
+
+        rivals.append(("tf_text_fast_bert", "tf-text", tf_call, lambda r: r.flat_values.numpy().tolist()))
+    if mkey == "bert-base-uncased" and np is not None and BLINGFIRE_LIB.exists() and BLINGFIRE_BERT_MODEL.exists():
+        bf = ctypes.CDLL(str(BLINGFIRE_LIB))
+        bf.LoadModel.restype = ctypes.c_void_p
+        bf.LoadModel.argtypes = [ctypes.c_char_p]
+        bf.TextToIds.restype = ctypes.c_int
+        bf.TextToIds.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ]
+        bf_model = bf.LoadModel(str(BLINGFIRE_BERT_MODEL).encode())
+
+        def bf_call(text: str):
+            raw = text.encode("utf-8")
+            out = np.zeros(len(raw) + 64, dtype=np.int32)
+            return lambda: out[: bf.TextToIds(bf_model, raw, len(raw), out.ctypes.data, len(out), 100)]
+
+        rivals.append(("blingfire_buf", "BlingFire", bf_call, lambda a: a.tolist()))
+    return rivals
 
 
 def module_native_bytes(mod: object) -> int:
@@ -797,9 +895,19 @@ def main() -> int:
 
     # Section 5: published BERT WordPiece and CLIP BPE `tokenizer.json` files
     print("=== 5. BERT WordPiece & CLIP BPE (published tokenizer.json) Throughput (MiB/s) ===")
+    print("  (pulsetok columns clear the encoder caches before every call; * = token IDs differ from HuggingFace;")
+    print("   ! = timed with a single run; n/a = the engine is not installed or cannot load the file)")
+    rival_cols = [
+        ("kitoken_py", "kitoken"),
+        ("blingfire_buf", "BlingFire"),
+        ("tf_text_fast_bert", "tf-text"),
+        ("tokie_list", "tokie(lst)"),
+        ("tokie_u32", "tokie(u32)"),
+    ]
     hub_hdr = (
-        f"{'HF Model / Workload':50} | {'HF(cold)':>8} | {'HF(warm)':>8} | {'Py cold':>8} | {'Py warm':>8} | "
-        f"{'C 1T cold':>9} | {'C 1T warm':>9} | {'C 8T cold':>9}"
+        f"{'HF Model / Workload':40} | {'HF':>6} | "
+        + " | ".join(f"{label:>10}" for _, label in rival_cols)
+        + f" | {'ptok Py':>8} | {'ptok u32':>8} | {'C 1T':>8} | {'C 8T':>8}"
     )
     print(hub_hdr)
     print("-" * len(hub_hdr))
@@ -812,6 +920,9 @@ def main() -> int:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.ptok_decode_text.restype = ctypes.c_int
+    # The code corpus spells out BERT's special tokens, which the ordinary-text entry points of the engines treat
+    # differently, so the brackets are removed for this section.
+    code_plain = BERT_SPECIAL_LITERAL.sub(r"\1", corpora[1][1])
 
     for mkey, (mlabel, murl, msha) in HF_HUB_MODELS.items():
         jstr = fetch_hub_tokenizer_json(mkey)
@@ -828,8 +939,12 @@ def main() -> int:
         e_ptr = ctypes.c_void_p()
         assert lib.ptok_vocab_mmap_image_file(str(ppath).encode(), True, ctypes.byref(v_ptr)) == 0
         assert lib.ptok_encoder_create(v_ptr, ctypes.byref(e_ptr)) == 0
+        rivals = build_section5_rivals(mkey, VOCAB_DIR / f"hub_{mkey}.tokenizer.json")
 
-        for wshort, text in [("Prose 1MiB", prose_1m), ("JA+Emoji 1MiB", ja_1m)]:
+        workloads = [("Prose 1MiB", prose_1m), ("JA+Emoji 1MiB", ja_1m)]
+        if mkey.startswith("bert-"):
+            workloads.append(("Code 2.5MiB", code_plain))
+        for wshort, text in workloads:
             raw_b = text.encode("utf-8")
             nb = len(raw_b)
             ocap = nb * 3 + 64
@@ -840,6 +955,9 @@ def main() -> int:
             assert pt_t.encode_ordinary_cold(text) == exp_hf, f"{mkey} cold mismatch"
             assert pt_t.encode_ordinary(text) == exp_hf, f"{mkey} warm mismatch"
             assert pt_t.encode_ordinary_parallel(text, 8) == exp_hf, f"{mkey} parallel mismatch"
+            assert (
+                array.array("I", pt_t.encode_to_u32_bytes(text, 0, None, None, 0)).tolist() == exp_hf
+            ), f"{mkey} u32 bytes mismatch"
             assert (
                 lib.ptok_encode_ordinary_reuse(e_ptr, raw_b, nb, t_arr, ocap, ctypes.byref(o_len)) == 0
                 and list(t_arr[: o_len.value]) == exp_hf
@@ -864,8 +982,22 @@ def main() -> int:
 
             hf_cold = median_mbs(nb, 4, hub_hf_cold_call)
             hf_warm = median_mbs(nb, 6, lambda: hf_t.encode(text, add_special_tokens=False).ids)
+
+            rival_results: dict[str, tuple[float, bool, bool]] = {}
+            for rkey, _rlabel, make_call, to_ids in rivals:
+                exact = to_ids(make_call(text)()) == exp_hf  # type: ignore[operator]
+                mbs, single_run = rival_mbs(nb, text, make_call)
+                rival_results[rkey] = (mbs, exact, single_run)
+
             pt_py_cold = median_mbs(nb, 8, lambda: pt_t.encode_ordinary_cold(text))
             pt_py = median_mbs(nb, 8, lambda: pt_t.encode_ordinary(text))
+
+            # `encode_ordinary_cold("")` clears the caches that the raw-buffer call then starts from.
+            def hub_py_u32_cold() -> bytes:
+                pt_t.encode_ordinary_cold("")
+                return pt_t.encode_to_u32_bytes(text, 0, None, None, 0)
+
+            pt_py_u32_cold = median_mbs(nb, 8, hub_py_u32_cold)
 
             # Cold calls clear the encoder caches first, so a repeated input is tokenized again every time.
             def hub_c_1t_cold() -> int:
@@ -884,28 +1016,41 @@ def main() -> int:
             )
             pt_8t_cold = median_mbs(nb, 10, hub_c_8t_cold)
             assert list(t_arr[: o_len.value]) == exp_hf, f"{mkey} C 8T cold mismatch"
+
+            def rival_cell(rkey: str) -> str:
+                if rkey not in rival_results:
+                    return f"{'n/a':>10}"
+                mbs, exact, single_run = rival_results[rkey]
+                return f"{mbs:8.1f}{' ' if exact else '*'}{'!' if single_run else ' '}"
+
             row_name = f"{mlabel} / {wshort}"
             print(
-                f"{row_name:50} | {hf_cold:8.1f} | {hf_warm:8.1f} | {pt_py_cold:8.1f} | {pt_py:8.1f} | "
-                f"{pt_1t_cold:9.1f} | {pt_1t:9.1f} | {pt_8t_cold:9.1f}"
+                f"{row_name:40} | {hf_warm:6.1f} | "
+                + " | ".join(rival_cell(rkey) for rkey, _ in rival_cols)
+                + f" | {pt_py_cold:8.1f} | {pt_py_u32_cold:8.1f} | {pt_1t_cold:8.1f} | {pt_8t_cold:8.1f}"
             )
-            report["hf_wordpiece_clip_workloads"].append(  # type: ignore[attr-defined]
-                {
-                    "model": mlabel,
-                    "tokenizer_json_url": murl,
-                    "tokenizer_json_sha256": msha,
-                    "workload": wshort,
-                    "bytes": nb,
-                    "tokens": len(exp_hf),
-                    "hf_cold_py_mbs": round(hf_cold, 2),
-                    "hf_warm_py_mbs": round(hf_warm, 2),
-                    "pulsetok_py_cold_mbs": round(pt_py_cold, 2),
-                    "pulsetok_py_warm_mbs": round(pt_py, 2),
-                    "pulsetok_c_1t_cold_mbs": round(pt_1t_cold, 2),
-                    "pulsetok_c_1t_warm_mbs": round(pt_1t, 2),
-                    "pulsetok_c_8t_parallel_cold_mbs": round(pt_8t_cold, 2),
-                }
-            )
+            row: dict[str, object] = {
+                "model": mlabel,
+                "tokenizer_json_url": murl,
+                "tokenizer_json_sha256": msha,
+                "workload": wshort,
+                "bytes": nb,
+                "tokens": len(exp_hf),
+                "hf_cold_py_mbs": round(hf_cold, 2),
+                "hf_warm_py_mbs": round(hf_warm, 2),
+                "pulsetok_py_cold_mbs": round(pt_py_cold, 2),
+                "pulsetok_py_warm_mbs": round(pt_py, 2),
+                "pulsetok_py_u32_cold_mbs": round(pt_py_u32_cold, 2),
+                "pulsetok_c_1t_cold_mbs": round(pt_1t_cold, 2),
+                "pulsetok_c_1t_warm_mbs": round(pt_1t, 2),
+                "pulsetok_c_8t_parallel_cold_mbs": round(pt_8t_cold, 2),
+            }
+            for rkey, _ in rival_cols:
+                mbs_exact = rival_results.get(rkey)
+                row[f"{rkey}_mbs"] = round(mbs_exact[0], 2) if mbs_exact is not None else None
+                row[f"{rkey}_exact"] = mbs_exact[1] if mbs_exact is not None else None
+                row[f"{rkey}_single_run"] = mbs_exact[2] if mbs_exact is not None else None
+            report["hf_wordpiece_clip_workloads"].append(row)  # type: ignore[attr-defined]
         lib.ptok_encoder_free(e_ptr)
         lib.ptok_vocab_free(v_ptr)
     print()

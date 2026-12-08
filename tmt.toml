@@ -1,6 +1,6 @@
 # targeted-mutation-c configuration
-build_cmd = "mkdir -p build && $CC -std=c11 -O2 -Wall -Wextra -Werror -Inative/runtime -Inative/include -Inative/generated -Inative/src native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c test/test_main.c -o build/tmt_test_bin"
-test_cmd = "./build/tmt_test_bin"
+build_cmd = "mkdir -p build && $CC -std=c11 -O2 -Wall -Wextra -Werror -Inative/runtime -Inative/include -Inative/generated -Inative/src native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c test/test_main.c -o build/tmt_test_bin && $CC -std=c11 -O2 -Wall -Wextra -Werror -Inative/runtime -Inative/include -Inative/generated -Inative/src -DPTOK_BERT_CHUNK_CACHE_CAP=4U -DPTOK_BERT_WIDE_CACHE_CAP=2U native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c native/src/ptok_hf_json.c native/src/ptok_bpe.c test/test_main.c -o build/tmt_test_bin_small_cache"
+test_cmd = "./build/tmt_test_bin && ./build/tmt_test_bin_small_cache"
 include = "native/src/*.c"
 exclude = "native/generated/*"
 deterministic = true

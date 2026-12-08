@@ -397,7 +397,9 @@ typedef struct ptok_piece_cache_slot {
    boundaries maps to the tokens the normalizer, pre-tokenizer, and model produce for it.
    The small tier holds 32,768 two-slot sets of one-cache-line slots (4 MiB per encoder, touched
    only as it fills); the wide tier holds chunks with a longer key or more tokens. */
+#ifndef PTOK_BERT_CHUNK_CACHE_CAP /* a power of two, at least 2; tests also build with a tiny value */
 #define PTOK_BERT_CHUNK_CACHE_CAP 65536U
+#endif
 #define PTOK_BERT_CHUNK_MAX_KEY 16U
 #define PTOK_BERT_CHUNK_MAX_TOKS 10U
 typedef struct ptok_bert_chunk_slot {
@@ -410,7 +412,9 @@ typedef struct ptok_bert_chunk_slot {
 } ptok_bert_chunk_slot_t;
 #define PTOK_BERT_CHUNK_IN_WIDE 255U
 
+#ifndef PTOK_BERT_WIDE_CACHE_CAP /* a power of two */
 #define PTOK_BERT_WIDE_CACHE_CAP 4096U
+#endif
 
 /* WordPiece lookup tables. "init" covers whole vocabulary entries and "cont" covers continuation
    entries measured after the continuing-subword prefix. `single` is the token of a one-byte

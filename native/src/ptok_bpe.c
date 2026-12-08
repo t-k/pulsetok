@@ -2513,10 +2513,9 @@ static size_t find_safe_parallel_split(
 ) {
   if (min_pos == 0U) min_pos = 1U;
   if (max_pos > text_len) max_pos = text_len;
-  size_t word_space = 0U;
   if (allow_word_space) {
     /* The left word stops before the space. The right scanner still sees its
-       optional space prefix. Look near the target before considering distant newlines. */
+       optional space prefix. Limit the fallback search to the neighborhood of the target. */
     size_t end = max_pos;
     if (end > min_pos && end - min_pos > 4096U) {
       end = min_pos + 4096U;
@@ -2530,11 +2529,10 @@ static size_t find_safe_parallel_split(
       p = (size_t)(space - text);
 #endif
       if (ptok_is_safe_word_space_split(text, text_len, p)) {
-        word_space = p;
-        max_pos = p;
-        break;
+        return p;
       }
     }
+    return 0U;
   }
   if (prof == PTOK_PROFILE_METASPACE_SPLIT) {
     for (size_t p = min_pos; p < max_pos; p++) {
@@ -2595,7 +2593,7 @@ static size_t find_safe_parallel_split(
 #endif
     }
   }
-  return word_space;
+  return 0U;
 }
 
 #ifndef PTOK_CBMC
@@ -3295,6 +3293,35 @@ static bool vocab_blocks_parallel_split(const ptok_vocab_t *vocab) {
   return false;
 }
 
+static size_t find_parallel_chunks(
+  ptok_profile_t prof,
+  const uint8_t *text,
+  size_t text_len,
+  size_t n_threads,
+  bool word_spaces,
+  size_t *bounds
+) {
+  bounds[0] = 0U;
+  size_t n_chunks = 0U;
+  size_t cur_start = 0U;
+  for (size_t c = 1U; c < n_threads; c++) {
+    size_t target = (text_len * c) / n_threads;
+    if (target <= cur_start + 4096U) {
+      continue;
+    }
+    size_t sp = find_safe_parallel_split(prof, text, text_len, target, text_len - 4096U, word_spaces);
+    if (sp == 0U) {
+      break;
+    }
+    n_chunks++;
+    bounds[n_chunks] = sp;
+    cur_start = sp;
+  }
+  n_chunks++;
+  bounds[n_chunks] = text_len;
+  return n_chunks;
+}
+
 static ptok_status_t encode_ordinary_parallel_core(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
@@ -3330,25 +3357,10 @@ static ptok_status_t encode_ordinary_parallel_core(
   }
 
   size_t bounds[PTOK_MAX_PAR_WORKERS + 1U];
-  bounds[0] = 0U;
-  size_t n_chunks = 0U;
-  size_t cur_start = 0U;
-  bool allow_word_space = vocab_allows_word_space_split(vocab);
-  for (size_t c = 1U; c < n_threads; c++) {
-    size_t target = (text_len * c) / n_threads;
-    if (target <= cur_start + 4096U) {
-      continue;
-    }
-    size_t sp = find_safe_parallel_split(prof, text, text_len, target, text_len - 4096U, allow_word_space);
-    if (sp == 0U) {
-      break;
-    }
-    n_chunks++;
-    bounds[n_chunks] = sp;
-    cur_start = sp;
+  size_t n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, false, bounds);
+  if (n_chunks == 1U && vocab_allows_word_space_split(vocab)) {
+    n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, true, bounds);
   }
-  n_chunks++;
-  bounds[n_chunks] = text_len;
 
   if (n_chunks <= 1U) {
     if (vocab->model_kind == PTOK_MODEL_BPE_BYTES &&
@@ -3500,8 +3512,10 @@ ptok_status_t ptok_encode_ordinary_parallel(
   /* In CBMC mode, exercise the exact chunk boundary splitter sequentially on inputs >= 2 bytes */
   if (n_threads >= 2U && text_len >= 2U && !vocab->has_nonspecial_added &&
       vocab->norm_steps[0] == PTOK_NORM_OP_NONE) {
-    bool allow_word_space = vocab_allows_word_space_split(vocab);
-    size_t sp = find_safe_parallel_split(vocab->profile, text, text_len, 1U, text_len, allow_word_space);
+    size_t sp = find_safe_parallel_split(vocab->profile, text, text_len, 1U, text_len, false);
+    if (sp == 0U && vocab_allows_word_space_split(vocab)) {
+      sp = find_safe_parallel_split(vocab->profile, text, text_len, 1U, text_len, true);
+    }
     if (sp > 0U && sp < text_len) {
       size_t wp = 0U;
       ptok_status_t st0 = encode_span_ordinary_ex(vocab, NULL, text, sp, true, out_tokens, out_cap, &wp);

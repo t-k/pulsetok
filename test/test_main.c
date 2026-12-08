@@ -2557,7 +2557,8 @@ static void test_hf_json_untyped_model_inference(void) {
   "\"abc\":35,\"abcd\":36,\"abcde\":37,\"z\":38,\"abcdefgh\":39,\"##abcdefgh\":40,\"##cd\":41,\"##cde\":42," \
   "\"~\":43,\"f\":44,\"##f\":45,\"\\u304b\":46,\"##\\u304b\":47,\"\\u304b\\u306a\":48,\"##\\u306a\":49," \
   "\"\\u306a\":50,\"\\u03c9\":51,\"##\\u03c9\":52,\"\\u03c9a\":53,\"\\u304c\":54,\"\\u3002\":55," \
-  "\"##\\u304b\\u306a\\u304b\":56,\"a\\u03c9\":57}"
+  "\"##\\u304b\\u306a\\u304b\":56,\"a\\u03c9\":57,\"\\u1112\":58,\"##\\u1161\":59,\"##\\u11ab\":60," \
+  "\"##\\u11ad\":61}"
 #define BERT_EQ_JSON(norm) \
   "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],\"normalizer\":" norm "," \
   "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false}," \
@@ -2611,8 +2612,10 @@ static void test_bert_chunked_path_matches_general_path(void) {
     {"\xe2\x80\x8b", 3},     /* zero-width space: format character */
     {"\xef\xac\x81", 3},     /* fi ligature: no canonical decomposition */
     {"\xce\xa3", 2},         /* capital sigma */
+    {"\xed\x95\x9d", 3},     /* Hangul syllable next to the one above: NFD gives 9 bytes */
+    {"\x80", 1},             /* continuation byte without a lead byte */
   };
-  enum { N_FRAGS = (int)(sizeof(frags) / sizeof(frags[0])), MAX_TEXT = 512, MAX_TOKS = 600 };
+  enum { N_FRAGS = (int)(sizeof(frags) / sizeof(frags[0])), MAX_TEXT = 2100, MAX_TOKS = 600, N_EXTRA = 7 };
   uint8_t text[MAX_TEXT];
   static uint32_t want[MAX_TOKS];
   static uint32_t got[MAX_TOKS];
@@ -2627,7 +2630,7 @@ static void test_bert_chunked_path_matches_general_path(void) {
     assert((enc->bert_chunk_cache != NULL) == (want_chunk_mode[c] != 0U));
 
     uint64_t rng = 0x9E3779B97F4A7C15ULL + (uint64_t)c;
-    size_t n_cases = (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 8U;
+    size_t n_cases = (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 8U + (size_t)N_EXTRA;
     for (size_t t = 0U; t < n_cases; t++) {
       size_t n = 0U;
       if (t < (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS) {
@@ -2648,12 +2651,43 @@ static void test_bert_chunked_path_matches_general_path(void) {
           memcpy(text + n, frags[f].bytes, frags[f].len);
           n += frags[f].len;
         }
-      } else {
+      } else if (t < (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 8U) {
         /* One word at each size limit: cache key widths 16 and 128 bytes, and token counts around
            the small slot (10), the wide slot (64), and the per-word character limit (100). */
         static const size_t word_lens[8] = {10U, 11U, 16U, 17U, 64U, 65U, 100U, 101U};
         n = word_lens[t - ((size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U)];
         memset(text, 'a', n);
+      } else {
+        /* Limits of the non-ASCII chunk path, which takes chunks of up to 128 bytes: a word of 55
+           two-byte letters (110 bytes, under the character limit but over it in bytes), words of 100
+           and 101 characters ("a" repeated, then omega), an ASCII word of 127 letters kept in a
+           non-ASCII chunk by a control character, and a 2,000-byte chunk for the general path. */
+        size_t e = t - ((size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 8U);
+        if (e == 0U || e == 6U) {
+          size_t count = e == 0U ? 55U : 1000U;
+          for (size_t k = 0U; k < count; k++) {
+            text[n++] = 0xCFU;
+            text[n++] = 0x89U;
+          }
+        } else if (e == 1U || e == 2U) {
+          n = e == 1U ? 99U : 100U;
+          memset(text, 'a', n);
+          text[n++] = 0xCFU;
+          text[n++] = 0x89U;
+        } else if (e == 3U) {
+          memset(text, 'a', 127U);
+          n = 127U;
+          text[n++] = 0x01U;
+        } else if (e == 4U) {
+          text[n++] = 0x01U;
+          memset(text + n, 'a', 127U);
+          n += 127U;
+        } else {
+          /* Both Hangul syllables twice, so the second use of each reads its memo entry back. */
+          static const uint8_t hangul[12] = {0xED, 0x95, 0x9C, 0xED, 0x95, 0x9D, 0xED, 0x95, 0x9C, 0xED, 0x95, 0x9D};
+          memcpy(text, hangul, sizeof(hangul));
+          n = sizeof(hangul);
+        }
       }
       assert(n <= (size_t)MAX_TEXT);
 
@@ -2932,6 +2966,137 @@ static void test_prefix_rules_after_special_tokens(void) {
 #undef PFX_JSON
 }
 
+/* The prefix rules around non-special added tokens, matched before (`normalized: false`) or after
+   (`normalized: true`) normalization. Expected IDs come from `tokenizers` 0.23.3. With a `Prepend`
+   normalizer, `tokenizers` matches a normalized added token against its own normalized form
+   ("\u2581<x>"), so it is found only where the normalized text has that prefix. */
+static void test_prefix_rules_around_added_tokens(void) {
+#define PFXA_JSON(norm, pre, x_norm) \
+  "{\"added_tokens\":[{\"id\":1,\"content\":\"<s>\",\"special\":true,\"normalized\":false}," \
+  "{\"id\":5,\"content\":\"<x>\",\"special\":false,\"normalized\":" x_norm "}]," \
+  "\"normalizer\":" norm ",\"pre_tokenizer\":" pre ",\"decoder\":null,\"model\":{\"type\":\"BPE\"," \
+  "\"unk_token\":\"<unk>\",\"fuse_unk\":true,\"vocab\":{\"<unk>\":0,\"<s>\":1,\"\\u2581\":2,\"a\":3,\"\\u2581a\":4}," \
+  "\"merges\":[\"\\u2581 a\"]}}"
+#define PFXA_PREPEND \
+  "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"}," \
+  "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"}]}"
+#define PFXA_META(scheme) \
+  "{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"" scheme "\",\"split\":false}"
+  static const char *const configs[6] = {
+    PFXA_JSON(PFXA_PREPEND, "null", "true"),
+    PFXA_JSON(PFXA_PREPEND, "null", "false"),
+    PFXA_JSON("null", PFXA_META("first"), "true"),
+    PFXA_JSON("null", PFXA_META("first"), "false"),
+    PFXA_JSON("null", PFXA_META("always"), "true"),
+    PFXA_JSON("null", PFXA_META("always"), "false"),
+  };
+  static const char *const texts[7] = {"a", "<x>a", "a<x>a", "<x> a", "a<x><x>a", "<s>a<x>a", "a <x>a"};
+  static const struct { uint32_t ids[4]; size_t n; } want[6][7] = {
+    {{{4}, 1}, {{5, 3}, 2}, {{4, 0, 3}, 3}, {{5, 4}, 2}, {{4, 0, 3}, 3}, {{1, 4, 0, 3}, 4}, {{4, 5, 3}, 3}},
+    {{{4}, 1}, {{5, 4}, 2}, {{4, 5, 4}, 3}, {{5, 2, 4}, 3}, {{4, 5, 5, 4}, 4}, {{1, 4, 5, 4}, 4}, {{4, 2, 5, 4}, 4}},
+    {{{4}, 1}, {{5, 3}, 2}, {{4, 5, 3}, 3}, {{5, 4}, 2}, {{4, 5, 5, 3}, 4}, {{1, 3, 5, 3}, 4}, {{4, 2, 5, 3}, 4}},
+    {{{4}, 1}, {{5, 3}, 2}, {{4, 5, 3}, 3}, {{5, 4}, 2}, {{4, 5, 5, 3}, 4}, {{1, 3, 5, 3}, 4}, {{4, 2, 5, 3}, 4}},
+    {{{4}, 1}, {{5, 4}, 2}, {{4, 5, 4}, 3}, {{5, 4}, 2}, {{4, 5, 5, 4}, 4}, {{1, 4, 5, 4}, 4}, {{4, 2, 5, 4}, 4}},
+    {{{4}, 1}, {{5, 4}, 2}, {{4, 5, 4}, 3}, {{5, 4}, 2}, {{4, 5, 5, 4}, 4}, {{1, 4, 5, 4}, 4}, {{4, 2, 5, 4}, 4}},
+  };
+  ptok_special_bitset_opts_t allow_all;
+  memset(&allow_all, 0, sizeof(allow_all));
+  allow_all.special_mode = PTOK_SPECIAL_ALLOW_ALL;
+  for (size_t c = 0U; c < 6U; c++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)configs[c], strlen(configs[c]), &v) == PTOK_OK);
+    ptok_encoder_t *enc = NULL;
+    assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+    for (size_t t = 0U; t < 7U; t++) {
+      uint32_t got[8];
+      size_t n = 0U;
+      const uint8_t *txt = (const uint8_t *)texts[t];
+      assert(ptok_encode_bitset(v, txt, strlen(texts[t]), &allow_all, got, 8U, &n, NULL) == PTOK_OK);
+      if (n != want[c][t].n || memcmp(got, want[c][t].ids, n * sizeof(uint32_t)) != 0) {
+        fprintf(stderr, "prefix/added config %zu text %zu: got", c, t);
+        for (size_t i = 0U; i < n; i++) fprintf(stderr, " %u", got[i]);
+        fprintf(stderr, "\n");
+      }
+      assert(n == want[c][t].n && memcmp(got, want[c][t].ids, n * sizeof(uint32_t)) == 0);
+      n = 0U;
+      assert(ptok_encode_bitset_reuse(enc, txt, strlen(texts[t]), &allow_all, got, 8U, &n, NULL) == PTOK_OK);
+      assert(n == want[c][t].n && memcmp(got, want[c][t].ids, n * sizeof(uint32_t)) == 0);
+      /* Without special tokens, the ordinary entry points split at the added tokens themselves. */
+      if (strstr(texts[t], "<s>") == NULL) {
+        n = 0U;
+        assert(ptok_encode_ordinary(v, txt, strlen(texts[t]), got, 8U, &n) == PTOK_OK);
+        assert(n == want[c][t].n && memcmp(got, want[c][t].ids, n * sizeof(uint32_t)) == 0);
+        n = 0U;
+        assert(ptok_encode_ordinary_reuse(enc, txt, strlen(texts[t]), got, 8U, &n) == PTOK_OK);
+        assert(n == want[c][t].n && memcmp(got, want[c][t].ids, n * sizeof(uint32_t)) == 0);
+      }
+    }
+    ptok_encoder_free(enc);
+    ptok_vocab_free(v);
+  }
+  /* Parallel encoding splits long text into chunks; only the first chunk starts the input, so the
+     prefix rules must match the one-thread result. Parallel encoding needs at least 64 KiB, a
+     splitting pre-tokenizer, and no non-special added tokens, and repeated text takes another path,
+     so the text is pseudo-random. */
+  {
+#define PAR_JSON(scheme) \
+  "{\"added_tokens\":[{\"id\":1,\"content\":\"<s>\",\"special\":true,\"normalized\":false}]," \
+  "\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\"," \
+  "\"prepend_scheme\":\"" scheme "\",\"split\":true},\"decoder\":null,\"model\":{\"type\":\"BPE\"," \
+  "\"unk_token\":\"<unk>\",\"fuse_unk\":true,\"vocab\":{\"<unk>\":0,\"<s>\":1,\"\\u2581\":2,\"a\":3," \
+  "\"\\u2581a\":4,\"\\n\":5},\"merges\":[\"\\u2581 a\"]}}"
+    static const char *const par_configs[2] = {PAR_JSON("first"), PAR_JSON("always")};
+#undef PAR_JSON
+    enum { PAR_LEN = 90000 };
+    static uint8_t par_text[PAR_LEN];
+    static uint32_t par_want[PAR_LEN + 8];
+    static uint32_t par_got[PAR_LEN + 8];
+    uint64_t rng = 0x2545F4914F6CDD1DULL;
+    for (size_t i = 0U; i < PAR_LEN; i++) {
+      rng ^= rng << 13U; rng ^= rng >> 7U; rng ^= rng << 17U;
+      uint64_t r = rng % 16U;
+      par_text[i] = r < 11U ? (uint8_t)'a' : r < 14U ? (uint8_t)' ' : (uint8_t)'\n';
+    }
+    for (size_t c = 0U; c < 2U; c++) {
+      ptok_vocab_t *v = NULL;
+      assert(ptok_vocab_load_hf_json_mem((const uint8_t *)par_configs[c], strlen(par_configs[c]), &v) == PTOK_OK);
+      size_t want_n = 0U, got_n = 0U;
+      assert(ptok_encode_ordinary(v, par_text, PAR_LEN, par_want, PAR_LEN + 8, &want_n) == PTOK_OK);
+      assert(ptok_encode_ordinary_parallel(v, par_text, PAR_LEN, 4U, par_got, PAR_LEN + 8, &got_n) == PTOK_OK);
+      assert(got_n == want_n && memcmp(par_got, par_want, want_n * sizeof(uint32_t)) == 0);
+      /* The encoder's persistent worker pool takes a separate path. */
+      ptok_encoder_t *par_enc = NULL;
+      assert(ptok_encoder_create(v, &par_enc) == PTOK_OK);
+      for (int pass = 0; pass < 2; pass++) {
+        got_n = 0U;
+        assert(ptok_encode_ordinary_parallel_reuse(par_enc, par_text, PAR_LEN, 4U, par_got, PAR_LEN + 8, &got_n) ==
+               PTOK_OK);
+        assert(got_n == want_n && memcmp(par_got, par_want, want_n * sizeof(uint32_t)) == 0);
+      }
+      ptok_encoder_free(par_enc);
+      ptok_vocab_free(v);
+    }
+  }
+
+  /* `Prepend` followed by a step other than `Replace` is not the Metaspace pattern and must run
+     as a normalizer: "A b" -> "\u2581a b" -> [3, 5, 4] in `tokenizers`. */
+  const char *prepend_lower =
+    "{\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"},"
+    "{\"type\":\"Lowercase\"}]},\"pre_tokenizer\":null,\"decoder\":null,\"model\":{\"type\":\"BPE\","
+    "\"unk_token\":\"<unk>\",\"fuse_unk\":true,\"vocab\":{\"<unk>\":0,\"\\u2581\":1,\"a\":2,\"\\u2581a\":3,"
+    "\"b\":4,\" \":5,\"A\":6},\"merges\":[\"\\u2581 a\"]}}";
+  ptok_vocab_t *v_pl = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)prepend_lower, strlen(prepend_lower), &v_pl) == PTOK_OK);
+  uint32_t pl_got[8];
+  size_t pl_n = 0U;
+  assert(ptok_encode_ordinary(v_pl, (const uint8_t *)"A b", 3U, pl_got, 8U, &pl_n) == PTOK_OK);
+  assert(pl_n == 3U && pl_got[0] == 3U && pl_got[1] == 5U && pl_got[2] == 4U);
+  ptok_vocab_free(v_pl);
+#undef PFXA_META
+#undef PFXA_PREPEND
+#undef PFXA_JSON
+}
+
 /* Added-token IDs must be the ones Hugging Face `tokenizers` assigns: the vocabulary ID for a
    token in the model vocabulary, otherwise the next ID after the vocabulary size. */
 static void test_added_token_ids_follow_hf_assignment(void) {
@@ -2955,6 +3120,9 @@ static void test_added_token_ids_follow_hf_assignment(void) {
     {ADDID_JSON("{\"id\":2,\"content\":\"x\",\"special\":true}", "\"u\":0,\"x\":1,\"y\":2"), PTOK_ERR_CORRUPT_VOCAB},
     /* Rejected: the assigned ID lands on a vocabulary ID (a vocabulary with gaps). */
     {ADDID_JSON("{\"id\":3,\"content\":\"<a>\",\"special\":true}", "\"u\":0,\"x\":3,\"y\":7"), PTOK_ERR_CORRUPT_VOCAB},
+    /* ... on the largest vocabulary ID, and in a one-entry vocabulary. */
+    {ADDID_JSON("{\"id\":3,\"content\":\"<a>\",\"special\":true}", "\"u\":0,\"x\":1,\"y\":3"), PTOK_ERR_CORRUPT_VOCAB},
+    {ADDID_JSON("{\"id\":1,\"content\":\"<a>\",\"special\":true}", "\"u\":1"), PTOK_ERR_CORRUPT_VOCAB},
   };
   for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
     ptok_vocab_t *v = NULL;
@@ -2995,6 +3163,7 @@ static void test_decoder_null_bytelevel_pairing_and_empty_prefix(void) {
     assert(n == 6U && memcmp(out, "a bc a", 6U) == 0);
     assert(ptok_decode_text(v, ids, 3U, NULL, 0U, &n) == PTOK_ERR_BUFFER_TOO_SMALL && n == 6U);
     assert(ptok_decode_text(v, ids, 3U, out, 5U, &n) == PTOK_ERR_BUFFER_TOO_SMALL);
+    assert(ptok_decode_text(v, ids, 3U, out, 6U, &n) == PTOK_OK && n == 6U);
     assert(ptok_decode_text(v, ids, 1U, out, sizeof(out), &n) == PTOK_OK && n == 1U && out[0] == 'a');
     assert(ptok_decode_text(v, ids, 0U, out, sizeof(out), &n) == PTOK_OK && n == 0U);
     ptok_vocab_free(v);
@@ -3014,6 +3183,41 @@ static void test_decoder_null_bytelevel_pairing_and_empty_prefix(void) {
   size_t wp_n = 0U;
   assert(ptok_decode_text(v_wp, wp_ids, 3U, wp_out, sizeof(wp_out), &wp_n) == PTOK_OK);
   assert(wp_n == 3U && memcmp(wp_out, "aba", 3U) == 0);
+
+  /* The v3 image keeps the decoder flags; a value above every defined flag is rejected. */
+  uint8_t *img = NULL;
+  size_t img_len = 0U;
+  assert(ptok_vocab_save_image_mem(v_wp, &img, &img_len) == PTOK_OK);
+  const size_t dec_flags_off = PTOK_IMAGE_HEADER_BYTES + PTOK_V2_EXT_HDR_BYTES + 4U;
+  const uint32_t saved_flags = ptok_read_le32(img, img_len, dec_flags_off);
+  ptok_vocab_t *v_img = NULL;
+  ptok_write_le32(img, img_len, dec_flags_off, PTOK_V3_DEC_FLAGS_MAX);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, false, &v_img) == PTOK_OK);
+  ptok_vocab_free(v_img);
+  v_img = NULL;
+  ptok_write_le32(img, img_len, dec_flags_off, PTOK_V3_DEC_FLAGS_MAX + 1U);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, false, &v_img) == PTOK_ERR_CORRUPT_VOCAB);
+  ptok_write_le32(img, img_len, dec_flags_off, saved_flags);
+  assert(ptok_vocab_from_image_borrowed(img, img_len, false, &v_img) == PTOK_OK);
+  ptok_vocab_free(v_img);
+  free(img);
+  ptok_vocab_free(v_wp);
+
+  /* With the prefix "##", the first token keeps its prefix and a bare "##" adds nothing, as in
+     `tokenizers` (`["##b", "a"]` -> "##b a", `["a", "##", "##b"]` -> "ab"). */
+  const char *wp_hash =
+    "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],"
+    "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},"
+    "\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false},"
+    "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\","
+    "\"vocab\":{\"[UNK]\":0,\"a\":1,\"##b\":2,\"##\":3}}}";
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)wp_hash, strlen(wp_hash), &v_wp) == PTOK_OK);
+  const uint32_t lead_ids[2] = {2U, 1U};
+  assert(ptok_decode_text(v_wp, lead_ids, 2U, wp_out, sizeof(wp_out), &wp_n) == PTOK_OK);
+  assert(wp_n == 5U && memcmp(wp_out, "##b a", 5U) == 0);
+  const uint32_t bare_ids[3] = {1U, 3U, 2U};
+  assert(ptok_decode_text(v_wp, bare_ids, 3U, wp_out, sizeof(wp_out), &wp_n) == PTOK_OK);
+  assert(wp_n == 2U && memcmp(wp_out, "ab", 2U) == 0);
   ptok_vocab_free(v_wp);
 }
 
@@ -3031,6 +3235,7 @@ int main(void) {
   test_bert_chunked_path_matches_general_path();
   test_bert_chunk_cache_tiers_and_reuse();
   test_prefix_rules_after_special_tokens();
+  test_prefix_rules_around_added_tokens();
   test_added_token_ids_follow_hf_assignment();
   test_decoder_null_bytelevel_pairing_and_empty_prefix();
   printf("All pulsetok C11 unit & integration tests passed.\n");

@@ -2824,7 +2824,8 @@ static uint8_t bert_cp_classify(const ptok_vocab_t *vocab, ptok_bert_cp_memo_t *
   return kind;
 }
 
-enum { BERT_FUSED_MAX_CHUNK = 256 };
+/* `bert_encode_chunk` sends longer chunks to the general path, so this is a defensive bound. */
+enum { BERT_FUSED_MAX_CHUNK = PTOK_PIECE_CACHE_MAX_KEY };
 
 /* Greedy longest-match WordPiece on a normalized UTF-8 word, as `ptok_wordpiece_encode_piece`
    does, but trying only lengths up to the longest vocabulary entry that starts with the same two

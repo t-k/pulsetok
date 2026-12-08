@@ -2725,10 +2725,8 @@ ptok_status_t ptok_decode_text(
       const uint8_t *src = blob + id_tbl[tid].off;
       size_t slen = (size_t)id_tbl[tid].len;
       bool has_pfx = false;
-      if (i > 0U && pfx_len == 0U) {
-        /* An empty prefix matches every later token, as in Hugging Face: no space is added. */
-        has_pfx = true;
-      } else if (i > 0U && slen >= pfx_len) {
+      /* An empty prefix matches every later token, as in Hugging Face, so no space is added. */
+      if (i > 0U && slen >= pfx_len) {
 #ifdef PTOK_CBMC
         has_pfx = true;
         for (size_t pi = 0U; pi < pfx_len; pi++) {

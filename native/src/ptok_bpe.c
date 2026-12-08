@@ -3242,6 +3242,27 @@ static bool try_periodic_bpe_bytes(
   return false;
 }
 
+static bool try_homogeneous_bpe_bytes(
+  const ptok_vocab_t *vocab, ptok_encoder_t *enc, const uint8_t *text, size_t text_len,
+  uint32_t *out_tokens, size_t out_cap, size_t *out_len, ptok_status_t *out_status
+) {
+  if (!is_homogeneous_piece(text, text_len)) {
+    return false;
+  }
+  bool fast_ok = true;
+  size_t wp = 0U;
+  ptok_status_t st = bpe_merge_homogeneous_exact(vocab, text, text_len, out_tokens, out_cap, &wp, &fast_ok);
+  if (!fast_ok) {
+    return false;
+  }
+  *out_len = wp;
+  if (st == PTOK_OK && wp <= out_cap) {
+    large_cache_store(enc, text, text_len, out_tokens, out_cap, 0U, wp, true);
+  }
+  *out_status = st == PTOK_OK && wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : st;
+  return true;
+}
+
 /* Seam-Verified Multi-Thread Single-Piece Linear BPE (justified by `PtokBpeSpec.theorem_pair_verified_bpe_encode_piece`):
    splits a single `>= 32 KiB` non-homogeneous `BPE_BYTES` piece across `P` workers, verifies every seam
    `(last_tok(c), first_tok(c+1))`, and re-encodes at most a tiny `<= 48`-token bridge at any unmerged seam! */
@@ -3272,19 +3293,8 @@ static bool parallel_try_single_piece_bpe_bytes(
       return true;
     }
   }
-  if (is_homogeneous_piece(piece, piece_len)) {
-    bool fast_ok = true;
-    size_t wp = 0U;
-    ptok_status_t hst = bpe_merge_homogeneous_exact(
-      vocab, piece, piece_len, out_tokens, out_cap, &wp, &fast_ok);
-    if (fast_ok) {
-      *out_len = wp;
-      if (hst == PTOK_OK && wp <= out_cap) {
-        large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, wp, true);
-      }
-      *out_status = (hst != PTOK_OK) ? hst : (wp > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK);
-      return true;
-    }
+  if (try_homogeneous_bpe_bytes(vocab, opt_enc, piece, piece_len, out_tokens, out_cap, out_len, out_status)) {
+    return true;
   }
   if (try_periodic_bpe_bytes(opt_enc, piece, piece_len, out_tokens, out_cap, out_len, out_status)) {
     if (*out_status == PTOK_OK) {
@@ -3679,6 +3689,11 @@ static ptok_status_t encode_ordinary_parallel_core(
   size_t bounds[PTOK_MAX_PAR_WORKERS + 1U];
   bool allow_alternative = vocab_allows_word_space_split(vocab);
   ptok_status_t periodic_status = PTOK_OK;
+  /* A run of one ASCII letter is a single pretoken in both supported byte-BPE profiles. */
+  if (allow_alternative && (uint8_t)((text[0] | 32U) - 'a') < 26U &&
+      try_homogeneous_bpe_bytes(vocab, opt_enc, text, text_len, out_tokens, out_cap, out_len, &periodic_status)) {
+    return periodic_status;
+  }
   if (allow_alternative &&
       try_periodic_spans(vocab, opt_enc, text, text_len, out_tokens, out_cap, out_len, &periodic_status)) {
     return periodic_status;

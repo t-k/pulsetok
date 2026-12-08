@@ -1154,6 +1154,21 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
       assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
       ptok_encoder_free(enc_periodic);
     }
+    const uint8_t runs[] = {'A', 'a', 'a'};
+    for (size_t ri = 0U; ri < sizeof(runs); ri++) {
+      memset(big_txt, runs[ri], big_len);
+      if (ri == 2U) {
+        big_txt[big_len / 2U + 5U] = (uint8_t)'b';
+      }
+      ptok_encoder_clear_cache(enc_words);
+      assert(ptok_encode_ordinary(v_words, big_txt, big_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               enc_words, big_txt, big_len, 4U, par_toks, ref_n - 1U, &par_n) == PTOK_ERR_BUFFER_TOO_SMALL);
+      assert(par_n == ref_n);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               enc_words, big_txt, big_len, 4U, par_toks, ref_n, &par_n) == PTOK_OK);
+      assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+    }
     for (size_t j = 0U; j < big_len; j++) {
       big_txt[j] = (uint8_t)phrase[j % phrase_len];
     }

@@ -2010,8 +2010,12 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
       size_t input_len = het_len - shorten;
       assert(ptok_encode_ordinary(v, het, input_len, t_ref, het_len + 16U, &n_ref) == PTOK_OK);
       ptok_encoder_clear_cache(periodic_enc);
+      t_par[0] = UINT32_MAX;
       assert(ptok_encode_ordinary_parallel_reuse(
-               periodic_enc, het, input_len, 8U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+               periodic_enc, het, input_len, 8U, t_par, n_ref - 1U, &n_par) == PTOK_ERR_BUFFER_TOO_SMALL);
+      assert(n_par == n_ref && t_par[0] == UINT32_MAX);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               periodic_enc, het, input_len, 8U, t_par, n_ref, &n_par) == PTOK_OK);
       assert(periodic_enc->pool == NULL);
       assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
 

@@ -46,7 +46,8 @@ def read_stripped_section(rel_path: str, inline_table_map: dict[str, str]) -> st
         if m is not None:
             inc_name = pathlib.Path(m.group(1)).name
             if inc_name in inline_table_map:
-                out.append(read_stripped_section(inline_table_map[inc_name], {}))
+                # Table users share the same preprocessor guard in the combined source.
+                out.append(read_stripped_section(inline_table_map.pop(inc_name), {}))
                 continue
             if inc_name in INTERNAL_HEADERS:
                 out.append(f"/* [amalgamated] {line.strip()} */")

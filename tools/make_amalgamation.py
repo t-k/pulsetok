@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import platform
@@ -139,20 +140,27 @@ def _find_windows_vcvarsall() -> tuple[pathlib.Path, str] | None:
     return vcvars, arch
 
 
-def _run_msvc_via_vcvars(
-    td_p: pathlib.Path, step_name: str, vcvars: pathlib.Path, arch: str, cl_args: list[str]
-) -> None:
-    quoted = " ".join(subprocess.list2cmdline([a]) for a in cl_args)
-    cmd_script = td_p / f"run_msvc_{step_name}.cmd"
+def _load_msvc_env(td_p: pathlib.Path, vcvars: pathlib.Path, arch: str) -> tuple[str, dict[str, str]]:
+    cmd_script = td_p / "dump_msvc_env.cmd"
+    cmd_encoding = "mbcs" if sys.platform == "win32" else "utf-8"
     cmd_script.write_text(
         "@echo off\r\n"
         f'call "{vcvars}" {arch} >nul\r\n'
         "if errorlevel 1 exit /b %errorlevel%\r\n"
-        f"cl {quoted}\r\n"
+        f'"{sys.executable}" -c "import json, os, sys; '
+        'sys.stdout.buffer.write(json.dumps(dict(os.environ)).encode(\'utf-8\'))"\r\n'
         "if errorlevel 1 exit /b %errorlevel%\r\n",
-        encoding="utf-8",
+        encoding=cmd_encoding,
     )
-    subprocess.run(["cmd.exe", "/d", "/c", str(cmd_script)], check=True)
+    res = subprocess.run(
+        ["cmd.exe", "/d", "/c", str(cmd_script)],
+        capture_output=True,
+        check=True,
+    )
+    env: dict[str, str] = json.loads(res.stdout.decode("utf-8"))
+    path_val = next((v for k, v in env.items() if k.upper() == "PATH"), None)
+    cl_exe = shutil.which("cl", path=path_val) or "cl.exe"
+    return cl_exe, env
 
 
 def verify_amalgamation(out_dir: pathlib.Path) -> None:
@@ -230,8 +238,9 @@ def verify_amalgamation(out_dir: pathlib.Path) -> None:
                 f"/Fe:{smoke_bin}",
             ]
             if vcvars_info is not None:
-                _run_msvc_via_vcvars(td_p, "cli", vcvars_info[0], vcvars_info[1], cli_args)
-                _run_msvc_via_vcvars(td_p, "smoke", vcvars_info[0], vcvars_info[1], smoke_args)
+                cl_exe, msvc_env = _load_msvc_env(td_p, vcvars_info[0], vcvars_info[1])
+                subprocess.run([cl_exe, *cli_args], env=msvc_env, check=True)
+                subprocess.run([cl_exe, *smoke_args], env=msvc_env, check=True)
             else:
                 subprocess.run([cc, *cli_args], check=True)
                 subprocess.run([cc, *smoke_args], check=True)

@@ -311,18 +311,24 @@ jobs:
           merge-multiple: true
 
       - name: Assemble release assets & compute SHA256SUMS.txt
+        shell: bash
         run: |
+          set -euo pipefail
           mv release-extra/release_notes.md ./release_notes.md
           mv release-extra/* release-assets/
           rm -f release-assets/SHA256SUMS.txt ./SHA256SUMS.txt
           (
             cd release-assets
-            sha256sum -- * | sort -k 2
+            LC_ALL=C sha256sum -- *
           ) > ./SHA256SUMS.txt
+          EXPECTED_COUNT="$(find release-assets -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          ACTUAL_COUNT="$(wc -l < ./SHA256SUMS.txt | tr -d ' ')"
+          test "$EXPECTED_COUNT" -gt 0
+          test "$EXPECTED_COUNT" = "$ACTUAL_COUNT"
           mv ./SHA256SUMS.txt release-assets/SHA256SUMS.txt
           (
             cd release-assets
-            sha256sum -c SHA256SUMS.txt
+            sha256sum -c --strict SHA256SUMS.txt
           )
           ls -lh release-assets/
 

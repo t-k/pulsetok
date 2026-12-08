@@ -2045,6 +2045,11 @@ class Tokenizer:
             return None
         if self._is_byte_level:
             return "".join(_GPT2_BYTE_TO_CHAR[b] for b in raw)
+        if len(raw) == 1:
+            # A ByteFallback token decodes to one byte but is spelled `<0xXX>` in the vocabulary.
+            spelled = f"<0x{raw[0]:02X}>"
+            if self._core.lookup_mergeable_token(spelled) == int(token_id):
+                return spelled
         return raw.decode("utf-8", errors="replace")
 
     def get_vocab_size(self, with_added_tokens: bool = True) -> int:

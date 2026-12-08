@@ -1680,6 +1680,58 @@ static bool temp_index_lookup(
   return false;
 }
 
+/* Hugging Face `tokenizers` 0.23.3 ignores the `id` written for an added token: a token whose
+   content is in the model vocabulary takes that ID, and any other token takes the next ID after
+   the vocabulary size (or after the largest ID assigned so far, if that is larger). A file whose
+   IDs disagree with this rule, or whose assigned IDs land on a model vocabulary ID, gives
+   different IDs in `tokenizers` than the file states, so it is rejected. */
+static bool added_ids_match_hf_assignment(
+  const raw_added_tok_t *added,
+  size_t n_added,
+  const raw_vocab_entry_t *raw_vocab,
+  size_t n_raw_vocab,
+  const temp_str_slot_t *temp_idx,
+  size_t temp_cap,
+  const uint8_t *str_blob
+) {
+  uint32_t max_vocab_id = 0U;
+  for (size_t i = 0U; i < n_raw_vocab; i++) {
+    if (raw_vocab[i].token_id > max_vocab_id) max_vocab_id = raw_vocab[i].token_id;
+  }
+  bool have_new = false;
+  uint32_t max_new = 0U;
+  for (size_t a = 0U; a < n_added; a++) {
+    const uint8_t *content = str_blob + added[a].off;
+    size_t clen = (size_t)added[a].len;
+    uint32_t vocab_id = 0U;
+    if (temp_index_lookup(temp_idx, temp_cap, str_blob, content, clen, &vocab_id)) {
+      if (added[a].token_id != vocab_id) return false;
+      continue;
+    }
+    bool seen = false;
+    for (size_t prev = 0U; prev < a; prev++) {
+      if ((size_t)added[prev].len == clen && memcmp(str_blob + added[prev].off, content, clen) == 0) {
+        if (added[a].token_id != added[prev].token_id) return false;
+        seen = true;
+        break;
+      }
+    }
+    if (seen) continue;
+    uint32_t want = (uint32_t)n_raw_vocab;
+    if (have_new && max_new >= want) want = max_new + 1U;
+    if (added[a].token_id != want) return false;
+    if (n_raw_vocab > 0U && want <= max_vocab_id) {
+      for (size_t i = 0U; i < n_raw_vocab; i++) {
+        if (raw_vocab[i].token_id == want) return false;
+      }
+    }
+    have_new = true;
+    max_new = want;
+  }
+  return true;
+}
+
+
 /* Build flat BFS-ordered Unigram trie (`child_node > parent_node` and sorted `byte_val` edges) */
 typedef struct dyn_trie_node {
   uint32_t head_edge;
@@ -2727,6 +2779,19 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     tok_items[n_mergeables].is_byte_fallback_tok = map_bf_enc;
     tok_items[n_mergeables].fallback_byte = fb_byte;
     n_mergeables++;
+  }
+
+  if (!added_ids_match_hf_assignment(
+        added, n_added, raw_vocab, n_raw_vocab, temp_idx, temp_cap, raw_str_arena.data)) {
+    free(temp_idx);
+    free(blob_arena.data);
+    free(raw_str_arena.data);
+    free(added);
+    free(raw_vocab);
+    free(raw_merges);
+    free(spec_items);
+    free(tok_items);
+    return PTOK_ERR_CORRUPT_VOCAB;
   }
 
   /* Also check `added_tokens` (`special == true` or `false`) if `unk_token` was only defined there */

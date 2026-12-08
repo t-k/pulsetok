@@ -921,7 +921,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
     jp += (size_t)snprintf(
       uni_json + jp, jcap - jp,
       "%s{\"id\":%u,\"content\":\"<|sp_%03u|>\",\"special\":true}",
-      s == 0U ? "" : ",", 100U + s, s);
+      s == 0U ? "" : ",", 6U + s, s);
   }
   jp += (size_t)snprintf(
     uni_json + jp, jcap - jp,
@@ -936,7 +936,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
   assert(ptok_vocab_model_kind(v_uni) == PTOK_MODEL_UNIGRAM);
   assert(ptok_vocab_special_count(v_uni) == 300U);
 
-  /* Test special token #250 (`<|sp_250|>`, ID 350, well past 64-bit mask index!) */
+  /* Test special token #250 (`<|sp_250|>`, ID 256, well past 64-bit mask index!) */
   const char *sp250_txt = "ab<|sp_250|>ab";
   size_t err_off = 0U;
   assert(ptok_encode(v_uni, (const uint8_t *)sp250_txt, strlen(sp250_txt), NULL, toks, 32U, &nt, &err_off) ==
@@ -945,7 +945,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
   ptok_encode_opts_t allow_all = {PTOK_SPECIAL_ALLOW_ALL, 0ULL, 0ULL, false};
   assert(ptok_encode(v_uni, (const uint8_t *)sp250_txt, strlen(sp250_txt), &allow_all, toks, 32U, &nt, &err_off) ==
          PTOK_OK);
-  assert(nt == 3U && toks[0] == 5U && toks[1] == 350U && toks[2] == 5U);
+  assert(nt == 3U && toks[0] == 5U && toks[1] == 256U && toks[2] == 5U);
 
   /* Unigram `fuse_unk=true` on unknown run + >64B piece heap Viterbi scratch reuse */
   assert(ptok_encode_ordinary(v_uni, (const uint8_t *)"axyzb", 5U, toks, 32U, &nt) == PTOK_OK);
@@ -2080,7 +2080,7 @@ static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
     "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},"
     "\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":true},"
     "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":6,"
-      "\"vocab\":{\"play\":3,\"##ing\":4,\".\":5,\"cafe\":6,\"\\u4e2d\":7,\"\\u6587\":8,\"##s\":9}}"
+      "\"vocab\":{\"[UNK]\":0,\"[CLS]\":1,\"[SEP]\":2,\"play\":3,\"##ing\":4,\".\":5,\"cafe\":6,\"\\u4e2d\":7,\"\\u6587\":8,\"##s\":9}}"
     "}";
   ptok_vocab_t *v_bert = NULL;
   assert(ptok_vocab_load_hf_json_mem((const uint8_t *)bert_json, strlen(bert_json), &v_bert) == PTOK_OK);
@@ -2143,7 +2143,7 @@ static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
     "]},"
     "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":true,\"use_regex\":true},"
     "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<|endoftext|>\",\"end_of_word_suffix\":\"</w>\","
-      "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o</w>\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello</w>\":7,\"a</w>\":10},"
+      "\"vocab\":{\"h\":0,\"e\":1,\"l\":2,\"o</w>\":3,\"he\":4,\"hel\":5,\"hell\":6,\"hello</w>\":7,\"<|startoftext|>\":8,\"<|endoftext|>\":9,\"a</w>\":10},"
       "\"merges\":[\"h e\",\"he l\",\"hel l\",\"hell o</w>\"]}"
     "}";
   ptok_vocab_t *v_clip = NULL;
@@ -2921,6 +2921,39 @@ static void test_prefix_rules_after_special_tokens(void) {
 #undef PFX_JSON
 }
 
+/* Added-token IDs must be the ones Hugging Face `tokenizers` assigns: the vocabulary ID for a
+   token in the model vocabulary, otherwise the next ID after the vocabulary size. */
+static void test_added_token_ids_follow_hf_assignment(void) {
+#define ADDID_JSON(added, vocab) \
+  "{\"added_tokens\":[" added "],\"normalizer\":null,\"pre_tokenizer\":null,\"decoder\":null," \
+  "\"model\":{\"type\":\"BPE\",\"unk_token\":\"u\",\"merges\":[],\"vocab\":{" vocab "}}}"
+  static const struct { const char *json; ptok_status_t want; } cases[] = {
+    /* Accepted: new tokens take 3 and 4; a token in the vocabulary keeps its ID; a repeat keeps its ID. */
+    {ADDID_JSON("{\"id\":3,\"content\":\"<a>\",\"special\":true},{\"id\":4,\"content\":\"<b>\",\"special\":true}",
+                "\"u\":0,\"x\":1,\"y\":2"), PTOK_OK},
+    {ADDID_JSON("{\"id\":1,\"content\":\"x\",\"special\":true},{\"id\":3,\"content\":\"<a>\",\"special\":true}",
+                "\"u\":0,\"x\":1,\"y\":2"), PTOK_OK},
+    {ADDID_JSON("{\"id\":3,\"content\":\"<a>\",\"special\":true},{\"id\":3,\"content\":\"<a>\",\"special\":true}",
+                "\"u\":0,\"x\":1,\"y\":2"), PTOK_OK},
+    /* A gap below the new IDs is fine when nothing collides. */
+    {ADDID_JSON("{\"id\":3,\"content\":\"<a>\",\"special\":true}", "\"u\":0,\"x\":1,\"y\":7"), PTOK_OK},
+    /* Rejected: a stated ID that Hugging Face would replace. */
+    {ADDID_JSON("{\"id\":9,\"content\":\"<a>\",\"special\":true}", "\"u\":0,\"x\":1,\"y\":2"), PTOK_ERR_CORRUPT_VOCAB},
+    {ADDID_JSON("{\"id\":4,\"content\":\"<a>\",\"special\":true},{\"id\":3,\"content\":\"<b>\",\"special\":true}",
+                "\"u\":0,\"x\":1,\"y\":2"), PTOK_ERR_CORRUPT_VOCAB},
+    {ADDID_JSON("{\"id\":2,\"content\":\"x\",\"special\":true}", "\"u\":0,\"x\":1,\"y\":2"), PTOK_ERR_CORRUPT_VOCAB},
+    /* Rejected: the assigned ID lands on a vocabulary ID (a vocabulary with gaps). */
+    {ADDID_JSON("{\"id\":3,\"content\":\"<a>\",\"special\":true}", "\"u\":0,\"x\":3,\"y\":7"), PTOK_ERR_CORRUPT_VOCAB},
+  };
+  for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+    ptok_vocab_t *v = NULL;
+    ptok_status_t st = ptok_vocab_load_hf_json_mem((const uint8_t *)cases[c].json, strlen(cases[c].json), &v);
+    assert(st == cases[c].want);
+    ptok_vocab_free(v);
+  }
+#undef ADDID_JSON
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -2935,6 +2968,7 @@ int main(void) {
   test_bert_chunked_path_matches_general_path();
   test_bert_chunk_cache_tiers_and_reuse();
   test_prefix_rules_after_special_tokens();
+  test_added_token_ids_follow_hf_assignment();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

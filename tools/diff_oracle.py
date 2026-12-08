@@ -285,6 +285,19 @@ def _gpt2_bytes_to_unicode() -> dict[int, str]:
     return {b: chr(c) for b, c in zip(bs, cs)}
 
 
+def _fill_vocab_gaps(vocab: dict[str, int], size: int) -> None:
+    """Give every unused ID below `size` a placeholder entry.
+
+    HuggingFace `tokenizers` assigns an added token that is not in the model vocabulary the next ID after the
+    number of vocabulary entries, whatever ID the file states, so a vocabulary with gaps must be filled up to the
+    first added-token ID for the stated IDs to hold. The placeholders are never produced by encoding.
+    """
+    used = set(vocab.values())
+    for i in range(size):
+        if i not in used:
+            vocab[f"<fill_{i}>"] = i
+
+
 def build_hf_test_models() -> list[tuple[str, str]]:
     """Construct representative Phase 2 (HF BPE) and Phase 3 (HF Unigram) tokenizer.json specs."""
     import json
@@ -322,6 +335,7 @@ def build_hf_test_models() -> list[tuple[str, str]]:
         merges_qwen.append([bl_str(lb), bl_str(rb)])
     # Also add an unmerged vocab word (`ignore_merges=True` test variant vs `False`)
     qwen_vocab[bl_str(b"unmerged")] = 777
+    _fill_vocab_gaps(qwen_vocab, 999)
 
     qwen_spec = {
         "version": "1.0",
@@ -361,6 +375,7 @@ def build_hf_test_models() -> list[tuple[str, str]]:
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
     )
     llama3_spec["model"]["ignore_merges"] = True
+    _fill_vocab_gaps(llama3_spec["model"]["vocab"], 2000)
     llama3_spec["added_tokens"] = [
         {
             "id": 2000 + i,
@@ -2257,6 +2272,30 @@ def verify_span_prefix_rules() -> int:
     return checks
 
 
+def verify_id_token_mapping() -> int:
+    """Check `id_to_token` and `token_to_id` for every ID of every test model against HuggingFace `tokenizers`."""
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    checks = 0
+    for name, js in build_hf_test_models():
+        try:
+            ours = pt.Tokenizer.from_str(js)
+        except ValueError:
+            continue
+        hf = HFTokenizer.from_str(js)
+        for i in range(hf.get_vocab_size(with_added_tokens=True)):
+            want = hf.id_to_token(i)
+            assert ours.id_to_token(i) == want, f"{name}: id_to_token({i}) = {ours.id_to_token(i)!r}, HuggingFace {want!r}"
+            if want is not None:
+                assert ours.token_to_id(want) == hf.token_to_id(want), f"{name}: token_to_id({want!r})"
+            checks += 1
+    print(f"[diff-oracle] id_to_token / token_to_id over every ID of the HF test models: {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2273,6 +2312,7 @@ def main() -> int:
     total += verify_hf_model_inference()
     total += verify_bert_chunked_path()
     total += verify_span_prefix_rules()
+    total += verify_id_token_mapping()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

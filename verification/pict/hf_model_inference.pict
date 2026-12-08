@@ -1,0 +1,8 @@
+# Model-kind inference for tokenizer.json `model` objects with and without an explicit `type`
+model_type: absent, BPE, WordPiece, Unigram, WordLevel
+vocab_shape: dict, list
+merges: absent, empty, nonempty
+unk_token: absent, null, string
+cont_prefix: absent, null, string
+max_chars: absent, present
+key_order: type_first, reversed

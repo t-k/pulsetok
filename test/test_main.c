@@ -2495,6 +2495,59 @@ static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
   }
 }
 
+/* A `model` object without `type` follows HuggingFace `tokenizers` inference: `merges` selects BPE;
+   `unk_token` + `continuing_subword_prefix` + `max_input_chars_per_word` selects WordPiece (the layout of
+   `bert-base-uncased`); anything else is rejected instead of being read as BPE. */
+static void test_hf_json_untyped_model_inference(void) {
+#define UNTYPED_HEAD "{\"added_tokens\":[],\"normalizer\":null,\"pre_tokenizer\":{\"type\":\"WhitespaceSplit\"},\"decoder\":null,\"model\":{"
+#define UNTYPED_VOCAB "\"vocab\":{\"[UNK]\":0,\"ab\":1,\"##c\":2,\"a\":3,\"b\":4,\"c\":5,\"##b\":6}"
+  const char *text = "abc ab zz";
+  uint32_t toks[16];
+  size_t n = 0U;
+
+  const char *wp_json[] = {
+    UNTYPED_HEAD "\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":100," UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD UNTYPED_VOCAB ",\"max_input_chars_per_word\":100,\"continuing_subword_prefix\":\"##\",\"unk_token\":\"[UNK]\"}}",
+  };
+  for (size_t i = 0U; i < sizeof(wp_json) / sizeof(wp_json[0]); i++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)wp_json[i], strlen(wp_json[i]), &v) == PTOK_OK);
+    assert(ptok_vocab_model_kind(v) == PTOK_MODEL_WORDPIECE);
+    assert(ptok_encode_ordinary(v, (const uint8_t *)text, strlen(text), toks, 16U, &n) == PTOK_OK);
+    assert(n == 4U && toks[0] == 1U && toks[1] == 2U && toks[2] == 1U && toks[3] == 0U);
+    ptok_vocab_free(v);
+  }
+
+  const char *bpe_json[] = {
+    UNTYPED_HEAD UNTYPED_VOCAB ",\"merges\":[]}}",
+    UNTYPED_HEAD "\"merges\":[],\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":100," UNTYPED_VOCAB "}}",
+  };
+  for (size_t i = 0U; i < sizeof(bpe_json) / sizeof(bpe_json[0]); i++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)bpe_json[i], strlen(bpe_json[i]), &v) == PTOK_OK);
+    assert(ptok_vocab_model_kind(v) == PTOK_MODEL_BPE_PAIRS);
+    ptok_vocab_free(v);
+  }
+
+  const char *rejected_json[] = {
+    UNTYPED_HEAD UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD "\"unk_token\":\"[UNK]\"," UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD "\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\"," UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD "\"unk_token\":\"[UNK]\",\"max_input_chars_per_word\":100," UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD "\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":100," UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD "\"unk_token\":null,\"continuing_subword_prefix\":\"##\",\"max_input_chars_per_word\":100," UNTYPED_VOCAB "}}",
+    UNTYPED_HEAD "\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":null,\"max_input_chars_per_word\":100," UNTYPED_VOCAB "}}",
+  };
+  for (size_t i = 0U; i < sizeof(rejected_json) / sizeof(rejected_json[0]); i++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)rejected_json[i], strlen(rejected_json[i]), &v) ==
+           PTOK_ERR_CORRUPT_VOCAB);
+    assert(v == NULL);
+  }
+#undef UNTYPED_HEAD
+#undef UNTYPED_VOCAB
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -2505,6 +2558,7 @@ int main(void) {
   test_hf_json_v2_unigram_and_parallel();
   test_linear_backtrack_seam_parallel_and_decode_canary();
   test_phase4_v3_wordpiece_unorm_clip_bitset();
+  test_hf_json_untyped_model_inference();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

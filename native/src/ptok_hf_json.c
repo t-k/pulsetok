@@ -506,6 +506,8 @@ typedef struct hf_parse_state {
 
   ptok_model_kind_t model_kind;
   bool saw_model;
+  bool model_explicit_type;
+  bool saw_merges_key;
   bool model_byte_fallback;
   bool model_ignore_merges;
   bool model_fuse_unk;
@@ -520,6 +522,7 @@ typedef struct hf_parse_state {
   uint8_t cont_prefix[16];
   uint8_t cont_prefix_len;
   bool cont_prefix_set;
+  bool cont_prefix_null;
   uint8_t end_suffix[16];
   uint8_t end_suffix_len;
 
@@ -1949,7 +1952,6 @@ static bool parse_model_object(
 ) {
   if (!json_consume_char(c, '{')) return false;
   st->saw_model = true;
-  bool explicit_type = false;
 
   if (json_consume_char(c, '}')) return false;
 
@@ -1964,13 +1966,13 @@ static bool parse_model_object(
       const uint8_t *tp = arena_slice_ptr(raw_str_arena, toff);
       if (tlen == 3U && memcmp(tp, "BPE", 3U) == 0) {
         st->model_kind = PTOK_MODEL_BPE_PAIRS;
-        explicit_type = true;
+        st->model_explicit_type = true;
       } else if (tlen == 7U && memcmp(tp, "Unigram", 7U) == 0) {
         st->model_kind = PTOK_MODEL_UNIGRAM;
-        explicit_type = true;
+        st->model_explicit_type = true;
       } else if (tlen == 9U && memcmp(tp, "WordPiece", 9U) == 0) {
         st->model_kind = PTOK_MODEL_WORDPIECE;
-        explicit_type = true;
+        st->model_explicit_type = true;
       } else {
         return false;
       }
@@ -1996,6 +1998,7 @@ static bool parse_model_object(
       st->cont_prefix_set = true;
       if (json_try_consume_null(c)) {
         st->cont_prefix_len = 0U;
+        st->cont_prefix_null = true;
       } else {
         size_t pfx_off = 0U, pfx_len = 0U;
         if (!json_parse_string(c, raw_str_arena, &pfx_off, &pfx_len) ||
@@ -2043,7 +2046,7 @@ static bool parse_model_object(
       if (c->pos >= c->len) return false;
       if (c->buf[c->pos] == '{') {
         /* BPE `"vocab": { "<tok>": <id>, ... }` */
-        if (!explicit_type) st->model_kind = PTOK_MODEL_BPE_PAIRS;
+        if (!st->model_explicit_type) st->model_kind = PTOK_MODEL_BPE_PAIRS;
         c->pos++;
         if (!json_consume_char(c, '}')) {
           for (;;) {
@@ -2077,7 +2080,7 @@ static bool parse_model_object(
         }
       } else if (c->buf[c->pos] == '[') {
         /* Unigram `"vocab": [ ["<piece>", <log_score>], ... ]` */
-        if (!explicit_type) st->model_kind = PTOK_MODEL_UNIGRAM;
+        if (!st->model_explicit_type) st->model_kind = PTOK_MODEL_UNIGRAM;
         c->pos++;
         uint32_t seq_id = 0U;
         if (!json_consume_char(c, ']')) {
@@ -2116,6 +2119,7 @@ static bool parse_model_object(
         return false;
       }
     } else if (key_eq(key, klen, "merges")) {
+      st->saw_merges_key = true;
       if (!json_consume_char(c, '[')) return false;
       if (!json_consume_char(c, ']')) {
         for (;;) {
@@ -2254,6 +2258,21 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     free(raw_vocab);
     free(raw_merges);
     return PTOK_ERR_CORRUPT_VOCAB;
+  }
+
+  /* A `model` without `type` follows HuggingFace `tokenizers` inference. `merges` selects BPE. Without
+     `merges`, a string `unk_token`, a string `continuing_subword_prefix`, and `max_input_chars_per_word`
+     select WordPiece. Any other map vocabulary would be WordLevel or invalid there, so reject it. */
+  if (!st.model_explicit_type && st.model_kind == PTOK_MODEL_BPE_PAIRS && !st.saw_merges_key) {
+    if (st.has_unk_tok_str && st.cont_prefix_set && !st.cont_prefix_null && st.wp_max_chars_set) {
+      st.model_kind = PTOK_MODEL_WORDPIECE;
+    } else {
+      free(raw_str_arena.data);
+      free(added);
+      free(raw_vocab);
+      free(raw_merges);
+      return PTOK_ERR_CORRUPT_VOCAB;
+    }
   }
 
   if (st.model_kind == PTOK_MODEL_WORDPIECE) {

@@ -1955,6 +1955,85 @@ def verify_phase4_hf_and_dropin_oracle() -> int:
     return checks
 
 
+def verify_hf_model_inference() -> int:
+    """Check model-kind inference for `model` objects with and without `type` against HuggingFace `tokenizers`.
+
+    Rows come from `verification/pict/hf_model_inference.tsv`. A file must never load as a model kind other than
+    the one HuggingFace picks. Without `type`, a map vocabulary loads exactly when HuggingFace picks a supported kind.
+    """
+    import json
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    kind_names = {"BPE": "BPE", "WordPiece": "WordPiece", "Unigram": "Unigram"}
+    samples = ["abc ab zz", "ab", "c abab", ""]
+    dict_vocab = {"[UNK]": 0, "ab": 1, "##c": 2, "a": 3, "b": 4, "c": 5, "##b": 6}
+    list_vocab = [["[UNK]", 0.0], ["ab", -1.0], ["a", -2.0], ["b", -2.0], ["c", -2.5], ["\u2581", -1.5]]
+    checks = 0
+    with (ROOT / "verification" / "pict" / "hf_model_inference.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "hf_model_inference.tsv is empty"
+    for row in rows:
+        items: list[tuple[str, object]] = []
+        if row["model_type"] != "absent":
+            items.append(("type", row["model_type"]))
+        if row["unk_token"] != "absent":
+            items.append(("unk_token", None if row["unk_token"] == "null" else "[UNK]"))
+        if row["cont_prefix"] != "absent":
+            items.append(("continuing_subword_prefix", None if row["cont_prefix"] == "null" else "##"))
+        if row["max_chars"] == "present":
+            items.append(("max_input_chars_per_word", 100))
+        items.append(("vocab", dict_vocab if row["vocab_shape"] == "dict" else list_vocab))
+        if row["vocab_shape"] == "list":
+            items.append(("unk_id", 0))
+        if row["merges"] != "absent":
+            # With a continuing-subword prefix the right-hand side of a merge carries the prefix.
+            right = "##b" if row["cont_prefix"] == "string" else "b"
+            items.append(("merges", [] if row["merges"] == "empty" else [["a", right]]))
+        if row["key_order"] == "reversed":
+            items.reverse()
+        spec = {
+            "version": "1.0",
+            "truncation": None,
+            "padding": None,
+            "added_tokens": [],
+            "normalizer": None,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": None,
+            "decoder": None,
+            "model": dict(items),
+        }
+        js = json.dumps(spec)
+        try:
+            hf = HFTokenizer.from_str(js)
+            hf_kind: str | None = type(hf.model).__name__
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:  # HuggingFace reports some malformed models as a Rust panic
+            hf, hf_kind = None, None
+        try:
+            ours = pt.Tokenizer.from_str(js)
+            our_kind: str | None = {1: "BPE", 2: "Unigram", 3: "WordPiece"}[ours._enc._core.model_kind()]
+        except ValueError:
+            ours, our_kind = None, None
+        if our_kind is not None and hf_kind is not None:
+            assert our_kind == hf_kind, f"model kind {our_kind} != HuggingFace {hf_kind} for {row}"
+        if row["model_type"] == "absent" and row["vocab_shape"] == "dict":
+            assert our_kind == kind_names.get(hf_kind or ""), (
+                f"untyped model: pulsetok {our_kind} vs HuggingFace {hf_kind} for {row}"
+            )
+        if ours is not None and hf is not None:
+            for s in samples:
+                assert ours.encode(s) == hf.encode(s, add_special_tokens=False).ids, f"token mismatch on {s!r} for {row}"
+                checks += 1
+        checks += 1
+    print(f"[diff-oracle] HF model-kind inference (PICT {len(rows)} rows): {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -1968,6 +2047,7 @@ def main() -> int:
     total += hf_cnt
     p4_cnt = verify_phase4_hf_and_dropin_oracle()
     total += p4_cnt
+    total += verify_hf_model_inference()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

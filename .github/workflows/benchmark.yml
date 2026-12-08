@@ -1,4 +1,4 @@
-name: Source benchmark diagnostic
+name: First-document benchmark diagnostic
 on:
   workflow_dispatch:
 
@@ -35,10 +35,12 @@ jobs:
           make -C "$baseline" build/libpulsetok.dylib
           make build/ptok_cli build/libpulsetok.dylib
           python -m pip install --only-binary=:all: uv==0.13.10
-          uv run --no-project --python 3.12 --no-build --with tiktoken==0.14.0 --with gigatoken==0.11.0 --with quicktok-v1==0.4.0 python tools/bench_source_diagnostic.py "$baseline" "$PWD" "$scheduling" | tee build/source.tsv
+          for corpus in 0 1 2 3 4; do
+            uv run --no-project --python 3.12 --no-build --with tiktoken==0.14.0 --with gigatoken==0.11.0 --with quicktok-v1==0.4.0 python tools/bench_source_diagnostic.py "$baseline" "$PWD" "$scheduling" "$corpus" | tee "build/cold-$corpus.tsv"
+          done
       - uses: actions/upload-artifact@v4.6.2
         with:
-          name: source-diagnostic
-          path: build/source.tsv
+          name: first-document-comparison
+          path: 'build/cold-*.tsv'
           if-no-files-found: error
           retention-days: 1

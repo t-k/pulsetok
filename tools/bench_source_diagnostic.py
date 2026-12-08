@@ -12,7 +12,7 @@ import quicktok
 import tiktoken
 from tiktoken.load import read_file_cached
 
-baseline, candidate, scheduling = (Path(arg).resolve() for arg in sys.argv[1:])
+baseline, candidate, scheduling = (Path(arg).resolve() for arg in sys.argv[1:4])
 bench_source = baseline / "tools/bench_compare.py"
 corpus_fn = next(
     node for node in ast.parse(bench_source.read_text()).body
@@ -20,9 +20,10 @@ corpus_fn = next(
 )
 scope = {"ROOT": baseline}
 exec(compile(ast.Module(body=[corpus_fn], type_ignores=[]), str(bench_source), "exec"), scope)
-text = scope["build_corpora"]()[1][1]
+corpus_index = int(sys.argv[4])
+name, text, _ = scope["build_corpora"]()[corpus_index]
 raw = text.encode()
-print(f"# {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}")
+print(f"# {name}: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}")
 print("profile\tapi\tmedian_mib_s\tmin_mib_s\tmax_mib_s", flush=True)
 
 ptr, size = ct.c_void_p, ct.c_size_t
@@ -76,7 +77,7 @@ for profile, preset in (("cl100k_base", "gpt4"), ("o200k_base", "o200k")):
             assert cold_call() == 0 and list(out[:length.value]) == expected
             methods[f"{label} C cold {threads}T"] = (cold_call, None)
     trials = {label: [] for label in methods}
-    for index in range(41):
+    for index in range(41 if corpus_index == 1 else 21):
         labels = list(methods)
         labels = labels[index % len(labels):] + labels[:index % len(labels)]
         for label in labels:

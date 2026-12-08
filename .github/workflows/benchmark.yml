@@ -30,8 +30,8 @@ jobs:
           candidate="$RUNNER_TEMP/pulsetok-after"
           fixtures="$RUNNER_TEMP/pulsetok-fixtures"
           mkdir -p "$baseline" "$candidate" "$fixtures"
-          git archive d108373fffb963987c0dcef1667c1966b919949b | tar -x -C "$baseline"
-          git archive a6e6320484546b7a0d90df8c917cd30630c1197f | tar -x -C "$candidate"
+          git archive a6e6320484546b7a0d90df8c917cd30630c1197f | tar -x -C "$baseline"
+          git archive 92ab4d737d2c7ce7b32bf5f064fd9296dfe4e63e | tar -x -C "$candidate"
           make -C "$baseline" build/ptok_cli build/libpulsetok.dylib
           make -C "$candidate" build/libpulsetok.dylib
           sysctl hw.model hw.ncpu hw.memsize

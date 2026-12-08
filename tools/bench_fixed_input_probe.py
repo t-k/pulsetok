@@ -72,3 +72,50 @@ for profile, digest in vocab_digests.items():
                 lib.ptok_encoder_free(ctx)
     for lib, vocab in zip(libraries, vocabs):
         lib.ptok_vocab_free(vocab)
+
+import importlib.util
+import sysconfig
+
+def load_extension(root):
+    output = root / "build/_pulsetok_pyext.so"
+    sources = [
+        root / "native/generated/PtokWire.c",
+        *sorted((root / "native/src").glob("*.c")),
+        root / "tools/pulsetok_pyext.c",
+    ]
+    includes = [root / "native" / name for name in ("include", "runtime", "generated", "src")]
+    includes.append(pathlib.Path(sysconfig.get_path("include")))
+    subprocess.run(
+        ["/usr/bin/clang", "-std=c11", "-O3", "-flto", "-bundle", "-undefined", "dynamic_lookup", "-fPIC",
+         *[f"-I{entry}" for entry in includes], *map(str, sources), "-o", str(output)],
+        check=True,
+    )
+    spec = importlib.util.spec_from_file_location("_pulsetok_pyext", output)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+extensions = [load_extension(root) for root in (baseline, candidate)]
+profile = "cl100k_base"
+encoders = [module.Encoder(str(fixtures / f"{profile}.ptok"), True) for module in extensions]
+names_and_input = [
+    ("Source code cold Python encode", corpora[1][1]),
+    ("Homogeneous Python list decode", b"a" * 65536),
+]
+for label, raw in names_and_input:
+    text = raw.decode()
+    ids = encoders[0].encode_ordinary(text)
+    for encoder in encoders:
+        assert encoder.encode_ordinary_cold(text) == ids
+        assert encoder.decode_bytes(ids) == raw
+    durations = [[], []]
+    for trial in range(11):
+        for i in (0, 1) if trial % 2 == 0 else (1, 0):
+            encoder = encoders[i]
+            call = (lambda: encoder.encode_ordinary_cold(text)) if "encode" in label else (lambda: encoder.decode_bytes(ids))
+            begin = time.perf_counter()
+            for _ in range(40):
+                call()
+            durations[i].append(40 * len(raw) / (2**20 * (time.perf_counter() - begin)))
+    old, new = map(statistics.median, durations)
+    print(f"{profile}\t{label}\t{hashlib.sha256(raw).hexdigest()}\t1\t{old:.2f}\t{new:.2f}\t{new / old:.3f}", flush=True)

@@ -1666,11 +1666,12 @@ class HFTokenizerAdapter:
         batch_ids = self._tok.encode_batch(input, add_special_tokens=add_special_tokens)
         return [HFEncoding(ids, self._tok) for ids in batch_ids]
 
-    def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+    # The defaults follow `tokenizers.Tokenizer` (0.23.3), which skips special tokens unless asked not to.
+    def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)
 
     def decode_batch(
-        self, sequences: Sequence[Sequence[int]], skip_special_tokens: bool = False
+        self, sequences: Sequence[Sequence[int]], skip_special_tokens: bool = True
     ) -> list[str]:
         return self._tok.decode_batch(sequences, skip_special_tokens=skip_special_tokens)
 

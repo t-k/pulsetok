@@ -2354,6 +2354,37 @@ def verify_decoder_edge_configs() -> int:
     return checks
 
 
+def verify_hf_adapter_defaults() -> int:
+    """`as_hf()` must behave like `tokenizers.Tokenizer` when called with default arguments."""
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    checks = 0
+    for name, js in build_hf_test_models():
+        try:
+            adapter = pt.Tokenizer.from_str(js).as_hf()
+        except ValueError:
+            continue
+        hf = HFTokenizer.from_str(js)
+        for text in ["hello world", "a b c", "<|im_start|>hi<|im_end|>", "<s>x</s>", "[CLS] a [SEP]"]:
+            try:
+                want = hf.encode(text).ids
+            except Exception:
+                continue
+            try:
+                got = adapter.encode(text).ids
+            except ValueError:
+                continue  # an unsupported post_processor is refused rather than guessed
+            assert got == want, f"{name}: as_hf().encode({text!r})"
+            assert adapter.decode(got) == hf.decode(want), f"{name}: as_hf().decode default for {text!r}"
+            assert adapter.decode_batch([got, got]) == hf.decode_batch([want, want]), f"{name}: decode_batch default"
+            checks += 3
+    print(f"[diff-oracle] as_hf() default arguments: {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2372,6 +2403,7 @@ def main() -> int:
     total += verify_span_prefix_rules()
     total += verify_id_token_mapping()
     total += verify_decoder_edge_configs()
+    total += verify_hf_adapter_defaults()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

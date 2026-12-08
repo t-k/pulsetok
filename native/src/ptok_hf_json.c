@@ -2440,11 +2440,12 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
       bool same_id = (spec_items[prev].token_id == added[a].token_id);
       bool same_str = ((size_t)spec_items[prev].len == src_len &&
                        memcmp(blob_arena.data + spec_items[prev].off, src_ptr, src_len) == 0);
+      bool same_stage = ((spec_items[prev].added_kind == 2U) == (akind == 2U));
       if (same_id && same_str && spec_items[prev].added_kind == akind) {
         dup_exact = true;
         break;
       }
-      if (same_id || same_str) {
+      if (same_id || (same_str && same_stage)) {
         dup_conflict = true;
         break;
       }
@@ -2504,6 +2505,7 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
 
     size_t dec_boff = boff;
     size_t dec_blen = src_len;
+    uint8_t sp_fb_byte = 0U;
     if (st.saw_byte_level_decoder) {
       if (!decode_gpt2_bytelevel_added_str(
             &blob_arena, boff, src_len, &dec_boff, &dec_blen)) {
@@ -2516,6 +2518,10 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         free(tok_items);
         return PTOK_ERR_OOM;
       }
+    } else if (!is_byte_level && decode_byte_fallback && src_len == 6U &&
+               PtokWire_parse_hex_byte_token((uint8_t *)(blob_arena.data + boff), 6U, &sp_fb_byte)) {
+      dec_boff = (size_t)sp_fb_byte;
+      dec_blen = 1U;
     }
 
     spec_items[n_specs].off = (uint32_t)boff;

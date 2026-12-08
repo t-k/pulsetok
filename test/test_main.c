@@ -2163,6 +2163,66 @@ static void test_phase4_v3_wordpiece_unorm_clip_bitset(void) {
     assert(ptok_decode_text(v_blaon, &id3, 1U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
     assert(dec_len == 6U && memcmp(dec_buf, "\xC4\xA0\xF0\x9F\x9A\x80", 6U) == 0);
     ptok_vocab_free(v_blaon);
+
+    /* Round-3 regressions:
+       (a) Shared `<0x41>` ByteFallback ID in `model.vocab` + `added_tokens` + `.ptok` reload
+       (b) Disjoint matching stages (`HELLO` normalized=true vs `hello` normalized=false) allowed,
+           while same-stage normalized collision (`HELLO` normalized=true vs `hello` normalized=true) rejected */
+    const char *bf_shared_json =
+      "{"
+      "\"added_tokens\":[{\"id\":1,\"content\":\"<0x41>\",\"special\":false,\"normalized\":true}],"
+      "\"pre_tokenizer\":{\"type\":\"Whitespace\"},"
+      "\"decoder\":{\"type\":\"ByteFallback\"},"
+      "\"model\":{\"type\":\"BPE\",\"unk_token\":\"<unk>\",\"byte_fallback\":true,"
+        "\"vocab\":{\"<unk>\":0,\"<0x41>\":1,\"b\":2},\"merges\":[]}"
+      "}";
+    ptok_vocab_t *v_bfs = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)bf_shared_json, strlen(bf_shared_json), &v_bfs) == PTOK_OK);
+    assert(ptok_encode_ordinary(v_bfs, (const uint8_t *)"A", 1U, toks, 32U, &nt) == PTOK_OK);
+    assert(nt == 1U && toks[0] == 1U);
+    const uint32_t id1 = 1U;
+    assert(ptok_decode_text(v_bfs, &id1, 1U, dec_buf, sizeof(dec_buf), &dec_len) == PTOK_OK);
+    assert(dec_len == 1U && dec_buf[0] == 'A');
+    ptok_vocab_free(v_bfs);
+
+    const char *two_stage_json =
+      "{"
+      "\"added_tokens\":["
+        "{\"id\":2,\"content\":\"HELLO\",\"special\":false,\"normalized\":true},"
+        "{\"id\":3,\"content\":\"hello\",\"special\":false,\"normalized\":false}"
+      "],"
+      "\"normalizer\":{\"type\":\"Lowercase\"},"
+      "\"pre_tokenizer\":{\"type\":\"Whitespace\"},"
+      "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"x\":1}}"
+      "}";
+    ptok_vocab_t *v_2st = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)two_stage_json, strlen(two_stage_json), &v_2st) == PTOK_OK);
+    uint8_t *st_img = NULL;
+    size_t st_img_len = 0U;
+    assert(ptok_vocab_save_image_mem(v_2st, &st_img, &st_img_len) == PTOK_OK);
+    ptok_vocab_t *v_2st_rel = NULL;
+    assert(ptok_vocab_from_image_borrowed(st_img, st_img_len, true, &v_2st_rel) == PTOK_OK);
+    assert(ptok_encode(v_2st_rel, (const uint8_t *)"HELLO", 5U, &allow_all, toks, 32U, &nt, NULL) == PTOK_OK);
+    assert(nt == 1U && toks[0] == 2U);
+    assert(ptok_encode(v_2st_rel, (const uint8_t *)"hello", 5U, &allow_all, toks, 32U, &nt, NULL) == PTOK_OK);
+    assert(nt == 1U && toks[0] == 3U);
+    ptok_vocab_free(v_2st_rel);
+    free(st_img);
+    ptok_vocab_free(v_2st);
+
+    const char *same_stage_dup_json =
+      "{"
+      "\"added_tokens\":["
+        "{\"id\":2,\"content\":\"HELLO\",\"special\":false,\"normalized\":true},"
+        "{\"id\":3,\"content\":\"hello\",\"special\":false,\"normalized\":true}"
+      "],"
+      "\"normalizer\":{\"type\":\"Lowercase\"},"
+      "\"pre_tokenizer\":{\"type\":\"Whitespace\"},"
+      "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"x\":1}}"
+      "}";
+    ptok_vocab_t *v_sdup = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)same_stage_dup_json, strlen(same_stage_dup_json), &v_sdup) ==
+           PTOK_ERR_CORRUPT_VOCAB);
   }
 }
 

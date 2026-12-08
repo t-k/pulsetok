@@ -19,7 +19,8 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import AbstractSet, Any, Collection, Literal, Mapping, Sequence
+from contextlib import contextmanager
+from typing import AbstractSet, Any, Collection, Iterator, Literal, Mapping, Sequence
 
 try:
     from . import _pulsetok_pyext as _cext  # type: ignore[attr-defined]
@@ -148,7 +149,10 @@ MODEL_TO_ENCODING: dict[str, str] = {
 
 _ENCODING_CACHE: dict[str, "Encoding"] = {}
 _CACHE_LOCK = threading.Lock()
+_HF_KEY_LOCKS: dict[str, threading.Lock] = {}
+_HF_KEY_LOCKS_GUARD = threading.Lock()
 _ZERO_BITSET_BYTES = bytes(_BITSET_BYTES)
+_MAX_HF_JSON_BYTES = 256 * 1024 * 1024  # 256 MiB (matches native PTOK_MAX_INPUT_BYTES)
 
 _R50K_PAT_STR = (
     r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}++| ?\p{N}++| ?[^\s\p{L}\p{N}]++|\s++$|\s+(?!\S)|\s"""
@@ -215,8 +219,10 @@ _GPT2_BYTE_TO_CHAR, _GPT2_CHAR_TO_BYTE = _build_gpt2_byte_unicode_tables()
 
 
 def _reset_locks_after_fork() -> None:
-    global _CACHE_LOCK
+    global _CACHE_LOCK, _HF_KEY_LOCKS, _HF_KEY_LOCKS_GUARD
     _CACHE_LOCK = threading.Lock()
+    _HF_KEY_LOCKS = {}
+    _HF_KEY_LOCKS_GUARD = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -251,21 +257,380 @@ def _atomic_save_ptok(core: Any, target: pathlib.Path) -> None:
     _atomic_write_bytes(target, core.to_ptok_bytes())
 
 
-def _verify_private_cache_dir(cand: pathlib.Path, *, strict_private: bool = False) -> bool:
+# Exact Microsoft `sddl.h` 2-letter file/standard/generic access mask table
+_SDDL_RIGHT_BITS: dict[str, int] = {
+    "CC": 0x00000001,  # FILE_READ_DATA / FILE_LIST_DIRECTORY
+    "DC": 0x00000002,  # FILE_WRITE_DATA / FILE_ADD_FILE
+    "LC": 0x00000004,  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    "SW": 0x00000008,  # FILE_READ_EA
+    "RP": 0x00000010,  # FILE_WRITE_EA
+    "WP": 0x00000020,  # FILE_EXECUTE / FILE_TRAVERSE
+    "DT": 0x00000040,  # FILE_DELETE_CHILD
+    "LO": 0x00000080,  # FILE_READ_ATTRIBUTES
+    "CR": 0x00000100,  # FILE_WRITE_ATTRIBUTES
+    "SD": 0x00010000,  # DELETE
+    "RC": 0x00020000,  # READ_CONTROL
+    "WD": 0x00040000,  # WRITE_DAC
+    "WO": 0x00080000,  # WRITE_OWNER
+    "SY": 0x00100000,  # SYNCHRONIZE
+    "GA": 0x10000000,  # GENERIC_ALL
+    "GX": 0x20000000,  # GENERIC_EXECUTE
+    "GW": 0x40000000,  # GENERIC_WRITE
+    "GR": 0x80000000,  # GENERIC_READ
+    "FA": 0x001F01FF,  # FILE_ALL_ACCESS
+    "FR": 0x00120089,  # FILE_GENERIC_READ
+    "FW": 0x00120116,  # FILE_GENERIC_WRITE
+    "FX": 0x001200A0,  # FILE_GENERIC_EXECUTE
+    "KA": 0x000F003F,
+    "KR": 0x00020019,
+    "KW": 0x00020006,
+    "KX": 0x00020019,
+}
+_WIN_TARGET_FORBIDDEN_MASK = (
+    0x0002
+    | 0x0004
+    | 0x0010
+    | 0x0040
+    | 0x0100
+    | 0x00010000
+    | 0x00040000
+    | 0x00080000
+    | 0x10000000
+    | 0x40000000
+)
+_WIN_ANCESTOR_HIJACK_MASK = (
+    0x0040 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+)
+_WIN_SYSTEM_TRUSTED_SIDS = frozenset(
+    {
+        "BA",  # Built-in Administrators
+        "SY",  # LocalSystem
+        "TI",  # TrustedInstaller
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    }
+)
+_SDDL_OWNER_DACL_RE = re.compile(r"^O:(.*?)(?:G:.*?)?D:([^()]*)(.*?)(?:S:.*)?$", re.DOTALL)
+_SDDL_ACE_RE = re.compile(r"\(([^()]*)\)")
+
+
+def _decode_sddl_rights_mask(rights: str) -> int | None:
+    s = rights.strip()
+    if not s:
+        return 0
+    if s.lower().startswith("0x"):
+        try:
+            return int(s, 16)
+        except ValueError:
+            return None
+    if len(s) % 2 != 0:
+        return None
+    mask = 0
+    for i in range(0, len(s), 2):
+        tok = s[i : i + 2].upper()
+        bit = _SDDL_RIGHT_BITS.get(tok)
+        if bit is None:
+            return None
+        mask |= bit
+    return mask
+
+
+def _verify_windows_sddl(sddl: str, user_sid: str, *, is_target: bool) -> bool:
+    """Validate Windows SDDL owner and DACL (`is_target=True` for cache dir, `False` for ancestors)."""
+    if not user_sid:
+        return False
+    m = _SDDL_OWNER_DACL_RE.match(sddl.strip())
+    if m is None:
+        return False
+    owner_sid, dacl_flags, aces_blob = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+    trusted_sids = _WIN_SYSTEM_TRUSTED_SIDS | {user_sid.upper()}
+    if owner_sid.upper() not in trusted_sids:
+        return False
+    if dacl_flags.upper() == "NO_ACCESS_CONTROL" or not aces_blob:
+        return False
+
+    pos = 0
+    saw_ace = False
+    while pos < len(aces_blob):
+        am = _SDDL_ACE_RE.match(aces_blob, pos)
+        if am is None:
+            return False
+        pos = am.end()
+        fields = am.group(1).split(";")
+        if len(fields) != 6:
+            return False
+        ace_type, ace_flags, rights_str, _obj_guid, _inh_guid, trustee = (
+            f.strip() for f in fields
+        )
+        saw_ace = True
+        if ace_type.upper() not in ("A", "OA"):
+            continue
+        trustee_up = trustee.upper()
+        if trustee_up in trusted_sids:
+            continue
+        flag_tokens = {
+            ace_flags[i : i + 2].upper()
+            for i in range(0, len(ace_flags) - (len(ace_flags) % 2), 2)
+        }
+        # Creator Owner (`CO`) with `IO` (inherit-only) does not grant third parties access to existing dir
+        if trustee_up == "CO" and "IO" in flag_tokens:
+            continue
+        if not is_target and "IO" in flag_tokens:
+            continue
+        rmask = _decode_sddl_rights_mask(rights_str)
+        if rmask is None:
+            return False
+        bad_bits = _WIN_TARGET_FORBIDDEN_MASK if is_target else _WIN_ANCESTOR_HIJACK_MASK
+        if (rmask & bad_bits) != 0:
+            return False
+    return saw_ace
+
+
+def _is_windows_reparse_point(st: os.stat_result, p: pathlib.Path) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    if (file_attrs & reparse_flag) != 0:
+        return True
+    is_junc = getattr(p, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _get_windows_current_user_sid() -> str | None:  # pragma: no cover - Windows runtime only
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.windll.advapi32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    TOKEN_QUERY = 0x0008
+    TokenUser = 1
+
+    class SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", wintypes.LPVOID), ("Attributes", wintypes.DWORD)]
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
+        return None
     try:
-        if cand.is_symlink():
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, TokenUser, None, 0, ctypes.byref(needed))
+        if needed.value == 0:
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token, TokenUser, buf, needed.value, ctypes.byref(needed)
+        ):
+            return None
+        sid_attr = ctypes.cast(buf, ctypes.POINTER(SID_AND_ATTRIBUTES)).contents
+        str_ptr = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid_attr.Sid, ctypes.byref(str_ptr)):
+            return None
+        try:
+            return str_ptr.value
+        finally:
+            kernel32.LocalFree(str_ptr)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _get_windows_path_sddl(p: pathlib.Path) -> str | None:  # pragma: no cover - Windows runtime only
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.windll.advapi32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    SE_FILE_OBJECT = 1
+    SEC_INFO = 0x00000001 | 0x00000004  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+    SDDL_REVISION_1 = 1
+
+    psd = wintypes.LPVOID()
+    rc = advapi32.GetNamedSecurityInfoW(
+        str(p), SE_FILE_OBJECT, SEC_INFO, None, None, None, None, ctypes.byref(psd)
+    )
+    if rc != 0 or not psd:
+        return None
+    try:
+        sddl_ptr = wintypes.LPWSTR()
+        if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            psd, SDDL_REVISION_1, SEC_INFO, ctypes.byref(sddl_ptr), None
+        ):
+            return None
+        try:
+            return sddl_ptr.value
+        finally:
+            kernel32.LocalFree(sddl_ptr)
+    finally:
+        kernel32.LocalFree(psd)
+
+
+def _harden_windows_new_dir_dacl(p: pathlib.Path, user_sid: str) -> None:  # pragma: no cover
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.windll.advapi32  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    sddl = f"D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})"
+    psd = wintypes.LPVOID()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(psd), None
+    ):
+        return
+    try:
+        dacl_present = wintypes.BOOL()
+        p_dacl = wintypes.LPVOID()
+        dacl_defaulted = wintypes.BOOL()
+        if advapi32.GetSecurityDescriptorDacl(
+            psd, ctypes.byref(dacl_present), ctypes.byref(p_dacl), ctypes.byref(dacl_defaulted)
+        ):
+            PROTECTED_DACL_SEC_INFO = 0x80000004  # DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+            advapi32.SetNamedSecurityInfoW(
+                str(p), 1, PROTECTED_DACL_SEC_INFO, None, None, p_dacl, None
+            )
+    finally:
+        kernel32.LocalFree(psd)
+
+
+def _is_trusted_cache_file(p: pathlib.Path) -> bool:
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
             return False
-        cand.mkdir(parents=True, exist_ok=True, mode=0o700)
-        st = os.lstat(cand)
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        if sys.platform == "win32":
+            if _is_windows_reparse_point(st, p):
+                return False
+        elif hasattr(os, "geteuid"):
+            if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def _verify_posix_ancestor_chain(cand_abs: pathlib.Path, *, strict_private: bool) -> bool:
+    euid = os.geteuid()
+    # 1. Inspect every lexical component top-down without following non-root symlinks
+    parts = cand_abs.parts
+    cur = pathlib.Path(parts[0])
+    for idx in range(1, len(parts) + 1):
+        cur = pathlib.Path(*parts[:idx])
+        is_leaf = idx == len(parts)
+        if not cur.exists() and not cur.is_symlink():
+            break
+        lst = os.lstat(cur)
+        if stat.S_ISLNK(lst.st_mode):
+            # Never allow leaf symlink or any non-root symlink (macOS `/tmp` -> `private/tmp` is root-owned)
+            if is_leaf or lst.st_uid != 0:
+                return False
+            continue
+        if not stat.S_ISDIR(lst.st_mode):
             return False
-        if hasattr(os, "geteuid"):
-            if st.st_uid != os.geteuid():
+        if is_leaf:
+            if lst.st_uid != euid:
                 return False
             bad_mask = 0o077 if strict_private else 0o022
-            if (st.st_mode & bad_mask) != 0:
+            if (lst.st_mode & bad_mask) != 0:
                 return False
-        fd, tmp_name = tempfile.mkstemp(dir=str(cand), prefix=".probe_")
+        else:
+            if lst.st_uid not in (euid, 0):
+                return False
+            if (lst.st_mode & 0o022) != 0 and (lst.st_mode & stat.S_ISVTX) == 0:
+                return False
+
+    # 2. Also verify the canonical resolved path top-down from `/` to `real_cand`
+    if cand_abs.exists() or cand_abs.is_symlink():
+        leaf_lst = os.lstat(cand_abs)
+        if stat.S_ISLNK(leaf_lst.st_mode) or not stat.S_ISDIR(leaf_lst.st_mode):
+            return False
+        real_cand = cand_abs.resolve(strict=True)
+        if not os.path.samestat(leaf_lst, os.lstat(real_cand)):
+            return False
+        rparts = real_cand.parts
+        for idx in range(1, len(rparts) + 1):
+            rcur = pathlib.Path(*rparts[:idx])
+            rlst = os.lstat(rcur)
+            if stat.S_ISLNK(rlst.st_mode) or not stat.S_ISDIR(rlst.st_mode):
+                return False
+            if idx == len(rparts):
+                if rlst.st_uid != euid:
+                    return False
+                bad_mask = 0o077 if strict_private else 0o022
+                if (rlst.st_mode & bad_mask) != 0:
+                    return False
+            else:
+                if rlst.st_uid not in (euid, 0):
+                    return False
+                if (rlst.st_mode & 0o022) != 0 and (rlst.st_mode & stat.S_ISVTX) == 0:
+                    return False
+    return True
+
+
+def _verify_private_cache_dir(cand: pathlib.Path, *, strict_private: bool = False) -> bool:
+    try:
+        cand_abs = pathlib.Path(os.path.abspath(cand))
+        if cand_abs.is_symlink():
+            return False
+
+        if sys.platform == "win32":  # pragma: no cover - Windows runtime path
+            raw_s = str(cand_abs)
+            if raw_s.startswith("\\\\") and not (
+                len(raw_s) >= 7 and raw_s.startswith("\\\\?\\") and raw_s[5:7] == ":\\"
+            ):
+                return False
+            user_sid = _get_windows_current_user_sid()
+            if not user_sid:
+                return False
+            parts = cand_abs.parts
+            if not parts:
+                return False
+            # Pre-validate existing ancestors before creating any directory
+            for idx in range(1, len(parts) + 1):
+                acur = pathlib.Path(*parts[:idx])
+                if not acur.exists() and not acur.is_symlink():
+                    break
+                ast = os.lstat(acur)
+                if not stat.S_ISDIR(ast.st_mode) or _is_windows_reparse_point(ast, acur):
+                    return False
+                sddl = _get_windows_path_sddl(acur)
+                if sddl is None or not _verify_windows_sddl(
+                    sddl, user_sid, is_target=(idx == len(parts))
+                ):
+                    return False
+            existed = cand_abs.exists()
+            cand_abs.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not existed:
+                _harden_windows_new_dir_dacl(cand_abs, user_sid)
+            for idx in range(1, len(parts) + 1):
+                acur = pathlib.Path(*parts[:idx])
+                ast = os.lstat(acur)
+                if not stat.S_ISDIR(ast.st_mode) or _is_windows_reparse_point(ast, acur):
+                    return False
+                sddl = _get_windows_path_sddl(acur)
+                if sddl is None or not _verify_windows_sddl(
+                    sddl, user_sid, is_target=(idx == len(parts))
+                ):
+                    return False
+        elif hasattr(os, "geteuid"):
+            # Pre-validate existing ancestors BEFORE `mkdir` so we never create dirs under untrusted parents
+            if not _verify_posix_ancestor_chain(cand_abs, strict_private=strict_private):
+                return False
+            cand_abs.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not _verify_posix_ancestor_chain(cand_abs, strict_private=strict_private):
+                return False
+        else:
+            cand_abs.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = os.lstat(cand_abs)
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return False
+
+        fd, tmp_name = tempfile.mkstemp(dir=str(cand_abs), prefix=".probe_")
         os.close(fd)
         os.unlink(tmp_name)
         return True
@@ -299,7 +664,10 @@ def _get_cache_dir() -> pathlib.Path:
     for cand, strict_private in candidates:
         if _verify_private_cache_dir(cand, strict_private=strict_private):
             return cand
-    return pathlib.Path(tempfile.mkdtemp(prefix="pulsetok-cache-"))
+    fallback = pathlib.Path(tempfile.mkdtemp(prefix="pulsetok-cache-"))
+    if _verify_private_cache_dir(fallback, strict_private=True):
+        return fallback
+    raise PermissionError("Unable to establish a private trusted cache directory")
 
 
 def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pathlib.Path) -> bytes:
@@ -801,7 +1169,7 @@ def get_encoding(encoding_name: str) -> Encoding:
 
     core = None
     try:
-        if ptok_cache_path.is_file() and not ptok_cache_path.is_symlink():
+        if _is_trusted_cache_file(ptok_cache_path):
             core = _cext.Encoder(str(ptok_cache_path), True, False)
     except (OSError, ValueError):
         core = None
@@ -811,7 +1179,8 @@ def get_encoding(encoding_name: str) -> Encoding:
         core = _cext.Encoder.from_tiktoken_mem(encoding_name, raw_bytes)
         try:
             _atomic_save_ptok(core, ptok_cache_path)
-            core = _cext.Encoder(str(ptok_cache_path), True, False)
+            if _is_trusted_cache_file(ptok_cache_path):
+                core = _cext.Encoder(str(ptok_cache_path), True, False)
         except (OSError, ValueError):
             pass
 
@@ -869,6 +1238,84 @@ class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@contextmanager
+def _acquire_hf_key_lock(lock_path: pathlib.Path, lock_key: str) -> Iterator[None]:
+    with _HF_KEY_LOCKS_GUARD:
+        tlock = _HF_KEY_LOCKS.setdefault(lock_key, threading.Lock())
+    with tlock:
+        lock_fd = -1
+        try:
+            open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            lock_fd = os.open(str(lock_path), open_flags, 0o600)
+            if sys.platform == "win32":  # pragma: no cover
+                import msvcrt
+
+                os.lseek(lock_fd, 0, os.SEEK_SET)
+                msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except OSError:
+            if lock_fd >= 0:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                lock_fd = -1
+        try:
+            yield
+        finally:
+            if lock_fd >= 0:
+                try:
+                    if sys.platform == "win32":  # pragma: no cover
+                        import msvcrt
+
+                        os.lseek(lock_fd, 0, os.SEEK_SET)
+                        msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
+def _read_bounded_http_body(resp: Any, max_bytes: int = _MAX_HF_JSON_BYTES) -> bytes:
+    cl_hdr = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+    if cl_hdr:
+        try:
+            if int(cl_hdr) > max_bytes:
+                raise ValueError(
+                    f"HuggingFace tokenizer.json Content-Length ({cl_hdr}) exceeds {max_bytes} bytes"
+                )
+        except ValueError as exc:
+            if "exceeds" in str(exc):
+                raise
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        no_size_arg = False
+        try:
+            piece = resp.read(1048576)
+        except TypeError:
+            piece = resp.read()
+            no_size_arg = True
+        if not piece:
+            break
+        total += len(piece)
+        if total > max_bytes:
+            raise ValueError(f"HuggingFace tokenizer.json exceeds {max_bytes} byte limit")
+        chunks.append(piece)
+        if no_size_arg:
+            break
+    return b"".join(chunks)
 
 
 def _validate_hf_repo_and_revision(identifier: str, revision: str) -> None:
@@ -955,11 +1402,13 @@ class Tokenizer:
         self._post_suffix_ids: list[int] = [int(x) for x in suf_ids]
         self._added_id_to_str: dict[int, str] = {}
         self._added_key_to_id: dict[str, int] = {}
+        self._added_raw_bytes_to_id: dict[bytes, int] = {}
         for match_bytes, tid, _is_spec, raw_key_bytes in _core.special_tokens_list():
             match_s = match_bytes.decode("utf-8", errors="surrogatepass")
             key_s = raw_key_bytes.decode("utf-8", errors="surrogatepass")
             itid = int(tid)
             self._added_key_to_id[key_s] = itid
+            self._added_raw_bytes_to_id[bytes(raw_key_bytes)] = itid
             if itid not in self._added_id_to_str:
                 self._added_id_to_str[itid] = match_s
 
@@ -986,14 +1435,15 @@ class Tokenizer:
             cache_dir = _get_cache_dir()
             ptok_path = cache_dir / f"hf_{digest}.v3r3.ptok"
             try:
-                if ptok_path.is_file() and not ptok_path.is_symlink():
+                if _is_trusted_cache_file(ptok_path):
                     return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem)
             except (OSError, ValueError):
                 pass
             core = _cext.Encoder.from_hf_json_str(raw.decode("utf-8"))
             try:
                 _atomic_save_ptok(core, ptok_path)
-                core = _cext.Encoder(str(ptok_path), True, False)
+                if _is_trusted_cache_file(ptok_path):
+                    core = _cext.Encoder(str(ptok_path), True, False)
             except (OSError, ValueError):
                 pass
             return cls(core, name=p.stem)
@@ -1039,10 +1489,11 @@ class Tokenizer:
 
         safe_key = hashlib.sha256(f"{identifier}@{revision}".encode("utf-8")).hexdigest()[:32]
         meta_path = refs_dir / f"{safe_key}.meta"
+        lock_path = refs_dir / f"{safe_key}.lock"
 
         def _read_cached_meta() -> tuple[pathlib.Path | None, str]:
             try:
-                if not meta_path.is_file() or meta_path.is_symlink():
+                if not _is_trusted_cache_file(meta_path):
                     return (None, "")
                 lines = meta_path.read_text(encoding="utf-8").splitlines()
                 if not lines or not _SHA256_HEX_RE.match(lines[0]):
@@ -1050,7 +1501,7 @@ class Tokenizer:
                 bsha = lines[0]
                 etag_val = lines[1].strip() if len(lines) > 1 else ""
                 bpath = blobs_dir / f"{bsha}.json"
-                if not bpath.is_file() or bpath.is_symlink():
+                if not _is_trusted_cache_file(bpath):
                     return (None, "")
                 if hashlib.sha256(bpath.read_bytes()).hexdigest() != bsha:
                     return (None, "")
@@ -1129,43 +1580,54 @@ class Tokenizer:
             )
 
         quoted_id = "/".join(urllib.parse.quote(part, safe="") for part in identifier.split("/"))
-        quoted_rev = "/".join(urllib.parse.quote(part, safe="") for part in revision.split("/"))
+        # Encode `revision` (including branch names containing `/`, e.g. `feature/tokenizer`) as a single segment
+        quoted_rev = urllib.parse.quote(revision, safe="")
         url = f"https://huggingface.co/{quoted_id}/resolve/{quoted_rev}/tokenizer.json"
-        headers: dict[str, str] = {"User-Agent": f"pulsetok/{__version__}"}
-        tok = (
-            auth_token
-            or os.environ.get("HF_TOKEN")
-            or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-        )
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-        if not is_immutable_commit and cached_blob is not None and prev_etag:
-            headers["If-None-Match"] = prev_etag
 
-        opener = urllib.request.build_opener(_SafeHFRedirectHandler())
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with opener.open(req, timeout=30) as resp:
-                data = resp.read()
-                new_etag = (
-                    resp.headers.get("ETag") or resp.headers.get("X-Repo-Commit") or ""
-                ).replace("\r", "").replace("\n", "")
-            blob_sha = hashlib.sha256(data).hexdigest()
-            blob_path = blobs_dir / f"{blob_sha}.json"
-            _atomic_write_bytes(blob_path, data)
-            _atomic_write_bytes(meta_path, f"{blob_sha}\n{new_etag}\n".encode("utf-8"))
-            return _load_named(blob_path)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 304 and cached_blob is not None:
+        with _acquire_hf_key_lock(lock_path, f"{cdir}:{safe_key}"):
+            cached_blob, prev_etag = _read_cached_meta()
+            if is_immutable_commit and cached_blob is not None:
                 return _load_named(cached_blob)
-            raise
-        except urllib.error.URLError:
-            if cached_blob is not None:
-                return _load_named(cached_blob)
-            local_snap = _find_local_hf_hub_snapshot()
-            if local_snap is not None:
-                return _load_named(local_snap)
-            raise
+
+            headers: dict[str, str] = {"User-Agent": f"pulsetok/{__version__}"}
+            tok = (
+                auth_token
+                or os.environ.get("HF_TOKEN")
+                or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+            )
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+            if not is_immutable_commit and cached_blob is not None and prev_etag:
+                headers["If-None-Match"] = prev_etag
+
+            opener = urllib.request.build_opener(_SafeHFRedirectHandler())
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    data = _read_bounded_http_body(resp, _MAX_HF_JSON_BYTES)
+                    new_etag = (
+                        resp.headers.get("ETag") or resp.headers.get("X-Repo-Commit") or ""
+                    ).replace("\r", "").replace("\n", "")
+                # Parse & validate BEFORE publishing `blob_path` or `meta_path` so an invalid HTTP 200
+                # body never overwrites a previously valid cached tokenizer reference.
+                parsed_inst = cls.from_buffer(data)
+                parsed_inst._enc.name = identifier
+                blob_sha = hashlib.sha256(data).hexdigest()
+                blob_path = blobs_dir / f"{blob_sha}.json"
+                _atomic_write_bytes(blob_path, data)
+                _atomic_write_bytes(meta_path, f"{blob_sha}\n{new_etag}\n".encode("utf-8"))
+                return parsed_inst
+            except urllib.error.HTTPError as exc:
+                if exc.code == 304 and cached_blob is not None:
+                    return _load_named(cached_blob)
+                raise
+            except urllib.error.URLError:
+                if cached_blob is not None:
+                    return _load_named(cached_blob)
+                local_snap = _find_local_hf_hub_snapshot()
+                if local_snap is not None:
+                    return _load_named(local_snap)
+                raise
 
     def as_tiktoken(self) -> Encoding:
         return self._enc
@@ -1264,7 +1726,11 @@ class Tokenizer:
             res = self._core.lookup_mergeable_token(token)
             return None if res is None else int(res)
         if isinstance(token, (bytes, bytearray, memoryview)):
-            res = self._core.lookup_mergeable_token(bytes(token))
+            raw_b = bytes(token)
+            added_b_hit = self._added_raw_bytes_to_id.get(raw_b)
+            if added_b_hit is not None:
+                return added_b_hit
+            res = self._core.lookup_mergeable_token(raw_b)
             return None if res is None else int(res)
         raise TypeError("token_to_id expects str or bytes")
 

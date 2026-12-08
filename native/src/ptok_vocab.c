@@ -1053,8 +1053,17 @@ ptok_status_t ptok_vocab_from_image_borrowed(
     for (uint32_t s = 0U; s < n_specials; s++) {
       uint32_t tid = specials[s].token_id;
       if (id_kind[tid] == 0U) {
-        if ((ver < 3U || !is_byte_level) &&
-            (id_table[tid].off != specials[s].off || id_table[tid].len != specials[s].len)) {
+        bool sp_id_ok = (ver >= 3U && is_byte_level) ||
+                        (id_table[tid].off == specials[s].off && id_table[tid].len == specials[s].len);
+        if (!sp_id_ok && ver >= 2U && decode_byte_fallback && specials[s].len == 6U) {
+          uint8_t fb_val = 0U;
+          if (PtokWire_parse_hex_byte_token((uint8_t *)(blob + specials[s].off), 6U, &fb_val) &&
+              id_table[tid].off != PTOK_RANK_NONE && id_table[tid].len == 1U &&
+              blob[id_table[tid].off] == fb_val) {
+            sp_id_ok = true;
+          }
+        }
+        if (!sp_id_ok) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
@@ -1063,7 +1072,8 @@ ptok_status_t ptok_vocab_from_image_borrowed(
         return PTOK_ERR_CORRUPT_VOCAB;
       }
       for (uint32_t s2 = 0U; s2 < s; s2++) {
-        if (specials[s].len == specials[s2].len &&
+        bool same_stage = ((specials[s].pad[0] == 2U) == (specials[s2].pad[0] == 2U));
+        if (same_stage && specials[s].len == specials[s2].len &&
             memcmp(blob + specials[s].off, blob + specials[s2].off, (size_t)specials[s].len) == 0) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
@@ -1699,9 +1709,12 @@ ptok_status_t ptok_vocab_build_from_desc(
     uint32_t tid = desc->specials[s].token_id;
     uint32_t soff = desc->specials[s].off;
     uint32_t slen = desc->specials[s].len;
+    uint8_t k_cur = (ver == 3U && desc->has_nonspecial_added) ? desc->specials[s].added_kind : 0U;
     bool alias_prev = false;
     for (size_t prev = 0U; prev < s; prev++) {
-      if (desc->specials[prev].len == slen &&
+      uint8_t k_prev = (ver == 3U && desc->has_nonspecial_added) ? desc->specials[prev].added_kind : 0U;
+      bool same_stage = ((k_cur == 2U) == (k_prev == 2U));
+      if (same_stage && desc->specials[prev].len == slen &&
           memcmp(blob_out + desc->specials[prev].off, blob_out + soff, (size_t)slen) == 0) {
         free(img);
         return PTOK_ERR_CORRUPT_VOCAB;
@@ -2830,8 +2843,9 @@ ptok_status_t ptok_decode_text(
     if (off == PTOK_RANK_NONE) {
       return PTOK_ERR_INVALID_TOKEN_ID;
     }
-    bool is_bf = (check_bf && tlen == 1U && vocab->byte_to_rank != NULL &&
-                  vocab->byte_to_rank[blob[off]] == tid);
+    bool is_bf = (check_bf && tlen == 1U &&
+                  ((vocab->byte_to_rank != NULL && vocab->byte_to_rank[blob[off]] == tid) ||
+                   blob[off] >= 0x80U));
     bool strip_this = strip_tok0 && (logical_idx == 0U);
 
     if (!is_bf) {

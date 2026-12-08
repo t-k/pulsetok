@@ -1696,7 +1696,29 @@ def verify_phase4_hf_and_dropin_oracle() -> int:
         old_hf_cache = os.environ.get("HF_HUB_CACHE")
         old_build_opener = _ureq.build_opener
         os.environ["HF_HUB_CACHE"] = str(fake_hf_hub)
-        _ureq.build_opener = lambda *_h: _FakeOpener()  # type: ignore[assignment]
+        seen_urls: list[str] = []
+        next_bad_body: bytes | None = None
+        next_oversize_cl: str | None = None
+
+        class _FakeOpenerR3:
+            def open(self, req: _ureq.Request, timeout: int = 30) -> _FakeResp:
+                nonlocal http_calls
+                _ = timeout
+                http_calls += 1
+                seen_urls.append(req.full_url)
+                inm = req.get_header("If-none-match")
+                seen_if_none_match.append(inm)
+                if next_oversize_cl is not None:
+                    r = _FakeResp(b"{}", '"etag-big"')
+                    r.headers["Content-Length"] = next_oversize_cl
+                    return r
+                if next_bad_body is not None:
+                    return _FakeResp(next_bad_body, '"etag-corrupt"')
+                if inm == '"etag-v2"':
+                    raise _uerr.HTTPError(req.full_url, 304, "Not Modified", email.message.Message(), io.BytesIO(b""))
+                return _FakeResp(v2_tok.to_str().encode("utf-8"), '"etag-v2"')
+
+        _ureq.build_opener = lambda *_h: _FakeOpenerR3()  # type: ignore[assignment]
         try:
             # Offline before online fetch -> falls back to local HF_HUB_CACHE (`v1_tok`)
             t_off1 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv, local_files_only=True)
@@ -1710,16 +1732,136 @@ def verify_phase4_hf_and_dropin_oracle() -> int:
             t_on2 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv)
             assert t_on2.token_to_id("fresh") == 2 and http_calls == 2 and seen_if_none_match[-1] == '"etag-v2"'
 
-            #Immutable 40-hex commit SHA -> hits local `snapshots/<sha>` with ZERO HTTP calls!
+            # Invalid HTTP 200 body MUST NOT overwrite the good cached `.meta` reference!
+            next_bad_body = b"<html>502 Bad Gateway disguised as 200</html>"
+            try:
+                pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv)
+                raise AssertionError("Expected ValueError on corrupt HTTP 200 tokenizer.json")
+            except ValueError:
+                pass
+            finally:
+                next_bad_body = None
+
+            # Oversized Content-Length (> 256 MiB) MUST raise ValueError before writing cache!
+            next_oversize_cl = str(300 * 1024 * 1024)
+            try:
+                pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv)
+                raise AssertionError("Expected ValueError on >256 MiB Content-Length")
+            except ValueError:
+                pass
+            finally:
+                next_oversize_cl = None
+
+            # Subsequent 304 and offline `local_files_only=True` still return last valid `v2_tok`!
+            t_on3 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv)
+            assert t_on3.token_to_id("fresh") == 2 and seen_if_none_match[-1] == '"etag-v2"'
+            t_off2 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv, local_files_only=True)
+            assert t_off2.token_to_id("fresh") == 2
+
+            # Revision containing `/` (`feature/tokenizer`) MUST encode as single URL segment `feature%2Ftokenizer`
+            t_slash = pt.Tokenizer.from_pretrained("org/demo", revision="feature/tokenizer", cache_dir=hub_priv)
+            assert t_slash.token_to_id("fresh") == 2
+            assert seen_urls[-1] == "https://huggingface.co/org/demo/resolve/feature%2Ftokenizer/tokenizer.json"
+
+            # Immutable 40-hex commit SHA -> hits local `snapshots/<sha>` with ZERO extra HTTP calls!
+            calls_before_imm = http_calls
             t_imm = pt.Tokenizer.from_pretrained("org/demo", revision=stale_sha, cache_dir=hub_priv)
-            assert t_imm.token_to_id("old") == 1 and t_imm.token_to_id("fresh") is None and http_calls == 2
-            checks += 4
+            assert t_imm.token_to_id("old") == 1 and t_imm.token_to_id("fresh") is None and http_calls == calls_before_imm
+            checks += 8
         finally:
             _ureq.build_opener = old_build_opener  # type: ignore[assignment]
             if old_hf_cache is None:
                 os.environ.pop("HF_HUB_CACHE", None)
             else:
                 os.environ["HF_HUB_CACHE"] = old_hf_cache
+
+        # (f) Round-3 additions:
+        #     - Non-sticky `0o777` parent directory with `0o700` leaf child rejected on POSIX
+        #     - Windows SDDL & `FILE_ATTRIBUTE_REPARSE_POINT` unit verification
+        #     - Shared `<0x41>` ByteFallback ID in BPE & Unigram + 2-stage AddedTokens + `token_to_id(b"[CLS]")`
+        if hasattr(os, "geteuid"):
+            untrusted_parent = td_p / "writable_nonsticky_parent"
+            untrusted_parent.mkdir(mode=0o700)
+            priv_leaf = untrusted_parent / "priv_leaf"
+            priv_leaf.mkdir(mode=0o700)
+            os.chmod(untrusted_parent, 0o777)  # non-sticky writable parent allows rename/swap!
+            try:
+                pt.Tokenizer.from_pretrained("org/model", cache_dir=priv_leaf, local_files_only=True)
+                raise AssertionError("Expected PermissionError for 0o700 cache dir inside non-sticky 0o777 parent")
+            except PermissionError:
+                pass
+            checks += 1
+
+        my_sid = "S-1-5-21-1111-2222-3333-1001"
+        ti_sid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+        # Standard Windows `C:\` root SDDL (TrustedInstaller owner; Authenticated Users has `LC` on root + `OICIIO` inherit-only)
+        win_c_root = f"O:{ti_sid}D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)(A;OICIIO;SDGXGWGR;;;AU)(A;;LC;;;AU)"
+        win_local_app = f"O:{my_sid}D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{my_sid})"
+        win_shared_users_mod = f"O:{my_sid}D:PAI(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)(A;OICI;FA;;;{my_sid})"
+        win_everyone_full = "O:WDD:PAI(A;OICI;FA;;;WD)"
+        win_foreign_owner = "O:S-1-5-21-9999-1002D:PAI(A;OICI;FA;;;SY)"
+        assert pt._verify_windows_sddl(win_c_root, my_sid, is_target=False) is True
+        assert pt._verify_windows_sddl(win_c_root, my_sid, is_target=True) is False  # `LC` (`AD`) forbidden on target!
+        assert pt._verify_windows_sddl(win_local_app, my_sid, is_target=True) is True
+        assert pt._verify_windows_sddl(win_local_app, my_sid, is_target=False) is True
+        assert pt._verify_windows_sddl(win_shared_users_mod, my_sid, is_target=True) is False
+        assert pt._verify_windows_sddl(win_shared_users_mod, my_sid, is_target=False) is False
+        assert pt._verify_windows_sddl(win_everyone_full, my_sid, is_target=False) is False
+        assert pt._verify_windows_sddl(win_foreign_owner, my_sid, is_target=True) is False
+        assert pt._verify_windows_sddl("O:SYD:NO_ACCESS_CONTROL", my_sid, is_target=True) is False
+
+        class _FakeReparseStat:
+            st_mode = 0o040700
+            st_file_attributes = 0x410  # FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT
+
+        assert pt._is_windows_reparse_point(_FakeReparseStat(), td_p) is True  # type: ignore[arg-type]
+        checks += 10
+
+        # Shared `<0x41>` ByteFallback ID in BPE & Unigram + 2-stage AddedToken + `token_to_id(bytes)`
+        hf_bfs = HFTokenizer(
+            models.BPE(
+                vocab={"<unk>": 0, "<0x41>": 1, "b": 2},
+                merges=[],
+                unk_token="<unk>",
+                byte_fallback=True,
+            )
+        )
+        hf_bfs.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_bfs.decoder = decoders.ByteFallback()
+        hf_bfs.add_tokens([AddedToken("<0x41>", special=False)])
+        hf_bfs_r = HFTokenizer.from_str(hf_bfs.to_str())
+        pt_bfs = pt.Tokenizer.from_str(hf_bfs.to_str())
+        assert pt_bfs.encode("A b") == hf_bfs_r.encode("A b", add_special_tokens=False).ids == [1, 2]
+        assert pt_bfs.decode([1, 2]) == hf_bfs_r.decode([1, 2], skip_special_tokens=False)
+        assert pt_bfs.token_to_id(b"<0x41>") == 1
+
+        hf_ubfs = HFTokenizer(
+            models.Unigram([("<unk>", 0.0), ("<0x41>", -1.0), ("b", -1.0)], unk_id=0, byte_fallback=True)
+        )
+        hf_ubfs.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_ubfs.decoder = decoders.ByteFallback()
+        hf_ubfs.add_tokens([AddedToken("<0x41>", special=False)])
+        hf_ubfs_r = HFTokenizer.from_str(hf_ubfs.to_str())
+        pt_ubfs = pt.Tokenizer.from_str(hf_ubfs.to_str())
+        assert pt_ubfs.encode("A") == hf_ubfs_r.encode("A", add_special_tokens=False).ids == [1]
+        assert pt_ubfs.decode([1]) == hf_ubfs_r.decode([1], skip_special_tokens=False) == "A"
+
+        hf_2st = HFTokenizer(models.WordPiece(vocab={"[UNK]": 0, "x": 1}, unk_token="[UNK]"))
+        hf_2st.normalizer = normalizers.Lowercase()
+        hf_2st.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_2st.add_tokens(
+            [
+                AddedToken("HELLO", special=False, normalized=True),
+                AddedToken("hello", special=False, normalized=False),
+            ]
+        )
+        hf_2st.add_special_tokens([AddedToken("[CLS]", special=True)])
+        hf_2st_r = HFTokenizer.from_str(hf_2st.to_str())
+        pt_2st = pt.Tokenizer.from_str(hf_2st.to_str())
+        assert pt_2st.encode("HELLO hello") == hf_2st_r.encode("HELLO hello", add_special_tokens=False).ids == [2, 3]
+        assert pt_2st.token_to_id("HELLO") == 2 and pt_2st.token_to_id("hello") == 3
+        assert pt_2st.token_to_id(b"[CLS]") == 4 and pt_2st.token_to_id("[CLS]") == 4
+        checks += 8
 
     print(f"[diff-oracle] Phase 4 HF (WordPiece/CLIP/NFC-NFKD/AddedToken) & drop-in tiktoken: {checks} checks passed (0 divergences)")
     return checks

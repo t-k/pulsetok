@@ -573,11 +573,16 @@ static PyObject *PyPulsetok_save_ptok(PyPulsetokObject *self, PyObject *arg) {
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
     return NULL;
   }
+  if (enter_py_call(self) < 0) {
+    return NULL;
+  }
   const char *out_path = PyUnicode_AsUTF8(arg);
   if (out_path == NULL) {
+    leave_py_call(self);
     return NULL;
   }
   ptok_status_t st = ptok_vocab_save_image_file(self->vocab, out_path);
+  leave_py_call(self);
   if (st != PTOK_OK) {
     PyErr_Format(PyExc_OSError, "ptok_vocab_save_image_file failed (status=%d)", (int)st);
     return NULL;
@@ -591,18 +596,24 @@ static PyObject *PyPulsetok_to_ptok_bytes(PyPulsetokObject *self, PyObject *Py_U
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
     return NULL;
   }
+  if (enter_py_call(self) < 0) {
+    return NULL;
+  }
   uint8_t *img = NULL;
   size_t img_len = 0U;
   ptok_status_t st = ptok_vocab_save_image_mem(self->vocab, &img, &img_len);
   if (st == PTOK_ERR_OOM) {
+    leave_py_call(self);
     return PyErr_NoMemory();
   }
   if (st != PTOK_OK) {
+    leave_py_call(self);
     PyErr_Format(PyExc_RuntimeError, "ptok_vocab_save_image_mem failed (status=%d)", (int)st);
     return NULL;
   }
   PyObject *res = PyBytes_FromStringAndSize((const char *)img, (Py_ssize_t)img_len);
   free(img);
+  leave_py_call(self);
   return res;
 }
 
@@ -1416,12 +1427,16 @@ static PyObject *PyPulsetok_encode_single_token(PyPulsetokObject *self, PyObject
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
     return NULL;
   }
+  if (enter_py_call(self) < 0) {
+    return NULL;
+  }
   const uint8_t *ptr = NULL;
   size_t len = 0U;
   if (PyUnicode_Check(arg)) {
     Py_ssize_t slen = 0;
     const char *sp = PyUnicode_AsUTF8AndSize(arg, &slen);
     if (sp == NULL) {
+      leave_py_call(self);
       return NULL;
     }
     ptr = (const uint8_t *)sp;
@@ -1430,12 +1445,14 @@ static PyObject *PyPulsetok_encode_single_token(PyPulsetokObject *self, PyObject
     ptr = (const uint8_t *)PyBytes_AS_STRING(arg);
     len = (size_t)PyBytes_GET_SIZE(arg);
   } else {
+    leave_py_call(self);
     PyErr_SetString(PyExc_TypeError, "encode_single_token expects str or bytes");
     return NULL;
   }
 
   uint32_t tid = 0U;
   ptok_status_t st = ptok_encode_single_token(self->vocab, ptr, len, &tid);
+  leave_py_call(self);
   if (st != PTOK_OK) {
     PyErr_SetObject(PyExc_KeyError, arg);
     return NULL;
@@ -1449,12 +1466,16 @@ static PyObject *PyPulsetok_lookup_mergeable_token(PyPulsetokObject *self, PyObj
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
     return NULL;
   }
+  if (enter_py_call(self) < 0) {
+    return NULL;
+  }
   const uint8_t *ptr = NULL;
   size_t len = 0U;
   if (PyUnicode_Check(arg)) {
     Py_ssize_t slen = 0;
     const char *sp = PyUnicode_AsUTF8AndSize(arg, &slen);
     if (sp == NULL) {
+      leave_py_call(self);
       return NULL;
     }
     ptr = (const uint8_t *)sp;
@@ -1463,11 +1484,14 @@ static PyObject *PyPulsetok_lookup_mergeable_token(PyPulsetokObject *self, PyObj
     ptr = (const uint8_t *)PyBytes_AS_STRING(arg);
     len = (size_t)PyBytes_GET_SIZE(arg);
   } else {
+    leave_py_call(self);
     PyErr_SetString(PyExc_TypeError, "lookup_mergeable_token expects str or bytes");
     return NULL;
   }
   uint32_t tid = 0U;
-  if (ptok_encode_mergeable_token(self->vocab, ptr, len, &tid) != PTOK_OK) {
+  ptok_status_t st = ptok_encode_mergeable_token(self->vocab, ptr, len, &tid);
+  leave_py_call(self);
+  if (st != PTOK_OK) {
     Py_RETURN_NONE;
   }
   return PyLong_FromUnsignedLong((unsigned long)tid);
@@ -1578,10 +1602,14 @@ static PyObject *PyPulsetok_token_byte_values(PyPulsetokObject *self, PyObject *
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
     return NULL;
   }
+  if (enter_py_call(self) < 0) {
+    return NULL;
+  }
   uint32_t max_id = ptok_vocab_max_token_id(self->vocab);
   size_t n_specs = ptok_vocab_special_count(self->vocab);
   uint8_t *is_spec = (uint8_t *)calloc((size_t)max_id + 1U, 1U);
   if (is_spec == NULL) {
+    leave_py_call(self);
     return PyErr_NoMemory();
   }
   for (size_t s = 0U; s < n_specs; s++) {
@@ -1595,6 +1623,7 @@ static PyObject *PyPulsetok_token_byte_values(PyPulsetokObject *self, PyObject *
   PyObject *out = PyList_New(0);
   if (out == NULL) {
     free(is_spec);
+    leave_py_call(self);
     return NULL;
   }
   for (uint32_t tid = 0U; tid <= max_id; tid++) {
@@ -1608,6 +1637,7 @@ static PyObject *PyPulsetok_token_byte_values(PyPulsetokObject *self, PyObject *
       if (bobj == NULL) {
         free(is_spec);
         Py_DECREF(out);
+        leave_py_call(self);
         return NULL;
       }
       int rc = PyList_Append(out, bobj);
@@ -1615,11 +1645,13 @@ static PyObject *PyPulsetok_token_byte_values(PyPulsetokObject *self, PyObject *
       if (rc < 0) {
         free(is_spec);
         Py_DECREF(out);
+        leave_py_call(self);
         return NULL;
       }
     }
   }
   free(is_spec);
+  leave_py_call(self);
   return out;
 }
 
@@ -1629,9 +1661,13 @@ static PyObject *PyPulsetok_special_tokens_list(PyPulsetokObject *self, PyObject
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
     return NULL;
   }
+  if (enter_py_call(self) < 0) {
+    return NULL;
+  }
   size_t n = ptok_vocab_special_count(self->vocab);
   PyObject *out = PyList_New((Py_ssize_t)n);
   if (out == NULL) {
+    leave_py_call(self);
     return NULL;
   }
   for (size_t i = 0U; i < n; i++) {
@@ -1644,6 +1680,7 @@ static PyObject *PyPulsetok_special_tokens_list(PyPulsetokObject *self, PyObject
     if (ptok_vocab_special_info(self->vocab, i, &bptr, &blen, &tid, &is_spec) != PTOK_OK ||
         ptok_vocab_special_raw_key(self->vocab, i, &rptr, &rlen) != PTOK_OK) {
       Py_DECREF(out);
+      leave_py_call(self);
       PyErr_SetString(PyExc_RuntimeError, "ptok_vocab_special_info failed");
       return NULL;
     }
@@ -1655,10 +1692,12 @@ static PyObject *PyPulsetok_special_tokens_list(PyPulsetokObject *self, PyObject
       (const char *)rptr, (Py_ssize_t)rlen);
     if (tup == NULL) {
       Py_DECREF(out);
+      leave_py_call(self);
       return NULL;
     }
     PyList_SET_ITEM(out, (Py_ssize_t)i, tup);
   }
+  leave_py_call(self);
   return out;
 }
 
@@ -1714,8 +1753,12 @@ static PyObject *PyPulsetok_is_byte_level(PyPulsetokObject *self, PyObject *Py_U
 }
 
 static PyObject *PyPulsetok_post_processor_info(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
+  sync_py_encoder_after_fork(self);
   if (self->vocab == NULL) {
     PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
+    return NULL;
+  }
+  if (enter_py_call(self) < 0) {
     return NULL;
   }
   bool unsupported = false;
@@ -1725,17 +1768,20 @@ static PyObject *PyPulsetok_post_processor_info(PyPulsetokObject *self, PyObject
   size_t n_suf = 0U;
   if (ptok_vocab_post_processor(
         self->vocab, &unsupported, &pre_ids, &n_pre, &suf_ids, &n_suf) != PTOK_OK) {
+    leave_py_call(self);
     PyErr_SetString(PyExc_RuntimeError, "ptok_vocab_post_processor failed");
     return NULL;
   }
   PyObject *pre_tup = PyTuple_New((Py_ssize_t)n_pre);
   if (pre_tup == NULL) {
+    leave_py_call(self);
     return NULL;
   }
   for (size_t i = 0U; i < n_pre; i++) {
     PyObject *v = PyLong_FromUnsignedLong((unsigned long)pre_ids[i]);
     if (v == NULL) {
       Py_DECREF(pre_tup);
+      leave_py_call(self);
       return NULL;
     }
     PyTuple_SET_ITEM(pre_tup, (Py_ssize_t)i, v);
@@ -1743,6 +1789,7 @@ static PyObject *PyPulsetok_post_processor_info(PyPulsetokObject *self, PyObject
   PyObject *suf_tup = PyTuple_New((Py_ssize_t)n_suf);
   if (suf_tup == NULL) {
     Py_DECREF(pre_tup);
+    leave_py_call(self);
     return NULL;
   }
   for (size_t i = 0U; i < n_suf; i++) {
@@ -1750,6 +1797,7 @@ static PyObject *PyPulsetok_post_processor_info(PyPulsetokObject *self, PyObject
     if (v == NULL) {
       Py_DECREF(pre_tup);
       Py_DECREF(suf_tup);
+      leave_py_call(self);
       return NULL;
     }
     PyTuple_SET_ITEM(suf_tup, (Py_ssize_t)i, v);
@@ -1760,6 +1808,7 @@ static PyObject *PyPulsetok_post_processor_info(PyPulsetokObject *self, PyObject
   Py_DECREF(unsup_obj);
   Py_DECREF(pre_tup);
   Py_DECREF(suf_tup);
+  leave_py_call(self);
   return ret;
 }
 

@@ -589,6 +589,11 @@ static void test_pretok_profiles_and_simd_boundaries(void) {
   assert(ptok_pretok_next_piece(PTOK_PROFILE_O200K, o200k_long_s, 4U, 0U, &valid) == 4U);
 
   /* Profile differences */
+  for (unsigned value = 0U; value <= UINT8_MAX; ++value) {
+    const uint8_t byte = (uint8_t)value;
+    assert(ptok_pretok_next_piece(PTOK_PROFILE_CL100K, &byte, 1U, 0U, &valid) == 1U);
+    assert(valid == (value < 128U));
+  }
   assert(ptok_pretok_next_piece(PTOK_PROFILE_CL100K, (const uint8_t *)"'start", 6U, 0U, &valid) == 2U && valid);
   assert(ptok_pretok_next_piece(PTOK_PROFILE_O200K, (const uint8_t *)"'start", 6U, 0U, &valid) == 6U && valid);
   assert(ptok_pretok_next_piece(PTOK_PROFILE_R50K, (const uint8_t *)"12345", 5U, 0U, &valid) == 5U);

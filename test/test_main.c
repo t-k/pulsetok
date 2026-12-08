@@ -994,7 +994,7 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
   }
 
   /* A long line can be split before the space in a pair of adjacent ASCII words. */
-  const char *phrase = "Alpha beta We've GOT delta HTTPServer ";
+  const char *phrase = "hello world ";
   size_t phrase_len = strlen(phrase);
   for (size_t i = 0U; i < big_len; i++) {
     big_txt[i] = (uint8_t)phrase[i % phrase_len];

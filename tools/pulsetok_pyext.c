@@ -44,6 +44,7 @@ typedef struct {
   int par_enc_busy;
   uint64_t par_owner_uid;
   int par_clear_pending;
+  uint8_t *owned_image; /* Image copy that `vocab` borrows (from `from_ptok_bytes`), or NULL */
 } PyPulsetokObject;
 
 /* Monotonic 64-bit per-thread UID (never recycled across thread exit or glibc `__reclaim_stacks` after `fork()`) */
@@ -296,6 +297,7 @@ static void PyPulsetok_dealloc(PyPulsetokObject *self) {
   ptok_encoder_free(self->par_enc);
   ptok_encoder_free(self->enc);
   ptok_vocab_free(self->vocab);
+  free(self->owned_image);
   Py_TYPE(self)->tp_free((PyObject *)self);
 }
 
@@ -366,9 +368,11 @@ static int PyPulsetok_init(PyPulsetokObject *self, PyObject *args, PyObject *kwd
   ptok_encoder_free(self->par_enc);
   ptok_encoder_free(self->enc);
   ptok_vocab_free(self->vocab);
+  free(self->owned_image);
   self->par_enc = NULL;
   self->enc = NULL;
   self->vocab = NULL;
+  self->owned_image = NULL;
   self->enc_clear_pending = 0;
   self->par_clear_pending = 0;
 
@@ -387,6 +391,46 @@ static int PyPulsetok_init(PyPulsetokObject *self, PyObject *args, PyObject *kwd
     return -1;
   }
   return 0;
+}
+
+static PyObject *PyPulsetok_from_ptok_bytes(PyTypeObject *type, PyObject *arg) {
+  Py_buffer view;
+  if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) != 0) {
+    return NULL;
+  }
+  if (view.len <= 0) {
+    PyBuffer_Release(&view);
+    PyErr_SetString(PyExc_ValueError, "empty PTOK image");
+    return NULL;
+  }
+  /* The vocabulary borrows the image, so keep an aligned copy for the object's lifetime. */
+  uint8_t *copy = (uint8_t *)malloc((size_t)view.len);
+  if (copy == NULL) {
+    PyBuffer_Release(&view);
+    return PyErr_NoMemory();
+  }
+  memcpy(copy, view.buf, (size_t)view.len);
+  size_t len = (size_t)view.len;
+  PyBuffer_Release(&view);
+  PyPulsetokObject *obj = (PyPulsetokObject *)type->tp_alloc(type, 0);
+  if (obj == NULL) {
+    free(copy);
+    return NULL;
+  }
+  obj->owner_pid = ptok_getpid();
+  obj->owned_image = copy;
+  ptok_status_t st = ptok_vocab_from_image_borrowed(copy, len, true, &obj->vocab);
+  if (st != PTOK_OK) {
+    Py_DECREF(obj);
+    PyErr_Format(PyExc_ValueError, "pulsetok vocab load failed (status=%d)", (int)st);
+    return NULL;
+  }
+  st = ptok_encoder_create(obj->vocab, &obj->enc);
+  if (st != PTOK_OK) {
+    Py_DECREF(obj);
+    return PyErr_NoMemory();
+  }
+  return (PyObject *)obj;
 }
 
 static PyObject *PyPulsetok_from_hf_json_str(PyTypeObject *type, PyObject *arg) {
@@ -1973,6 +2017,7 @@ static PyMethodDef PyPulsetok_methods[] = {
   {"from_hf_json_str", (PyCFunction)PyPulsetok_from_hf_json_str, METH_O | METH_CLASS, "Load Encoder from HuggingFace tokenizer.json string."},
   {"from_tiktoken_file", (PyCFunction)PyPulsetok_from_tiktoken_file, METH_VARARGS | METH_CLASS, "Load Encoder from .tiktoken file and preset."},
   {"from_tiktoken_mem", (PyCFunction)PyPulsetok_from_tiktoken_mem, METH_VARARGS | METH_CLASS, "Load Encoder from .tiktoken bytes and preset."},
+  {"from_ptok_bytes", (PyCFunction)PyPulsetok_from_ptok_bytes, METH_O | METH_CLASS, "Load Encoder from an in-memory PTOK image (copied)."},
   {"save_ptok", (PyCFunction)PyPulsetok_save_ptok, METH_O, "Serialize compiled PTOK binary image to disk."},
   {"to_ptok_bytes", (PyCFunction)PyPulsetok_to_ptok_bytes, METH_NOARGS, "Serialize compiled PTOK binary image to Python bytes."},
   {"encode_ordinary", (PyCFunction)PyPulsetok_encode_ordinary, METH_O, "Encode text ignoring special tokens (warm cache)."},

@@ -2385,6 +2385,52 @@ def verify_hf_adapter_defaults() -> int:
     return checks
 
 
+def verify_pickle_and_special_overlap() -> int:
+    """Pickle and deepcopy keep behavior; custom special tokens that overlap at a prefix are refused."""
+    import copy
+    import pickle
+
+    import tiktoken
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    checks = 0
+    texts = ["hello <x> world", "日本語 test 123", "", "<x><y>", "a  b\n\nc"]
+    kw = dict(name="custom", pat_str=pt._CL100K_PAT_STR, mergeable_ranks={bytes([i]): i for i in range(256)},
+              special_tokens={"<x>": 256, "<y>": 257, "x>": 258})
+    encodings = [pt.Encoding(**kw), pt.get_encoding("cl100k_base")]
+    reference = [tiktoken.Encoding(**kw), tiktoken.get_encoding("cl100k_base")]
+    for enc, ref in zip(encodings, reference):
+        for clone in (pickle.loads(pickle.dumps(enc)), copy.deepcopy(enc)):
+            for t in texts:
+                want = ref.encode(t, allowed_special="all")
+                assert clone.encode(t, allowed_special="all") == want, f"{enc.name}: clone encode {t!r}"
+                assert clone.decode(want) == ref.decode(want)
+                checks += 2
+            assert clone.n_vocab == enc.n_vocab and clone.special_tokens_set == enc.special_tokens_set
+    for name, js in build_hf_test_models():
+        try:
+            tok = pt.Tokenizer.from_str(js)
+        except ValueError:
+            continue
+        clone = pickle.loads(pickle.dumps(tok))
+        for t in texts:
+            ids = tok.encode(t)
+            assert clone.encode(t) == ids and clone.decode(ids) == tok.decode(ids), f"{name}: pickled Tokenizer"
+            checks += 1
+    for specials in ({"a": 256, "ab": 257}, {"<|x|>": 256, "<|x|>y": 257, "z": 258}):
+        bad = dict(kw, special_tokens=specials)
+        try:
+            pt.Encoding(**bad)
+        except ValueError:
+            checks += 1
+        else:
+            raise AssertionError(f"prefix-overlapping special tokens were accepted: {specials}")
+    print(f"[diff-oracle] pickle/deepcopy round trips and overlapping special tokens: {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2404,6 +2450,7 @@ def main() -> int:
     total += verify_id_token_mapping()
     total += verify_decoder_edge_configs()
     total += verify_hf_adapter_defaults()
+    total += verify_pickle_and_special_overlap()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

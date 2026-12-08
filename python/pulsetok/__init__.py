@@ -978,8 +978,50 @@ def _raise_disallowed_token_msg(matched: str) -> None:
     )
 
 
+def _reject_prefix_overlapping_specials(special_tokens: Mapping[str, int]) -> None:
+    """Refuse special tokens where one is a prefix of another.
+
+    tiktoken 0.14.0 matches special tokens with a regex alternation built from a hash map, so when two special
+    tokens can match at the same position the one it picks depends on the hash order. pulsetok always picks the
+    longest, so such a set cannot be given the same IDs and is rejected rather than encoded differently.
+    """
+    names = sorted(special_tokens)
+    for shorter, longer in zip(names, names[1:]):
+        if shorter and longer.startswith(shorter):
+            raise ValueError(
+                f"special token {shorter!r} is a prefix of special token {longer!r}; tiktoken's choice between "
+                "them depends on hash order, so pulsetok does not accept this set"
+            )
+
+
 class Encoding:
     """Drop-in `tiktoken.Encoding` replacement backed by `pulsetok` C11."""
+
+    # Pickling (also used by `copy.deepcopy` and process pools). A standard encoding is stored by name and
+    # reloaded with `get_encoding`; any other encoding stores its compiled `.ptok` image.
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        core = state.pop("_core")
+        state["_cached_token_byte_values"] = None
+        with _CACHE_LOCK:
+            is_standard = _ENCODING_CACHE.get(self.name) is self
+        if is_standard:
+            state["_standard_name"] = self.name
+        else:
+            state["_core_image"] = core.to_ptok_bytes()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        state = dict(state)
+        standard_name = state.pop("_standard_name", None)
+        image = state.pop("_core_image", None)
+        self.__dict__.update(state)
+        if standard_name is not None:
+            self._core = get_encoding(standard_name)._core
+        elif image is not None:
+            self._core = _cext.Encoder.from_ptok_bytes(image)
+        else:
+            raise ValueError("pickled pulsetok.Encoding has no core")
 
     def __init__(
         self,
@@ -1001,6 +1043,7 @@ class Encoding:
                 raise TypeError(
                     "Encoding() requires `mergeable_ranks` (or call `pulsetok.get_encoding(name)`)."
                 )
+            _reject_prefix_overlapping_specials(special_tokens or {})
             preset = _classify_pat_str_to_preset(pat_str)
             lines = [
                 base64.b64encode(tok_bytes) + b" " + str(rank).encode("ascii")
@@ -1687,6 +1730,22 @@ class HFTokenizerAdapter:
 
 class Tokenizer:
     """Fast C11 HuggingFace `tokenizer.json` loader (supporting BPE, Unigram, and WordPiece)."""
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        enc = state.pop("_enc")
+        state.pop("_core")
+        state["_enc_name"] = enc.name
+        state["_core_image"] = self._core.to_ptok_bytes()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        state = dict(state)
+        image = state.pop("_core_image")
+        enc_name = state.pop("_enc_name")
+        self.__dict__.update(state)
+        self._core = _cext.Encoder.from_ptok_bytes(image)
+        self._enc = Encoding(enc_name, _core=self._core, _use_text_decoder=True)
 
     def __init__(self, _core: Any, *, name: str = "hf_tokenizer") -> None:
         self._core = _core

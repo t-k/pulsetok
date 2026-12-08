@@ -243,6 +243,9 @@ ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **ou
   enc->cache_gen = 1U;
   enc->pair_cache_gen = 1U;
 #ifndef PTOK_CBMC
+  if (vocab->model_kind == PTOK_MODEL_BPE_BYTES) {
+    enc->short_cache = (ptok_short_piece_slot_t *)calloc(PTOK_SHORT_CACHE_CAP, sizeof(*enc->short_cache));
+  }
   enc->owner_pid = ptok_getpid();
   ptok_atomic_u32_init(&enc->in_flight_ops, 0U);
 #endif
@@ -260,6 +263,11 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
 #endif
   if (enc->piece_cache != NULL) {
     if (enc->cache_gen == 0xFFFFFFFFU) {
+#ifndef PTOK_CBMC
+      if (enc->short_cache != NULL) {
+        memset(enc->short_cache, 0, PTOK_SHORT_CACHE_CAP * sizeof(*enc->short_cache));
+      }
+#endif
       for (size_t s = 0U; s < PTOK_PIECE_CACHE_CAP; s++) {
         enc->piece_cache[s].gen = 0U;
       }
@@ -294,6 +302,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
     pool_destroy(enc->pool);
     enc->pool = NULL;
   }
+  free(enc->short_cache);
 #endif
   for (size_t s = 0U; s < PTOK_LARGE_CACHE_SLOTS; s++) {
     free(enc->large_cache[s].key);
@@ -2058,6 +2067,58 @@ static void expand_metaspace_bytes(
   }
 }
 
+#ifndef PTOK_CBMC
+/* Only 3–7 bytes reach this path. The top byte in the key tags the length. */
+static inline uint64_t short_piece_key(const uint8_t *piece, size_t length) {
+  uint64_t key = 0U;
+  uint8_t *bytes = (uint8_t *)&key;
+  if (length == 3U) {
+    memcpy(bytes, piece, 2U);
+    bytes[2] = piece[2];
+  } else {
+    memcpy(bytes, piece, 4U);
+    if (length >= 6U) {
+      memcpy(bytes + 4U, piece + 4U, 2U);
+    }
+    if ((length & 1U) != 0U) {
+      bytes[length - 1U] = piece[length - 1U];
+    }
+  }
+  bytes[7] = (uint8_t)length;
+  return key;
+}
+
+static inline ptok_status_t encode_short_piece(
+  const ptok_vocab_t *vocab, ptok_encoder_t *enc, const uint8_t *piece,
+  size_t length, uint32_t *out_tokens, size_t out_cap, size_t *io_pos
+) {
+  uint64_t key = short_piece_key(piece, length);
+  uint64_t hash = key * 0x9E3779B97F4A7C15ULL;
+  size_t index = (size_t)(hash >> 52U);
+  ptok_short_piece_slot_t *slot = &enc->short_cache[index];
+  size_t start = *io_pos;
+  if (slot->gen == enc->cache_gen && slot->key == key) {
+    size_t count = slot->count;
+    for (size_t i = 0U; i < count; i++) {
+      out_tokens[start + i] = slot->tokens[i];
+    }
+    *io_pos = start + count;
+    return PTOK_OK;
+  }
+  ptok_status_t st = encode_piece_into(vocab, enc, piece, length, out_tokens, out_cap, io_pos);
+  if (st == PTOK_OK && *io_pos - start <= 4U) {
+    size_t count = *io_pos - start;
+    for (size_t i = 0U; i < count; i++) {
+      slot->tokens[i] = out_tokens[start + i];
+    }
+    slot->key = key;
+    slot->gen = enc->cache_gen;
+    slot->count = (uint32_t)count;
+  }
+  return st;
+}
+#endif
+
 static ptok_status_t encode_pretok_loop(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
@@ -2116,7 +2177,16 @@ static ptok_status_t encode_pretok_loop(
         continue;
       }
     }
-    ptok_status_t st = encode_piece_into(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
+    ptok_status_t st;
+#ifndef PTOK_CBMC
+    if (step >= 3U && step <= 7U && opt_enc != NULL && opt_enc->short_cache != NULL &&
+        out_tokens != NULL && *io_pos <= out_cap && out_cap - *io_pos >= step) {
+      st = encode_short_piece(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
+    } else
+#endif
+    {
+      st = encode_piece_into(vocab, opt_enc, text + pos, step, out_tokens, out_cap, io_pos);
+    }
     if (st != PTOK_OK) {
       return st;
     }
@@ -2747,6 +2817,9 @@ static void encoder_sync_after_fork(ptok_encoder_t *enc) {
   enc->large_cache_alloc_bytes = 0U;
   enc->large_cache_hand = 0U;
   enc->lin_memo = NULL;
+  if (enc->short_cache != NULL) {
+    memset(enc->short_cache, 0, PTOK_SHORT_CACHE_CAP * sizeof(*enc->short_cache));
+  }
   enc->scratch_cap_bytes = 0U;
   enc->alive = NULL;
   enc->prev_idx = NULL;

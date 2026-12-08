@@ -392,6 +392,16 @@ typedef struct ptok_piece_cache_slot {
   uint32_t toks[PTOK_PIECE_CACHE_MAX_TOKS];
 } ptok_piece_cache_slot_t;
 
+#ifndef PTOK_CBMC
+#define PTOK_SHORT_CACHE_CAP 4096U
+typedef struct ptok_short_piece_slot {
+  uint64_t key;
+  uint32_t gen;
+  uint32_t count;
+  uint32_t tokens[4];
+} ptok_short_piece_slot_t;
+#endif
+
 #ifdef PTOK_CBMC
 #define PTOK_DYN_PAIR_CACHE_CAP 4U
 #else
@@ -490,6 +500,7 @@ struct ptok_encoder {
   ptok_large_piece_slot_t large_cache[PTOK_LARGE_CACHE_SLOTS];
   ptok_thread_pool_t *pool;
 #ifndef PTOK_CBMC
+  ptok_short_piece_slot_t *short_cache;
   int64_t owner_pid;
   ptok_atomic_u32 in_flight_ops;
 #endif

@@ -685,6 +685,25 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   assert(ptok_encode_ordinary_reuse(enc, (const uint8_t *)multi_rep, strlen(multi_rep), toks, exp_mlen - 1U, &n_toks) ==
          PTOK_ERR_BUFFER_TOO_SMALL && n_toks == exp_mlen);
 
+  /* Overlapping prefixes of different lengths must produce distinct cached results. */
+  const char *short_pieces[] = {"aa", "aaa", "aaaa", "aaaaa", "aaaaaa", "aaaaaaa", "aaaaaaaa", "aaaaaab"};
+  for (size_t pass = 0U; pass < 3U; pass++) {
+    if (pass == 2U) {
+      ptok_encoder_clear_cache(enc);
+    }
+    for (size_t i = 0U; i < sizeof(short_pieces) / sizeof(short_pieces[0]); i++) {
+      const uint8_t *piece = (const uint8_t *)short_pieces[i];
+      size_t piece_len = strlen(short_pieces[i]);
+      size_t expected_len = 0U;
+      uint32_t expected[8];
+      assert(ptok_encode_ordinary(v, piece, piece_len, expected, 8U, &expected_len) == PTOK_OK);
+      assert(ptok_encode_ordinary_reuse(enc, piece, piece_len, toks, 8U, &n_toks) == PTOK_OK);
+      assert(n_toks == expected_len && memcmp(toks, expected, n_toks * sizeof(uint32_t)) == 0);
+      assert(ptok_encode_ordinary_reuse(enc, piece, piece_len, toks, expected_len - 1U, &n_toks) ==
+             PTOK_ERR_BUFFER_TOO_SMALL && n_toks == expected_len);
+    }
+  }
+
   /* Populate a slot at `cache_gen == 1U`, then force `0xFFFFFFFFU -> 1U` wraparound and confirm
      the old `gen == 1U` slot was wiped rather than colliding! */
   ptok_encoder_t *wenc = NULL;
@@ -693,9 +712,17 @@ static void test_bpe_small_vs_heap_and_specials(void) {
   assert(ptok_encode_ordinary_reuse(wenc, (const uint8_t *)"hellohello", 10U, toks, 32U, &n_toks) == PTOK_OK);
   uint32_t hh = ptok_hash_bytes32((const uint8_t *)"hellohello", 10U) & PTOK_PIECE_CACHE_MASK;
   assert(wenc->piece_cache[hh].gen == 1U);
+  assert(ptok_encode_ordinary_reuse(wenc, (const uint8_t *)"aaa", 3U, toks, 32U, &n_toks) == PTOK_OK);
   wenc->cache_gen = 0xFFFFFFFFU;
   ptok_encoder_clear_cache(wenc);
   assert(wenc->cache_gen == 1U && wenc->piece_cache[hh].gen == 0U);
+#ifndef PTOK_CBMC
+  if (wenc->short_cache != NULL) {
+    for (size_t i = 0U; i < PTOK_SHORT_CACHE_CAP; i++) {
+      assert(wenc->short_cache[i].gen == 0U);
+    }
+  }
+#endif
   ptok_encoder_free(wenc);
 
   /* Non-monotonic custom vocabulary counterexample (`aa=257`, `aaa=256`, `rank(aaa) < rank(aa)`):

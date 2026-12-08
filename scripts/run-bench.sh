@@ -8,8 +8,8 @@ EXTSUF=$(uv run --no-project --python "$PY_VER" python3 -c 'import sysconfig; pr
 
 mkdir -p build
 
-# Build minimal C11 CPython C-API extension wrapping pulsetok for apples-to-apples Python comparison
-/usr/bin/clang -std=c11 -O3 -flto -Wall -Wextra -Werror \
+# Use the wheel's optimization and visibility settings for the CPython extension.
+/usr/bin/clang -std=c11 -Os -flto -fvisibility=hidden -Wall -Wextra -Werror \
   -bundle -undefined dynamic_lookup -fPIC \
   -Inative/runtime -Inative/include -Inative/generated -Inative/src -I"$PYINC" \
   native/generated/PtokWire.c \
@@ -21,6 +21,7 @@ mkdir -p build
   native/src/ptok_hf_json.c \
   native/src/ptok_bpe.c \
   tools/pulsetok_pyext.c \
+  -Wl,-dead_strip,-x \
   -o "build/_pulsetok_pyext${EXTSUF}"
 
 # Optionally build TokenDagger 0.1.1 (C++17 + PCRE2 JIT) if pcre2 headers/libs are installed

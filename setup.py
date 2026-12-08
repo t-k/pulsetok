@@ -13,8 +13,8 @@ class PulsetokBuildExt(build_ext):
                 ext.extra_compile_args = ["/std:c11", "/utf-8", "/volatile:iso", "/O2", "/W3"]
                 ext.extra_link_args = []
             elif sys.platform == "darwin":
-                ext.extra_compile_args = ["-std=c11", "-O3"]
-                ext.extra_link_args = []
+                ext.extra_compile_args = ["-std=c11", "-Os", "-flto", "-fvisibility=hidden"]
+                ext.extra_link_args = ["-flto", "-Wl,-dead_strip,-x"]
             elif sys.platform == "win32":
                 ext.extra_compile_args = ["-std=c11", "-O3"]
                 ext.extra_link_args = []

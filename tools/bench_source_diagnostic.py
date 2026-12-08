@@ -12,7 +12,7 @@ import quicktok
 import tiktoken
 from tiktoken.load import read_file_cached
 
-baseline, candidate = (Path(arg).resolve() for arg in sys.argv[1:])
+baseline, candidate, scheduling = (Path(arg).resolve() for arg in sys.argv[1:])
 bench_source = baseline / "tools/bench_compare.py"
 corpus_fn = next(
     node for node in ast.parse(bench_source.read_text()).body
@@ -50,7 +50,7 @@ for profile, preset in (("cl100k_base", "gpt4"), ("o200k_base", "o200k")):
         "Gigatoken zero budget first document": (lambda: None, new_gigatoken),
     }
     retained = []
-    for label, checkout in (("baseline", baseline), ("candidate", candidate)):
+    for label, checkout in (("baseline", baseline), ("candidate", candidate), ("yield", scheduling)):
         lib = ct.CDLL(str(checkout / "build/libpulsetok.dylib"))
         lib.ptok_vocab_mmap_image_file.argtypes = [ct.c_char_p, ct.c_bool, ct.POINTER(ptr)]
         lib.ptok_encoder_create.argtypes = [ptr, ct.POINTER(ptr)]
@@ -76,9 +76,9 @@ for profile, preset in (("cl100k_base", "gpt4"), ("o200k_base", "o200k")):
             assert cold_call() == 0 and list(out[:length.value]) == expected
             methods[f"{label} C cold {threads}T"] = (cold_call, None)
     trials = {label: [] for label in methods}
-    for index in range(9):
+    for index in range(41):
         labels = list(methods)
-        labels = labels[index:] + labels[:index]
+        labels = labels[index % len(labels):] + labels[:index % len(labels)]
         for label in labels:
             timed, constructor = methods[label]
             fresh = constructor() if constructor is not None else None

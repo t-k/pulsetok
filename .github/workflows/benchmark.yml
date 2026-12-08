@@ -26,12 +26,16 @@ jobs:
         run: |
           set -o pipefail
           baseline="$RUNNER_TEMP/pulsetok-baseline"
-          mkdir -p "$baseline" build
+          scheduling="$RUNNER_TEMP/pulsetok-scheduling"
+          mkdir -p "$baseline" "$scheduling" build
           git archive fa63b9d628d42ca562ec9ddc4346cd360ab5f2a2 | tar -x -C "$baseline"
+          git archive HEAD | tar -x -C "$scheduling"
+          (cd "$scheduling" && git apply tools/source-scheduling.patch)
+          make -C "$scheduling" build/libpulsetok.dylib
           make -C "$baseline" build/libpulsetok.dylib
           make build/ptok_cli build/libpulsetok.dylib
           python -m pip install --only-binary=:all: uv==0.13.10
-          uv run --no-project --python 3.12 --no-build --with tiktoken==0.14.0 --with gigatoken==0.11.0 --with quicktok-v1==0.4.0 python tools/bench_source_diagnostic.py "$baseline" "$PWD" | tee build/source.tsv
+          uv run --no-project --python 3.12 --no-build --with tiktoken==0.14.0 --with gigatoken==0.11.0 --with quicktok-v1==0.4.0 python tools/bench_source_diagnostic.py "$baseline" "$PWD" "$scheduling" | tee build/source.tsv
       - uses: actions/upload-artifact@v4.6.2
         with:
           name: source-diagnostic

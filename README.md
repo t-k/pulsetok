@@ -4,7 +4,7 @@
 
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
-- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 16,986 differential checks.
+- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 17,136 differential checks.
 - **Fast**: on the measured inputs, 5 to 14 times the single-thread throughput of `tiktoken` and 8 to 15 times that of Hugging Face `tokenizers` for BERT and CLIP vocabularies. See [Performance](#performance).
 - **Small and portable**: one native library of about 320 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).

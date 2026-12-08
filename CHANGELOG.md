@@ -13,10 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Benchmark rows for the published `bert-base-uncased` and `clip-vit-base-patch32` tokenizers, in `make bench` and the benchmark workflow summary.
+- Benchmark rows for the published `bert-base-uncased` and `clip-vit-base-patch32` tokenizers, in `make bench` and the benchmark workflow summary, with `kitoken`, `tokie`, TensorFlow Text `FastBertTokenizer`, and BlingFire measured next to Hugging Face `tokenizers`.
 
 ### Changed
 
+- BERT WordPiece encoding with an encoder (the Python package and `ptok_encode_ordinary_reuse`) is about 10 to 20 times faster. Text is split at ASCII whitespace, ASCII punctuation, and ideographs, and the tokens of each chunk are cached by its raw bytes, so normalization runs once per distinct chunk. Token IDs are unchanged. Each encoder for a BERT model reserves a 4 MiB cache that is touched only as it fills.
 - Rewrote the README for users: installation, quickstart, the tokenizers checked against published files, and known limitations. The full benchmark tables moved to `BENCHMARKS.md`.
 
 ## [0.2.2] - 2026-12-08

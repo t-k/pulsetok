@@ -87,16 +87,24 @@ def render(report):
                                 {"HF tokenizers (warm)": "hf_warm_py_mbs"}))
 
     hub_rows = report.get("hf_wordpiece_clip_workloads", [])
+    hub_note = (
+        "pulsetok clears its caches before every call. The other engines are called as published; an engine that "
+        "is not installed or cannot load the file is left out."
+    )
     if hub_rows:
-        lines.extend((
-            "", "## Published BERT and CLIP tokenizer.json encode", "",
-            "pulsetok clears its caches before every call. Hugging Face tokenizers keeps its cache.", "", TABLE,
-        ))
+        lines.extend(("", "## Published BERT and CLIP tokenizer.json encode · Python list of IDs", "", hub_note, "", TABLE))
     for row in hub_rows:
         lines.append(comparison(row, "model",
-                                {"Python": "pulsetok_py_cold_mbs", "C 1T": "pulsetok_c_1t_cold_mbs",
-                                 "C 8T": "pulsetok_c_8t_parallel_cold_mbs"},
-                                {"HF tokenizers (warm)": "hf_warm_py_mbs"}))
+                                {"Python list": "pulsetok_py_cold_mbs"},
+                                {"HF tokenizers (warm)": "hf_warm_py_mbs", "kitoken": "kitoken_py_mbs",
+                                 "tokie (.tolist())": "tokie_list_mbs"}))
+    if hub_rows:
+        lines.extend(("", "## Published BERT and CLIP tokenizer.json encode · single-thread ID buffer", "", hub_note, "", TABLE))
+    for row in hub_rows:
+        lines.append(comparison(row, "model",
+                                {"Python u32 bytes": "pulsetok_py_u32_cold_mbs", "C 1T": "pulsetok_c_1t_cold_mbs"},
+                                {"tokie (ndarray)": "tokie_u32_mbs", "tf-text FastBertTokenizer": "tf_text_fast_bert_mbs",
+                                 "BlingFire": "blingfire_buf_mbs"}))
 
     lines.extend((
         "", "## Parallel encode · cache diagnostic", "",

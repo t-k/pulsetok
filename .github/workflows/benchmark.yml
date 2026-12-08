@@ -14,7 +14,7 @@ jobs:
   benchmark:
     name: Eight-engine tokenizer benchmark (macOS ARM64)
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4.4.0
@@ -56,7 +56,8 @@ jobs:
             (.workloads | length > 0) and
             (.workloads | all(.tokendagger_py_mbs != null)) and
             (.phase2_phase3_hf_workloads | length > 0) and
-            (.hf_wordpiece_clip_workloads | length == 4)
+            (.hf_wordpiece_clip_workloads | length == 5) and
+            (.hf_wordpiece_clip_workloads | map(select(.model | test("bert"))) | all(.tokie_u32_mbs != null and .kitoken_py_mbs != null))
           ' build/bench_results.json
 
       - name: Write benchmark job summary

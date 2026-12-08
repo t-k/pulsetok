@@ -943,7 +943,7 @@ def main() -> int:
 
         workloads = [("Prose 1MiB", prose_1m), ("JA+Emoji 1MiB", ja_1m)]
         if mkey.startswith("bert-"):
-            workloads.append(("Code 2.5MiB", code_plain))
+            workloads.append(("Source Code", code_plain))
         for wshort, text in workloads:
             raw_b = text.encode("utf-8")
             nb = len(raw_b)

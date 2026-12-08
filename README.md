@@ -1,7 +1,7 @@
 # pulsetok
 
 `pulsetok` is a zero-dependency, cross-platform (**macOS, Linux `glibc`/`musl`, and Windows MSVC/MinGW**), formally verified **C11 LLM Tokenizer & Drop-In Python Package** (`libpulsetok.dylib` = **317.6 KiB**, wheel = **185.5 KiB**) achieving **#1 native performance across every cell of every benchmark table** against 7 major Rust and C++ OSS tokenizers while combining layered formal verification (Pure F\*, Pulse + unpatched KaRaMeL, C-with-PAL, CBMC, Z3 `QF_BV`, and TLA+) with exact token-ID compatibility:
-- **Drop-In `tiktoken` & HuggingFace Python Package (`pip install .` / `uv build --wheel`)**:
+- **Drop-In `tiktoken` & HuggingFace Python Package (`pip install pulsetok`)**:
   - `import pulsetok as tiktoken`: Full drop-in replacement supporting all 7 official presets (`gpt2`, `r50k_base`, `p50k_base`, `p50k_edit`, `cl100k_base`, `o200k_base`, `o200k_harmony` with `1,091` special tokens), `get_encoding`, `encoding_for_model`, `encoding_name_for_model`, `list_encoding_names`, custom `Encoding(name, pat_str=..., mergeable_ranks=..., special_tokens=...)` extensions, 2,048-bit arbitrary `allowed_special` / `disallowed_special` sets, GIL-free multi-threaded C11 `encode_batch` / `encode_ordinary_batch` / `count_batch`, zero-overhead `encode_to_numpy`, `decode_with_offsets`, automatic SHA-256-verified `.tiktoken` fetching (`TIKTOKEN_CACHE_DIR` / `DATA_GYM_CACHE_DIR` compatible), and automatic `.ptok` `mmap` caching (`0.019 ms` warm startup).
   - `from pulsetok import Tokenizer`: `Tokenizer.from_file`, `Tokenizer.from_str`, `Tokenizer.from_buffer`, `Tokenizer.from_pretrained("org/model")`, `.as_tiktoken()`, and `.as_hf()`.
 - **Phase 1 — OpenAI `tiktoken` Byte-Level BPE**: `r50k_base` / `gpt2` / `p50k_base` / `p50k_edit`, `cl100k_base`, `o200k_base`, and `o200k_harmony`, plus precompiled zero-copy `PTOK` v1/v3 `mmap` images and 2,048-bit special-token policies (`ptok_encode_bitset`).
@@ -117,10 +117,10 @@ Output & concurrency contracts:
 
 ## Python Quickstart (`tiktoken` & HuggingFace Drop-In)
 
+Install [`pulsetok` from PyPI](https://pypi.org/project/pulsetok/) with Python 3.9 or newer:
+
 ```sh
-pip install .
-# or build a standalone wheel:
-uv build --wheel
+pip install pulsetok
 ```
 
 ```python
@@ -157,6 +157,8 @@ cmake --build build/cmake
 ```
 
 ## Building & Running Verification Gates
+
+From a source checkout, install the Python package with `pip install .` or build a standalone wheel with `uv build --wheel`.
 
 ```sh
 make build           # Builds test_main, ptok_cli, and libpulsetok.{dylib,so} (-std=c11 -O3 -flto -Wall -Wextra -Werror)

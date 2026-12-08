@@ -844,6 +844,10 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
 
     cl_enc, cl_ptok = ptok_map["cl100k_base"]
     shared_py_enc = _pulsetok_pyext.Encoder(str(cl_ptok), True)
+    long_id, = cl_enc.encode_ordinary(" " * 64)
+    for length in (63, 64, 131_064, 131_065):
+        ids = [long_id] * length
+        assert shared_py_enc.decode_bytes(ids) == b" " * (64 * length)
     payloads = [
         "short text 123",
         ("Hello world 12345!\nNextLine alpha beta\n" * 2200),

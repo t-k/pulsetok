@@ -1822,40 +1822,25 @@ static PyObject *decode_toks_to_pybytes(
   ptok_status_t (*dec_fn)(const ptok_vocab_t *, const uint32_t *, size_t, uint8_t *, size_t, size_t *) =
     decode_text_mode ? ptok_decode_text : ptok_decode_bytes;
 
-  if (use_shared_byte_buf) {
-    size_t guess_cap = n_toks <= (((size_t)-1) - 64U) / 8U ? (n_toks * 8U + 64U) : (n_toks + 64U);
-    if (ensure_byte_buf(self, guess_cap) < 0) {
-      return NULL;
-    }
-    size_t out_len = 0U;
-    ptok_status_t st = dec_fn(
-      self->vocab, toks, n_toks, self->byte_buf, self->byte_cap, &out_len);
-    if (st == PTOK_ERR_BUFFER_TOO_SMALL) {
-      if (out_len > (size_t)PY_SSIZE_T_MAX) {
-        return PyErr_NoMemory();
-      }
-      if (ensure_byte_buf(self, out_len + 1U) < 0) {
-        return NULL;
-      }
-      st = dec_fn(
-        self->vocab, toks, n_toks, self->byte_buf, self->byte_cap, &out_len);
-    }
-    if (st == PTOK_ERR_INVALID_TOKEN_ID) {
-      PyErr_SetString(PyExc_KeyError, "invalid or unassigned token ID");
-      return NULL;
-    }
-    if (st != PTOK_OK) {
-      PyErr_Format(PyExc_RuntimeError, "pulsetok decode failed (%d)", (int)st);
-      return NULL;
-    }
-    if (out_len > (size_t)PY_SSIZE_T_MAX) {
-      return PyErr_NoMemory();
-    }
-    return PyBytes_FromStringAndSize((const char *)self->byte_buf, (Py_ssize_t)out_len);
-  }
-
   size_t exact_len = 0U;
-  ptok_status_t st = dec_fn(self->vocab, toks, n_toks, NULL, 0U, &exact_len);
+  ptok_status_t st;
+  const size_t scratch_limit = 1024U * 1024U;
+  if (use_shared_byte_buf && !decode_text_mode && n_toks >= 64U &&
+      n_toks <= (scratch_limit - 64U) / 8U) {
+    size_t guess_cap = n_toks * 8U + 64U;
+    if (ensure_byte_buf(self, guess_cap) == 0) {
+      st = dec_fn(self->vocab, toks, n_toks, self->byte_buf, self->byte_cap, &exact_len);
+      if (st == PTOK_OK) {
+        return PyBytes_FromStringAndSize((const char *)self->byte_buf, (Py_ssize_t)exact_len);
+      }
+    } else {
+      /* Scratch is optional. A smaller exact allocation may still succeed. */
+      PyErr_Clear();
+      st = dec_fn(self->vocab, toks, n_toks, NULL, 0U, &exact_len);
+    }
+  } else {
+    st = dec_fn(self->vocab, toks, n_toks, NULL, 0U, &exact_len);
+  }
   if (st == PTOK_ERR_INVALID_TOKEN_ID) {
     PyErr_SetString(PyExc_KeyError, "invalid or unassigned token ID");
     return NULL;
@@ -1911,25 +1896,19 @@ static PyObject *decode_seq_impl(PyPulsetokObject *self, PyObject *arg, int deco
         all_exact_long = 0;
         break;
       }
-      int overflow = 0;
-      long lv = PyLong_AsLongAndOverflow(it, &overflow);
-      if (overflow != 0 || lv < 0L || (unsigned long)lv > 0xFFFFFFFFUL) {
-        unsigned long uv = PyLong_AsUnsignedLong(it);
-        if (uv > 0xFFFFFFFFUL || (uv == (unsigned long)-1 && PyErr_Occurred())) {
-          if (!PyErr_Occurred()) {
-            PyErr_SetString(PyExc_KeyError, "token ID out of uint32 range");
-          }
-          self->tok_buf_busy = 0;
-          leave_py_call(self);
-          return NULL;
+      unsigned long value = PyLong_AsUnsignedLong(it);
+      if (value > UINT32_MAX || (value == (unsigned long)-1 && PyErr_Occurred())) {
+        if (!PyErr_Occurred()) {
+          PyErr_SetString(PyExc_KeyError, "token ID out of uint32 range");
         }
-        dst_toks[i] = (uint32_t)uv;
-      } else {
-        dst_toks[i] = (uint32_t)lv;
+        self->tok_buf_busy = 0;
+        leave_py_call(self);
+        return NULL;
       }
+      dst_toks[i] = (uint32_t)value;
     }
     if (all_exact_long) {
-      PyObject *res = decode_toks_to_pybytes(self, dst_toks, n_toks, 0, decode_text_mode);
+      PyObject *res = decode_toks_to_pybytes(self, dst_toks, n_toks, 1, decode_text_mode);
       self->tok_buf_busy = 0;
       leave_py_call(self);
       return res;

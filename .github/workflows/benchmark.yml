@@ -58,6 +58,9 @@ jobs:
             (.phase2_phase3_hf_workloads | length > 0)
           ' build/bench_results.json
 
+      - name: Write benchmark job summary
+        run: python tools/bench_summary.py build/bench_results.json >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload benchmark report
         uses: actions/upload-artifact@v4.6.2
         with:

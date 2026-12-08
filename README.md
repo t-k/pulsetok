@@ -160,7 +160,7 @@ cmake --build build/cmake
 
 From a source checkout, install the Python package with `pip install .` or build a standalone wheel with `uv build --wheel`.
 
-To run the eight-engine benchmark on a GitHub-hosted Apple Silicon runner, open [Actions → Benchmark](https://github.com/t-k/pulsetok/actions/workflows/benchmark.yml) and select **Run workflow**. The JSON report and runner log are available for one day.
+To run the eight-engine benchmark on a GitHub-hosted Apple Silicon runner, open [Actions → Benchmark](https://github.com/t-k/pulsetok/actions/workflows/benchmark.yml) and select **Run workflow**. The run summary shows pulsetok throughput and its gap to the fastest measured rival for each workload. The JSON report and runner log are available for one day.
 
 ```sh
 make build           # Builds test_main, ptok_cli, and libpulsetok.{dylib,so} (-std=c11 -O3 -flto -Wall -Wextra -Werror)

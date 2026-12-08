@@ -210,6 +210,11 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Set up Python
         uses: actions/setup-python@v5.6.0
         with:
@@ -235,38 +240,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip twine
           twine check --strict dist-pypi/*
-          python -c '
-          import os, pathlib
-          ver = os.environ["PKG_VER"]
-          pypi_files = sorted(p.name for p in pathlib.Path("dist-pypi").iterdir() if p.is_file())
-          gh_files = sorted(p.name for p in pathlib.Path("dist-github").iterdir() if p.is_file())
-          print("PyPI artifacts:", len(pypi_files), pypi_files)
-          print("GitHub extra artifacts:", len(gh_files), gh_files)
-          sdists = [f for f in pypi_files if f.endswith(".tar.gz")]
-          wheels = [f for f in pypi_files if f.endswith(".whl")]
-          assert sdists == [f"pulsetok-{ver}.tar.gz"], f"Unexpected sdist list: {sdists}"
-          for py in ("cp39", "cp310", "cp311", "cp312", "cp313", "cp314"):
-              assert any(f"-{py}-" in w and "manylinux" in w and "x86_64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "manylinux" in w and "aarch64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "musllinux" in w and "x86_64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "musllinux" in w and "aarch64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "macosx" in w and "arm64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "macosx" in w and "x86_64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "win_amd64" in w for w in wheels), py
-              assert any(f"-{py}-" in w and "win_arm64" in w for w in wheels), py
-          expected_gh = sorted([
-              "release_notes.md",
-              f"pulsetok-amalgamation-v{ver}.tar.gz",
-              f"pulsetok-amalgamation-v{ver}.zip",
-              f"pulsetok-c11-v{ver}-linux-x86_64.tar.gz",
-              f"pulsetok-c11-v{ver}-linux-aarch64.tar.gz",
-              f"pulsetok-c11-v{ver}-macos-arm64.tar.gz",
-              f"pulsetok-c11-v{ver}-macos-x86_64.tar.gz",
-              f"pulsetok-c11-v{ver}-windows-x86_64.zip",
-              f"pulsetok-c11-v{ver}-windows-arm64.zip",
-          ])
-          assert gh_files == expected_gh, f"Expected {expected_gh}, got {gh_files}"
-          '
+          python tools/verify_release_artifacts.py \
+            --version "$PKG_VER" \
+            --pypi-dir dist-pypi \
+            --github-dir dist-github
 
   publish-pypi:
     name: Publish to PyPI (Trusted Publisher OIDC)
@@ -337,9 +314,15 @@ jobs:
         run: |
           mv release-extra/release_notes.md ./release_notes.md
           mv release-extra/* release-assets/
+          rm -f release-assets/SHA256SUMS.txt ./SHA256SUMS.txt
           (
             cd release-assets
-            sha256sum -- * | sort -k 2 > SHA256SUMS.txt
+            sha256sum -- * | sort -k 2
+          ) > ./SHA256SUMS.txt
+          mv ./SHA256SUMS.txt release-assets/SHA256SUMS.txt
+          (
+            cd release-assets
+            sha256sum -c SHA256SUMS.txt
           )
           ls -lh release-assets/
 

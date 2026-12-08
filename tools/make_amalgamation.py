@@ -139,10 +139,20 @@ def _find_windows_vcvarsall() -> tuple[pathlib.Path, str] | None:
     return vcvars, arch
 
 
-def _run_msvc_via_vcvars(vcvars: pathlib.Path, arch: str, cl_args: list[str]) -> None:
+def _run_msvc_via_vcvars(
+    td_p: pathlib.Path, step_name: str, vcvars: pathlib.Path, arch: str, cl_args: list[str]
+) -> None:
     quoted = " ".join(subprocess.list2cmdline([a]) for a in cl_args)
-    bat_cmd = f'call "{vcvars}" {arch} >nul && cl {quoted}'
-    subprocess.run(["cmd.exe", "/d", "/s", "/c", bat_cmd], check=True)
+    cmd_script = td_p / f"run_msvc_{step_name}.cmd"
+    cmd_script.write_text(
+        "@echo off\r\n"
+        f'call "{vcvars}" {arch} >nul\r\n'
+        "if errorlevel 1 exit /b %errorlevel%\r\n"
+        f"cl {quoted}\r\n"
+        "if errorlevel 1 exit /b %errorlevel%\r\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["cmd.exe", "/d", "/c", str(cmd_script)], check=True)
 
 
 def verify_amalgamation(out_dir: pathlib.Path) -> None:
@@ -220,8 +230,8 @@ def verify_amalgamation(out_dir: pathlib.Path) -> None:
                 f"/Fe:{smoke_bin}",
             ]
             if vcvars_info is not None:
-                _run_msvc_via_vcvars(vcvars_info[0], vcvars_info[1], cli_args)
-                _run_msvc_via_vcvars(vcvars_info[0], vcvars_info[1], smoke_args)
+                _run_msvc_via_vcvars(td_p, "cli", vcvars_info[0], vcvars_info[1], cli_args)
+                _run_msvc_via_vcvars(td_p, "smoke", vcvars_info[0], vcvars_info[1], smoke_args)
             else:
                 subprocess.run([cc, *cli_args], check=True)
                 subprocess.run([cc, *smoke_args], check=True)

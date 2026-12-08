@@ -40,8 +40,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Verify release version & CHANGELOG consistency
-        run: python tools/check_release_version.py
+      - name: Verify release version, CHANGELOG consistency & artifact validator self-test
+        run: |
+          python tools/check_release_version.py
+          python tools/verify_release_artifacts.py --self-test
 
       - name: Build & run C11 unit tests via CMake
         shell: bash
@@ -120,8 +122,11 @@ jobs:
         run: make CC=clang build test
 
       - name: Run ASan + UBSan C11 test suite
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Wextra -Werror \
             -Inative/runtime -Inative/include -Inative/generated -Inative/src \
             native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c \
             native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c \
@@ -130,8 +135,10 @@ jobs:
           ./build/test_main_asan
 
       - name: Run TSan multi-threaded C11 test suite
+        env:
+          TSAN_OPTIONS: halt_on_error=1
         run: |
-          clang -std=c11 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror \
+          clang -std=c11 -O1 -g -fsanitize=thread -fno-sanitize-recover=all -fno-omit-frame-pointer -Wall -Wextra -Werror \
             -Inative/runtime -Inative/include -Inative/generated -Inative/src \
             native/generated/PtokWire.c native/src/ptok_utf8_ucat.c native/src/ptok_pretok.c \
             native/src/ptok_unorm.c native/src/ptok_vocab.c native/src/ptok_unigram.c \

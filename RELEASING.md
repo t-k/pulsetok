@@ -5,7 +5,7 @@ This document defines the release configuration and step-by-step release sequenc
 ## 1. One-Time Setup Before First Release (`v0.2.0`)
 
 1. **Create the GitHub Repository, Tag Ruleset, and `pypi` Environment**:
-   - Create the GitHub repository and configure a repository **Tag Ruleset** (**Settings → Rules → Rulesets → New tag ruleset**) protecting `refs/tags/v*` so only maintainers can create/delete release tags and requiring signed tags.
+   - Create the GitHub repository and configure a repository **Tag Ruleset** (**Settings → Rules → Rulesets → New tag ruleset**) protecting `refs/tags/v*` (restricting tag creation, updates, and deletion to maintainers, and enabling **Require signed commits** so only signed commits can be tagged). *(Note: GitHub's ruleset verifies commit signatures on the tagged commit; use `git tag -s` locally so the annotated tag object itself also carries your maintainer GPG signature on GitHub.)*
    - Add a deployment environment named **`pypi`** under **Settings → Environments → New environment**, set **Deployment branches and tags** to **Selected branches and tags** allowing only tag pattern `v*` (plus required reviewers if desired).
 2. **Register Pending Trusted Publisher on PyPI (No API Tokens Needed)**:
    - Open <https://pypi.org/manage/account/publishing/> and add a **Pending Publisher** with the exact values matching `.github/workflows/release.yml`:

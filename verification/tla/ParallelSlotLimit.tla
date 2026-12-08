@@ -6,7 +6,7 @@ VARIABLES cpu, request, slots, finished
 vars == <<cpu, request, slots, finished>>
 
 Min(a, b) == IF a <= b THEN a ELSE b
-Limit(c, r) == Min(MaxWorkers, IF r = 0 THEN c ELSE Min(c, r))
+Limit(c, r) == Min(MaxWorkers, IF r = 0 THEN c ELSE r)
 
 Init ==
   /\ cpu \in CpuCounts
@@ -23,7 +23,7 @@ Next == Complete \/ (finished = 1..slots /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Complete)
 
 Bounded ==
-  /\ slots <= cpu
+  /\ request = 0 => slots <= cpu
   /\ slots <= MaxWorkers
   /\ request > 0 => slots <= request
   /\ finished \subseteq 1..slots

@@ -28,4 +28,4 @@
 4. **SMT-LIB2 ISA Correspondence & Toolchains**:
    - Manual correspondence between `verify_simd_equiv.smt2` bit-vector definitions and ARM64 NEON / x86-64 SSE2 / ARM ACLE hardware intrinsics, together with Clang, F\*, Pulse, KaRaMeL, PAL, CBMC, Z3, and TLC, constitutes the toolchain TCB.
 
-The bounded `ParallelSlotLimit` TLA+ model checks that the dispatched slot count respects the CPU and caller limits and that all modeled active slots finish under weak fairness. The model abstracts away worker synchronization. Run it with `make verify-tla`.
+The bounded `ParallelSlotLimit` TLA+ model checks that the dispatched slot count respects the CPU count in automatic mode or the caller limit in explicit mode, and that all modeled active slots finish under weak fairness. The model abstracts away worker synchronization. Run it with `make verify-tla`.

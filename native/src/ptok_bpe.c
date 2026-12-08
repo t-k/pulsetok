@@ -3310,14 +3310,11 @@ static ptok_status_t encode_ordinary_parallel_core(
       prof == PTOK_PROFILE_METASPACE_NOSPLIT || prof == PTOK_PROFILE_RAW ||
       vocab_blocks_parallel_split(vocab)) {
     n_threads = 1U;
-  } else {
-    size_t online_cpus = ptok_online_cpus();
-    if (n_threads == 0U || n_threads > online_cpus) {
-      n_threads = online_cpus;
-    }
-    if (n_threads > PTOK_MAX_PAR_WORKERS) {
-      n_threads = PTOK_MAX_PAR_WORKERS;
-    }
+  } else if (n_threads == 0U) {
+    n_threads = ptok_online_cpus();
+  }
+  if (n_threads > PTOK_MAX_PAR_WORKERS) {
+    n_threads = PTOK_MAX_PAR_WORKERS;
   }
   if (n_threads <= 1U) {
     if (opt_enc != NULL) {

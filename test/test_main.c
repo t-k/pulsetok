@@ -1671,6 +1671,260 @@ static void *concurrent_fork_bg_main(void *arg) {
 }
 #endif
 
+/* Vocabulary over the bytes d=0x80, b=0x81, c=0x82, a=0xE3 and x='x' for the backtracking encoder.
+   - "dab" (267) is formed from d + ab, but "dabc" encodes as d + abc, so "dab" must be given up.
+   - "ddd" (263) has no "dd" token, so it never encodes to itself and must never be chosen.
+   - "abcabc" (265) is formed from abc + abc after bc, bc merge first. */
+static ptok_vocab_t *build_bt_fixture_vocab(void) {
+  static const struct {
+    uint8_t bytes[6];
+    uint32_t len;
+    uint32_t rank;
+  } toks[] = {
+    {{0x81U, 0x82U}, 2U, 256U},                             /* bc */
+    {{0xE3U, 0x81U}, 2U, 257U},                             /* ab */
+    {{0xE3U, 0x81U, 0x82U}, 3U, 258U},                      /* abc = a + bc */
+    {{0xE3U, 0xE3U}, 2U, 259U},                             /* aa */
+    {{0xE3U, 0xE3U, 0xE3U}, 3U, 260U},                      /* aaa = aa + a */
+    {{0x82U, 0xE3U}, 2U, 261U},                             /* ca */
+    {{0x81U, 0x82U, 0xE3U}, 3U, 262U},                      /* bca = bc + a */
+    {{0x80U, 0x80U, 0x80U}, 3U, 263U},                      /* ddd: never encodes to itself */
+    {{0x82U, 0x82U}, 2U, 264U},                             /* cc */
+    {{0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x82U}, 6U, 265U}, /* abcabc = abc + abc */
+    {{0x80U, 0xE3U}, 2U, 266U},                             /* da */
+    {{0x80U, 0xE3U, 0x81U}, 3U, 267U},                      /* dab = d + ab */
+    {{0x82U, 0x82U, 0x82U, 0x82U}, 4U, 268U},               /* cccc = cc + cc */
+    {{(uint8_t)'x', 0xE3U}, 2U, 269U},                      /* xa */
+  };
+  char *buf = (char *)malloc(32768U);
+  assert(buf != NULL);
+  size_t blen = build_256_base_lines(buf, 0U);
+  for (size_t i = 0U; i < sizeof(toks) / sizeof(toks[0]); i++) {
+    blen += encode_b64_line(toks[i].bytes, toks[i].len, toks[i].rank, buf + blen);
+  }
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_tiktoken_mem((const uint8_t *)buf, blen, PTOK_PROFILE_CL100K, NULL, 0U, &v) == PTOK_OK);
+  free(buf);
+  return v;
+}
+
+/* Reference encoding of one piece with plain greedy BPE. */
+static size_t bt_reference(const ptok_vocab_t *v, const uint8_t *p, size_t n, uint32_t *out, size_t cap) {
+  size_t pos = 0U;
+  assert(ptok_bpe_merge_reference(v, p, n, out, cap, &pos) == PTOK_OK);
+  return pos;
+}
+
+#if PTOK_BT_MAX_NODES >= 300U
+static bool bt_token_encodes_to_itself(const ptok_vocab_t *v, uint32_t id) {
+  if (v->id_table[id].off == PTOK_RANK_NONE) {
+    return false;
+  }
+  uint32_t out[256];
+  size_t n = bt_reference(v, v->blob + v->id_table[id].off, v->id_table[id].len, out, 256U);
+  return n == 1U && out[0] == id;
+}
+#endif
+
+static void test_bt_tables_and_encoder_match_reference(void) {
+  ptok_vocab_t *v = build_bt_fixture_vocab();
+  assert(ptok_atomic_ptr_load_acq(&v->lazy_bt_tables) == NULL);
+  const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(v);
+#if PTOK_BT_MAX_NODES < 300U
+  /* A node limit below this vocabulary's trie: no tables, and every encoding below takes the old path. */
+  assert(bt == NULL);
+#else
+  assert(bt != NULL);
+  assert(ptok_vocab_get_bt_tables(v) == bt);
+
+  /* Canonical splits: the last merge of each token's own bytes. Single bytes and "ddd" split into themselves. */
+  static const uint32_t want_split[][3] = {
+    {256U, 0x81U, 0x82U}, {257U, 0xE3U, 0x81U}, {258U, 0xE3U, 256U}, {259U, 0xE3U, 0xE3U},
+    {260U, 259U, 0xE3U}, {261U, 0x82U, 0xE3U}, {262U, 256U, 0xE3U}, {263U, 263U, 263U},
+    {264U, 0x82U, 0x82U}, {265U, 258U, 258U}, {266U, 0x80U, 0xE3U}, {267U, 0x80U, 257U},
+    {268U, 264U, 264U}, {269U, (uint32_t)'x', 0xE3U}, {0x41U, 0x41U, 0x41U},
+  };
+  for (size_t i = 0U; i < sizeof(want_split) / sizeof(want_split[0]); i++) {
+    assert(bt->split_left[want_split[i][0]] == want_split[i][1]);
+    assert(bt->split_right[want_split[i][0]] == want_split[i][2]);
+  }
+  /* Next shorter prefix: the longest proper prefix that encodes to itself; never "ddd". */
+  static const uint32_t want_next[][2] = {
+    {258U, 257U}, {260U, 259U}, {262U, 256U}, {256U, 0x81U}, {265U, 258U}, {267U, 266U},
+    {268U, 264U}, {0x81U, PTOK_RANK_NONE}, {263U, PTOK_RANK_NONE},
+  };
+  for (size_t i = 0U; i < sizeof(want_next) / sizeof(want_next[0]); i++) {
+    assert(bt->next_prefix[want_next[i][0]] == want_next[i][1]);
+  }
+  /* Longest prefix token from the trie, including the 3-byte direct table and "ddd" excluded. */
+  static const struct {
+    uint8_t s[7];
+    size_t n;
+    uint32_t want;
+  } longest[] = {
+    {{0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x82U, 0xE3U}, 7U, 265U},
+    {{0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U}, 5U, 258U},
+    {{0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x80U}, 6U, 258U}, /* no character edge for E3 81 80: byte steps */
+    {{0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x82U}, 6U, 265U}, /* character edge from the node after "abc" */
+    {{0xE3U, 0x81U, 0x82U}, 3U, 258U},
+    {{0xE3U, 0x81U}, 2U, 257U},
+    {{0xE3U, 0x80U, 0x80U}, 3U, 0xE3U},
+    {{0x80U, 0x80U, 0x80U, 0x80U}, 4U, 0x80U},
+    {{0x80U, 0xE3U, 0x81U, 0x82U}, 4U, 267U},
+    {{0xE3U, 0xE3U, 0xE3U, 0xE3U}, 4U, 260U},
+    {{(uint8_t)'x', 0xE3U}, 2U, 269U},
+    {{0x82U}, 1U, 0x82U},
+  };
+  for (size_t i = 0U; i < sizeof(longest) / sizeof(longest[0]); i++) {
+    assert(ptok_bt_longest_prefix(bt, longest[i].s, longest[i].n) == longest[i].want);
+  }
+
+  /* Pair validity equals "the two tokens' bytes encode back to exactly these two tokens", for every pair. */
+  for (uint32_t l = 0U; l <= v->max_token_id; l++) {
+    if (!bt_token_encodes_to_itself(v, l)) {
+      continue;
+    }
+    for (uint32_t r = 0U; r <= v->max_token_id; r++) {
+      if (!bt_token_encodes_to_itself(v, r)) {
+        continue;
+      }
+      uint8_t cat[16];
+      uint32_t ll = v->id_table[l].len, rl = v->id_table[r].len;
+      memcpy(cat, v->blob + v->id_table[l].off, ll);
+      memcpy(cat + ll, v->blob + v->id_table[r].off, rl);
+      uint32_t out[16];
+      size_t n = bt_reference(v, cat, ll + rl, out, 16U);
+      bool want = (n == 2U && out[0] == l && out[1] == r);
+      assert(ptok_bt_valid_pair(bt, l, r) == want);
+    }
+  }
+#endif
+
+  /* Every string of up to 6 bytes over {d, b, c, a, x}: same tokens as the reference, with and without an
+     encoder, twice (the second pass reads the validity memo), and with every output buffer size. */
+  static const uint8_t alpha[5] = {0x80U, 0x81U, 0x82U, 0xE3U, (uint8_t)'x'};
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  for (int pass = 0; pass < 2; pass++) {
+    for (size_t len = 1U; len <= 6U; len++) {
+      size_t total = 1U;
+      for (size_t k = 0U; k < len; k++) {
+        total *= 5U;
+      }
+      for (size_t code = 0U; code < total; code++) {
+        uint8_t s[6];
+        size_t c = code;
+        for (size_t k = 0U; k < len; k++) {
+          s[k] = alpha[c % 5U];
+          c /= 5U;
+        }
+        uint32_t want[8];
+        size_t wn = bt_reference(v, s, len, want, 8U);
+        for (int with_enc = 0; with_enc < 2; with_enc++) {
+          uint32_t got[8];
+          size_t gn = 0U;
+          bool used = false;
+          assert(ptok_bt_encode_piece(v, with_enc ? enc : NULL, s, len, got, 8U, &gn, &used) == PTOK_OK);
+          assert(used == (bt != NULL));
+          if (used) {
+            assert(gn == wn && memcmp(got, want, wn * sizeof(uint32_t)) == 0);
+          }
+          /* Short buffers: the count is still exact and nothing past the buffer is written. */
+          if (used && wn > 0U) {
+            uint32_t small[8];
+            for (size_t k = 0U; k < 8U; k++) {
+              small[k] = 0xFFFFFFFFU;
+            }
+            size_t sn = 0U;
+            bool used2 = false;
+            assert(ptok_bt_encode_piece(v, with_enc ? enc : NULL, s, len, small, wn - 1U, &sn, &used2) == PTOK_OK);
+            assert(used2 && sn == wn);
+            for (size_t k = wn - 1U; k < 8U; k++) {
+              assert(small[k] == 0xFFFFFFFFU);
+            }
+            size_t cn = 0U;
+            assert(ptok_bt_encode_piece(v, with_enc ? enc : NULL, s, len, NULL, 0U, &cn, &used2) == PTOK_OK);
+            assert(cn == wn);
+          }
+        }
+        /* The public entry point gives the same tokens whichever path it takes. */
+        uint32_t pub[8];
+        size_t pn = 0U;
+        assert(ptok_encode_ordinary_reuse(enc, s, len, pub, 8U, &pn) == PTOK_OK);
+        uint32_t whole[8];
+        size_t whn = 0U;
+        assert(ptok_encode_ordinary(v, s, len, whole, 8U, &whn) == PTOK_OK);
+        assert(pn == whn && memcmp(pub, whole, pn * sizeof(uint32_t)) == 0);
+      }
+    }
+  }
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
+/* The tables are built on the first piece with a byte >= 0x80, not before, and only once. */
+static void test_bt_tables_are_built_lazily(void) {
+  ptok_vocab_t *v = build_bt_fixture_vocab();
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  uint32_t out[64];
+  size_t n = 0U;
+  static const uint8_t ascii[] = "xxxx xxxx xxxxxxxx";
+  assert(ptok_encode_ordinary_reuse(enc, ascii, sizeof(ascii) - 1U, out, 64U, &n) == PTOK_OK);
+  assert(ptok_atomic_ptr_load_acq(&v->lazy_bt_tables) == NULL);
+  /* "\u3042" three times: one 9-byte letter piece that is not itself a token. */
+  static const uint8_t high[] = {0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x82U};
+  n = 0U;
+  assert(ptok_encode_ordinary_reuse(enc, high, sizeof(high), out, 64U, &n) == PTOK_OK);
+#if PTOK_BT_MAX_NODES >= 300U
+  assert(ptok_atomic_ptr_load_acq(&v->lazy_bt_tables) != NULL);
+#endif
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
+#if !defined(_WIN32)
+typedef struct {
+  ptok_vocab_t *v;
+  volatile int *go;
+  const ptok_bt_tables_t *got;
+} bt_race_arg_t;
+
+static void *bt_race_worker(void *p) {
+  bt_race_arg_t *a = (bt_race_arg_t *)p;
+  while (*a->go == 0) {
+    sched_yield();
+  }
+  a->got = ptok_vocab_get_bt_tables(a->v);
+  return NULL;
+}
+
+/* Threads reaching the first build together all receive the one published table (the rest are freed). */
+static void test_bt_tables_concurrent_first_build(void) {
+  for (int round = 0; round < 20; round++) {
+    ptok_vocab_t *v = build_bt_fixture_vocab();
+    volatile int go = 0;
+    pthread_t th[8];
+    bt_race_arg_t args[8];
+    for (int i = 0; i < 8; i++) {
+      args[i].v = v;
+      args[i].go = &go;
+      args[i].got = NULL;
+      assert(pthread_create(&th[i], NULL, bt_race_worker, &args[i]) == 0);
+    }
+    go = 1;
+    for (int i = 0; i < 8; i++) {
+      assert(pthread_join(th[i], NULL) == 0);
+    }
+    const ptok_bt_tables_t *pub = ptok_vocab_get_bt_tables(v);
+    for (int i = 0; i < 8; i++) {
+      assert(args[i].got == pub);
+    }
+    ptok_vocab_free(v);
+  }
+}
+#endif
+
 static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
   /* Build a `CL100K` Byte-Level BPE vocab containing:
      - Rank inversion: `"bc"` (rank 260) < `"ab"` (rank 261), `"bca"` (rank 262) < `"abc"` (rank 263)
@@ -3230,6 +3484,11 @@ int main(void) {
   test_small_thread_stack_safety();
   test_hf_json_v2_unigram_and_parallel();
   test_linear_backtrack_seam_parallel_and_decode_canary();
+  test_bt_tables_and_encoder_match_reference();
+  test_bt_tables_are_built_lazily();
+#if !defined(_WIN32)
+  test_bt_tables_concurrent_first_build();
+#endif
   test_phase4_v3_wordpiece_unorm_clip_bitset();
   test_hf_json_untyped_model_inference();
   test_bert_chunked_path_matches_general_path();

@@ -461,6 +461,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
     free(enc->large_cache[s].toks);
   }
   free(enc->lin_memo);
+  free(enc->bt_memo);
   free(enc->piece_cache);
   free(enc->pair_cache);
   free(enc->alive);
@@ -1392,7 +1393,697 @@ static ptok_status_t bpe_merge_linear_backtrack(
     enc->prev_idx, enc->cur_tok, enc->next_idx,
     piece, piece_len, out_tokens, out_cap, io_pos, out_ok);
 }
+#endif
 
+/* ============================================================================
+   Exact backtracking BPE for `PTOK_MODEL_BPE_BYTES` (the algorithm of github/rust-gems `bpe`).
+   By `PtokBpeSpec.theorem_pair_verified_bpe_encode_piece`, a token sequence that spells the piece is its greedy
+   BPE encoding when every adjacent pair is valid (the two tokens' bytes encode back to the same two tokens) and,
+   for a single token, the token encodes to itself. This encoder searches for such a sequence:
+   - at each position it takes the longest usable token from a byte trie, then shorter prefix tokens through
+     `next_prefix` while the pair with the previous token is invalid;
+   - when no candidate fits, it marks the position dead and retries the previous position with a shorter token.
+   Pair validity is decided by walking the two tokens' canonical splits (`ptok_bt_valid_pair`) instead of
+   encoding their bytes again, and is memoized per encoder. Text without spaces (Japanese, Chinese, Thai) makes
+   long pieces, where this is several times faster than merging. ASCII pieces keep the merge paths above.
+   ============================================================================ */
+
+/* Marks a failed build so it is not retried; never dereferenced. */
+static const uint32_t ptok_bt_unavailable_tag = 0U;
+#define PTOK_BT_UNAVAILABLE ((void *)&ptok_bt_unavailable_tag)
+
+void ptok_bt_tables_free(ptok_bt_tables_t *bt) {
+  if (bt == NULL || (void *)bt == PTOK_BT_UNAVAILABLE) {
+    return;
+  }
+  free(bt->split_left);
+  free(bt->split_right);
+  free(bt->next_prefix);
+  free(bt->node_tok);
+  free(bt->canon);
+  free(bt->edges);
+  free(bt->utf8_3_node);
+  free(bt->utf8_3_best);
+  free(bt->char_edges);
+  free(bt);
+}
+
+static inline uint32_t bt_mix32(uint64_t k) {
+  return (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> 32U);
+}
+
+static uint32_t bt_canon_get(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+  uint32_t h = bt_mix32(((uint64_t)left << 32U) | (uint64_t)right) & bt->canon_mask;
+  for (;;) {
+    const ptok_bt_pair_slot_t *s = &bt->canon[h];
+    if (s->merged == PTOK_RANK_NONE) {
+      return PTOK_RANK_NONE;
+    }
+    if (s->left == left && s->right == right) {
+      return s->merged;
+    }
+    h = (h + 1U) & bt->canon_mask;
+  }
+}
+
+/* Trie edges live in buckets of `PTOK_BT_EDGE_BUCKET` slots (32 bytes). A key goes to the first bucket with a
+   free slot, starting at its home bucket, and slots are never removed, so a lookup can stop at the first bucket
+   that has a free slot. One bucket is read per lookup almost always, which keeps misses (one ends every
+   longest-match walk) as cheap as hits. */
+#define PTOK_BT_EDGE_BUCKET 4U
+
+static inline uint32_t bt_edge_home(uint32_t key, uint32_t edge_mask) {
+  return (bt_mix32(key) & edge_mask) & ~(PTOK_BT_EDGE_BUCKET - 1U);
+}
+
+static inline uint32_t bt_edge_get(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte) {
+  if (node == 0U) {
+    return bt->root_child[byte];
+  }
+  uint32_t key = node * 256U + (uint32_t)byte + 1U;
+  uint32_t b = bt_edge_home(key, bt->edge_mask);
+  for (;;) {
+    const ptok_bt_edge_t *e = &bt->edges[b];
+    uint32_t found = 0U;
+    bool has_free = false;
+    for (uint32_t k = 0U; k < PTOK_BT_EDGE_BUCKET; k++) {
+      found |= (e[k].key == key) ? e[k].child : 0U;
+      has_free |= (e[k].key == 0U);
+    }
+    if (found != 0U || has_free) {
+      return found;
+    }
+    b = (b + PTOK_BT_EDGE_BUCKET) & bt->edge_mask;
+  }
+}
+
+static void bt_edge_put(ptok_bt_edge_t *edges, uint32_t edge_mask, uint32_t key, uint32_t child) {
+  uint32_t b = bt_edge_home(key, edge_mask);
+  for (;;) {
+    for (uint32_t k = 0U; k < PTOK_BT_EDGE_BUCKET; k++) {
+      if (edges[b + k].key == 0U) {
+        edges[b + k].key = key;
+        edges[b + k].child = child;
+        return;
+      }
+    }
+    b = (b + PTOK_BT_EDGE_BUCKET) & edge_mask;
+  }
+}
+
+/* True when `left` followed by `right` is how BPE encodes their concatenated bytes (github/rust-gems
+   `is_valid_token_pair`). It descends the right spine of `left` and the left spine of `right` from the top,
+   and fails as soon as two adjacent parts would merge into a token ranked below the merge that formed the part
+   they belong to (`limit`; the `+ 1` on the right side lets an equal rank on the left win, as the leftmost pair
+   does in BPE). */
+bool ptok_bt_valid_pair(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+  uint32_t limit = UINT32_MAX;
+  for (;;) {
+    uint32_t merged = bt_canon_get(bt, left, right);
+    if (merged != PTOK_RANK_NONE && merged < limit) {
+      return false;
+    }
+    if (left > right) {
+      limit = left;
+      left = bt->split_right[left];
+      if (left == limit) {
+        limit = right + 1U;
+        right = bt->split_left[right];
+        if (right + 1U == limit) {
+          return true;
+        }
+      }
+    } else {
+      limit = right + 1U;
+      right = bt->split_left[right];
+      if (right + 1U == limit) {
+        limit = left;
+        left = bt->split_right[left];
+        if (left == limit) {
+          return true;
+        }
+      }
+    }
+  }
+}
+
+static inline bool bt_is_utf8_3(const uint8_t *p) {
+  return (p[0] & 0xF0U) == 0xE0U && (p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U;
+}
+
+static inline uint32_t bt_utf8_3_idx(const uint8_t *p) {
+  return (((uint32_t)p[0] & 0x0FU) << 12U) | (((uint32_t)p[1] & 0x3FU) << 6U) | ((uint32_t)p[2] & 0x3FU);
+}
+
+/* Character edges live in buckets of two 16-byte slots, like the byte edges. */
+static inline uint32_t bt_char_home(uint32_t node, uint32_t idx, uint32_t char_mask) {
+  return (bt_mix32(((uint64_t)node << 16U) ^ (uint64_t)idx) & char_mask) & ~1U;
+}
+
+static inline const ptok_bt_char_edge_t *bt_char_get(const ptok_bt_tables_t *bt, uint32_t node, uint32_t idx) {
+  uint32_t b = bt_char_home(node, idx, bt->char_mask);
+  for (;;) {
+    const ptok_bt_char_edge_t *e = &bt->char_edges[b];
+    for (uint32_t k = 0U; k < 2U; k++) {
+      if (e[k].node_plus1 == node + 1U && e[k].idx == idx) {
+        return &e[k];
+      }
+    }
+    if (e[0].node_plus1 == 0U || e[1].node_plus1 == 0U) {
+      return NULL;
+    }
+    b = (b + 2U) & bt->char_mask;
+  }
+}
+
+uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes, size_t len) {
+  size_t i = 0U;
+  uint32_t node = 0U;
+  uint32_t best = PTOK_RANK_NONE;
+  if (len >= 3U && bt_is_utf8_3(bytes)) {
+    uint32_t idx = bt_utf8_3_idx(bytes);
+    best = bt->utf8_3_best[idx];
+    node = bt->utf8_3_node[idx];
+    if (node == 0U) {
+      return best;
+    }
+    i = 3U;
+  }
+  while (i < len) {
+    /* A whole 3-byte character in one lookup when the trie has its full path; otherwise one byte at a time. */
+    if (len - i >= 3U && bt_is_utf8_3(bytes + i)) {
+      const ptok_bt_char_edge_t *ce = bt_char_get(bt, node, bt_utf8_3_idx(bytes + i));
+      if (ce != NULL) {
+        if (ce->best != PTOK_RANK_NONE) {
+          best = ce->best;
+        }
+        node = ce->child;
+        i += 3U;
+        continue;
+      }
+    }
+    node = bt_edge_get(bt, node, bytes[i]);
+    if (node == 0U) {
+      break;
+    }
+    if (bt->node_tok[node] != PTOK_RANK_NONE) {
+      best = bt->node_tok[node];
+    }
+    i++;
+  }
+  return best;
+}
+
+/* Greedy BPE of one token's bytes, reporting the last merge: `*out_single` is true when the bytes end as the one
+   token `want`, and then `(*out_left, *out_right)` is the pair merged last. `tok` and `rk` hold `len` entries. */
+static void bt_last_merge(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t want,
+  uint32_t *tok,
+  uint32_t *rk,
+  bool *out_single,
+  uint32_t *out_left,
+  uint32_t *out_right
+) {
+  *out_single = false;
+  *out_left = PTOK_RANK_NONE;
+  *out_right = PTOK_RANK_NONE;
+  /* Byte offsets of each current token, so a pair's bytes are `bytes[starts[i] .. starts[i + 2])`. */
+  size_t count = len;
+  for (size_t i = 0U; i < len; i++) {
+    tok[i] = vocab->byte_to_rank[bytes[i]];
+    rk[i] = (uint32_t)i; /* reused below as start offsets */
+  }
+  uint32_t *starts = rk;
+  uint32_t last_l = PTOK_RANK_NONE, last_r = PTOK_RANK_NONE;
+  while (count >= 2U) {
+    size_t best = 0U;
+    uint32_t best_rank = PTOK_RANK_NONE;
+    for (size_t i = 0U; i + 1U < count; i++) {
+      size_t s = (size_t)starts[i];
+      size_t e = (i + 2U < count) ? (size_t)starts[i + 2U] : len;
+      uint32_t r = ptok_vocab_lookup_bytes(vocab, bytes + s, e - s);
+      if (r < best_rank) {
+        best_rank = r;
+        best = i;
+      }
+    }
+    if (best_rank == PTOK_RANK_NONE) {
+      break;
+    }
+    last_l = tok[best];
+    last_r = tok[best + 1U];
+    tok[best] = best_rank;
+    for (size_t k = best + 1U; k + 1U < count; k++) {
+      tok[k] = tok[k + 1U];
+      starts[k] = starts[k + 1U];
+    }
+    count--;
+  }
+  if (count == 1U && tok[0] == want) {
+    *out_single = true;
+    *out_left = last_l;
+    *out_right = last_r;
+  }
+}
+
+static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
+  if (vocab->model_kind != PTOK_MODEL_BPE_BYTES || vocab->id_table == NULL || vocab->byte_to_rank == NULL ||
+      vocab->max_token_id >= 0x7FFFFFFFU || vocab->max_token_bytes == 0U) {
+    return NULL;
+  }
+  for (uint32_t b = 0U; b < 256U; b++) {
+    if (vocab->byte_to_rank[b] == PTOK_RANK_NONE) {
+      return NULL;
+    }
+  }
+  ptok_bt_tables_t *bt = (ptok_bt_tables_t *)calloc(1U, sizeof(ptok_bt_tables_t));
+  if (bt == NULL) {
+    return NULL;
+  }
+  uint32_t n_ids = vocab->max_token_id + 1U;
+  bt->n_ids = n_ids;
+  size_t mtb = (size_t)vocab->max_token_bytes;
+  bt->split_left = (uint32_t *)malloc((size_t)n_ids * sizeof(uint32_t));
+  bt->split_right = (uint32_t *)malloc((size_t)n_ids * sizeof(uint32_t));
+  bt->next_prefix = (uint32_t *)malloc((size_t)n_ids * sizeof(uint32_t));
+  bt->utf8_3_node = (uint32_t *)calloc(65536U, sizeof(uint32_t));
+  bt->utf8_3_best = (uint32_t *)malloc(65536U * sizeof(uint32_t));
+  uint8_t *usable = (uint8_t *)calloc((size_t)n_ids, 1U);
+  uint32_t *tok = (uint32_t *)malloc(mtb * sizeof(uint32_t));
+  uint32_t *rk = (uint32_t *)malloc(mtb * sizeof(uint32_t));
+  bool ok = bt->split_left != NULL && bt->split_right != NULL && bt->next_prefix != NULL &&
+            bt->utf8_3_node != NULL && bt->utf8_3_best != NULL && usable != NULL && tok != NULL && rk != NULL;
+
+  /* 1. Usable tokens and canonical splits. */
+  uint32_t n_split = 0U;
+  for (uint32_t id = 0U; ok && id < n_ids; id++) {
+    bt->split_left[id] = id;
+    bt->split_right[id] = id;
+    bt->next_prefix[id] = PTOK_RANK_NONE;
+    uint32_t off = vocab->id_table[id].off;
+    uint32_t len = vocab->id_table[id].len;
+    if (off == PTOK_RANK_NONE || len == 0U || (size_t)len > mtb) {
+      continue;
+    }
+    if (len == 1U) {
+      usable[id] = (vocab->byte_to_rank[vocab->blob[off]] == id) ? 1U : 0U;
+      continue;
+    }
+    bool single = false;
+    uint32_t l = PTOK_RANK_NONE, r = PTOK_RANK_NONE;
+    bt_last_merge(vocab, vocab->blob + off, (size_t)len, id, tok, rk, &single, &l, &r);
+    if (single) {
+      usable[id] = 1U;
+      bt->split_left[id] = l;
+      bt->split_right[id] = r;
+      n_split++;
+    }
+  }
+
+  /* 2. Canonical pair table at load factor <= 1/2. */
+  if (ok) {
+    uint32_t cap = 16U;
+    while (cap < 2U * n_split + 2U) {
+      cap *= 2U;
+    }
+    bt->canon = (ptok_bt_pair_slot_t *)malloc((size_t)cap * sizeof(ptok_bt_pair_slot_t));
+    ok = bt->canon != NULL;
+    if (ok) {
+      bt->canon_mask = cap - 1U;
+      for (uint32_t i = 0U; i < cap; i++) {
+        bt->canon[i].merged = PTOK_RANK_NONE;
+      }
+      for (uint32_t id = 0U; id < n_ids; id++) {
+        if (usable[id] == 0U || bt->split_left[id] == id) {
+          continue;
+        }
+        uint32_t h = bt_mix32(((uint64_t)bt->split_left[id] << 32U) | (uint64_t)bt->split_right[id]) & bt->canon_mask;
+        while (bt->canon[h].merged != PTOK_RANK_NONE) {
+          h = (h + 1U) & bt->canon_mask;
+        }
+        bt->canon[h].left = bt->split_left[id];
+        bt->canon[h].right = bt->split_right[id];
+        bt->canon[h].merged = id;
+      }
+    }
+  }
+
+  /* 3. Byte trie of usable tokens. The edge table doubles when it passes half full. */
+  uint32_t node_cap = 1024U;
+  if (ok) {
+    bt->node_tok = (uint32_t *)malloc((size_t)node_cap * sizeof(uint32_t));
+    bt->edge_mask = 1023U;
+    bt->edges = (ptok_bt_edge_t *)calloc(1024U, sizeof(ptok_bt_edge_t));
+    ok = bt->node_tok != NULL && bt->edges != NULL;
+    if (ok) {
+      bt->n_nodes = 1U;
+      bt->node_tok[0] = PTOK_RANK_NONE;
+    }
+  }
+  for (uint32_t id = 0U; ok && id < n_ids; id++) {
+    if (usable[id] == 0U) {
+      continue;
+    }
+    const uint8_t *b = vocab->blob + vocab->id_table[id].off;
+    uint32_t len = vocab->id_table[id].len;
+    uint32_t node = 0U;
+    for (uint32_t i = 0U; ok && i < len; i++) {
+      uint32_t child = bt_edge_get(bt, node, b[i]);
+      if (child == 0U) {
+        if (bt->n_nodes >= PTOK_BT_MAX_NODES) {
+          ok = false;
+          break;
+        }
+        if (bt->n_nodes == node_cap) {
+          uint32_t *grown = (uint32_t *)realloc(bt->node_tok, (size_t)node_cap * 2U * sizeof(uint32_t));
+          if (grown == NULL) {
+            ok = false;
+            break;
+          }
+          bt->node_tok = grown;
+          node_cap *= 2U;
+        }
+        child = bt->n_nodes++;
+        bt->node_tok[child] = PTOK_RANK_NONE;
+        if (node == 0U) {
+          bt->root_child[b[i]] = child;
+        } else {
+          uint32_t used_edges = bt->n_nodes - 1U; /* upper bound on the edges in the table */
+          if (2U * used_edges > bt->edge_mask + 1U) {
+            uint32_t new_cap = (bt->edge_mask + 1U) * 2U;
+            ptok_bt_edge_t *ne = (ptok_bt_edge_t *)calloc((size_t)new_cap, sizeof(ptok_bt_edge_t));
+            if (ne == NULL) {
+              ok = false;
+              break;
+            }
+            for (uint32_t k = 0U; k <= bt->edge_mask; k++) {
+              if (bt->edges[k].key != 0U) {
+                bt_edge_put(ne, new_cap - 1U, bt->edges[k].key, bt->edges[k].child);
+              }
+            }
+            free(bt->edges);
+            bt->edges = ne;
+            bt->edge_mask = new_cap - 1U;
+          }
+          bt_edge_put(bt->edges, bt->edge_mask, node * 256U + (uint32_t)b[i] + 1U, child);
+        }
+      }
+      node = child;
+    }
+    if (ok) {
+      bt->node_tok[node] = id;
+    }
+  }
+
+  /* 4. Next shorter prefix of each usable token, and the 3-byte UTF-8 table. */
+  for (uint32_t id = 0U; ok && id < n_ids; id++) {
+    uint32_t len = vocab->id_table[id].len;
+    if (usable[id] == 0U || len < 2U) {
+      continue;
+    }
+    const uint8_t *b = vocab->blob + vocab->id_table[id].off;
+    uint32_t node = 0U;
+    for (uint32_t i = 0U; i + 1U < len; i++) {
+      node = bt_edge_get(bt, node, b[i]);
+      if (bt->node_tok[node] != PTOK_RANK_NONE) {
+        bt->next_prefix[id] = bt->node_tok[node];
+      }
+    }
+  }
+  for (uint32_t b0 = 0xE0U; ok && b0 <= 0xEFU; b0++) {
+    for (uint32_t b1 = 0x80U; b1 <= 0xBFU; b1++) {
+      for (uint32_t b2 = 0x80U; b2 <= 0xBFU; b2++) {
+        uint32_t idx = ((b0 & 0x0FU) << 12U) | ((b1 & 0x3FU) << 6U) | (b2 & 0x3FU);
+        uint32_t n1 = bt->root_child[b0];
+        uint32_t best = bt->node_tok[n1];
+        uint32_t n2 = bt_edge_get(bt, n1, (uint8_t)b1);
+        uint32_t n3 = 0U;
+        if (n2 != 0U) {
+          if (bt->node_tok[n2] != PTOK_RANK_NONE) {
+            best = bt->node_tok[n2];
+          }
+          n3 = bt_edge_get(bt, n2, (uint8_t)b2);
+          if (n3 != 0U && bt->node_tok[n3] != PTOK_RANK_NONE) {
+            best = bt->node_tok[n3];
+          }
+        }
+        bt->utf8_3_node[idx] = n3;
+        bt->utf8_3_best[idx] = best;
+      }
+    }
+  }
+
+  /* 5. Character edges: every non-root node with a full 3-byte UTF-8 path below it. Counted first, then placed
+     at load factor <= 1/2. */
+  for (int pass = 0; ok && pass < 2; pass++) {
+    uint32_t count = 0U;
+    for (uint32_t k = 0U; k <= bt->edge_mask; k++) {
+      uint32_t key = bt->edges[k].key;
+      if (key == 0U || ((key - 1U) & 0xF0U) != 0xE0U) {
+        continue;
+      }
+      uint32_t parent = (key - 1U) >> 8U;
+      uint32_t b0 = (key - 1U) & 0xFFU;
+      uint32_t n1 = bt->edges[k].child;
+      for (uint32_t b1 = 0x80U; b1 <= 0xBFU; b1++) {
+        uint32_t n2 = bt_edge_get(bt, n1, (uint8_t)b1);
+        if (n2 == 0U) {
+          continue;
+        }
+        for (uint32_t b2 = 0x80U; b2 <= 0xBFU; b2++) {
+          uint32_t n3 = bt_edge_get(bt, n2, (uint8_t)b2);
+          if (n3 == 0U) {
+            continue;
+          }
+          count++;
+          if (pass == 1) {
+            uint32_t best = bt->node_tok[n3];
+            if (best == PTOK_RANK_NONE) {
+              best = (bt->node_tok[n2] != PTOK_RANK_NONE) ? bt->node_tok[n2] : bt->node_tok[n1];
+            }
+            uint32_t idx = ((b0 & 0x0FU) << 12U) | ((b1 & 0x3FU) << 6U) | (b2 & 0x3FU);
+            uint32_t b = bt_char_home(parent, idx, bt->char_mask);
+            for (;;) {
+              if (bt->char_edges[b].node_plus1 == 0U) {
+                break;
+              }
+              if (bt->char_edges[b + 1U].node_plus1 == 0U) {
+                b++;
+                break;
+              }
+              b = (b + 2U) & bt->char_mask;
+            }
+            bt->char_edges[b].node_plus1 = parent + 1U;
+            bt->char_edges[b].idx = idx;
+            bt->char_edges[b].child = n3;
+            bt->char_edges[b].best = best;
+          }
+        }
+      }
+    }
+    if (pass == 0) {
+      uint32_t cap = 16U;
+      while (cap < 2U * count + 2U) {
+        cap *= 2U;
+      }
+      bt->char_edges = (ptok_bt_char_edge_t *)calloc((size_t)cap, sizeof(ptok_bt_char_edge_t));
+      ok = bt->char_edges != NULL;
+      bt->char_mask = cap - 1U;
+    }
+  }
+
+  free(usable);
+  free(tok);
+  free(rk);
+  if (!ok) {
+    ptok_bt_tables_free(bt);
+    return NULL;
+  }
+  return bt;
+}
+
+const ptok_bt_tables_t *ptok_vocab_get_bt_tables(const ptok_vocab_t *vocab) {
+  if (vocab == NULL) {
+    return NULL;
+  }
+#ifdef PTOK_CBMC
+  if (vocab->lazy_bt_tables == NULL) {
+    ptok_bt_tables_t *built = bt_build_tables(vocab);
+    ((ptok_vocab_t *)vocab)->lazy_bt_tables = (built != NULL) ? (void *)built : PTOK_BT_UNAVAILABLE;
+  }
+  void *cur = vocab->lazy_bt_tables;
+#else
+  void *cur = ptok_atomic_ptr_load_acq(&vocab->lazy_bt_tables);
+  if (cur == NULL) {
+    ptok_bt_tables_t *built = bt_build_tables(vocab);
+    void *mine = (built != NULL) ? (void *)built : PTOK_BT_UNAVAILABLE;
+    void *actual = NULL;
+    ptok_vocab_t *mut_v = (ptok_vocab_t *)vocab;
+    if (ptok_atomic_ptr_cas_null(&mut_v->lazy_bt_tables, mine, &actual)) {
+      cur = mine;
+    } else {
+      ptok_bt_tables_free(built); /* another thread published first */
+      cur = actual;
+    }
+  }
+#endif
+  return (cur == PTOK_BT_UNAVAILABLE) ? NULL : (const ptok_bt_tables_t *)cur;
+}
+
+static inline bool bt_valid_pair_memo(const ptok_bt_tables_t *bt, uint64_t *memo, uint32_t left, uint32_t right) {
+  if (memo == NULL) {
+    return ptok_bt_valid_pair(bt, left, right);
+  }
+  /* IDs are below 2^31, so the key fits in 62 bits; bit 1 marks a filled slot and bit 0 holds the answer. */
+  uint64_t key = ((uint64_t)left << 31U) | (uint64_t)right;
+  size_t h = (size_t)((key * 0x9E3779B97F4A7C15ULL) >> (64U - PTOK_BT_MEMO_BITS));
+  uint64_t e = memo[h];
+  if ((e & 2U) != 0U && (e >> 2U) == key) {
+    return (e & 1U) != 0U;
+  }
+  bool valid = ptok_bt_valid_pair(bt, left, right);
+  memo[h] = (key << 2U) | 2U | (valid ? 1U : 0U);
+  return valid;
+}
+
+ptok_status_t ptok_bt_encode_piece(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos,
+  bool *out_used
+) {
+  *out_used = false;
+  if (piece_len == 0U) {
+    *out_used = true;
+    return PTOK_OK;
+  }
+  const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(vocab);
+  if (bt == NULL) {
+    return PTOK_OK;
+  }
+
+  /* `stack` holds the chosen tokens; `dead[p]` marks a position from which the rest cannot be encoded. */
+  enum { BT_STACK_BYTES = 256 };
+  uint32_t stack_buf[BT_STACK_BYTES];
+  uint8_t dead_buf[BT_STACK_BYTES];
+  uint32_t *stack = stack_buf;
+  uint8_t *dead = dead_buf;
+  uint32_t *heap_stack = NULL;
+  uint8_t *heap_dead = NULL;
+  uint64_t *memo = NULL;
+  if (opt_enc != NULL) {
+    if (opt_enc->bt_memo == NULL) {
+      opt_enc->bt_memo = (uint64_t *)calloc((size_t)1U << PTOK_BT_MEMO_BITS, sizeof(uint64_t));
+    }
+    memo = opt_enc->bt_memo;
+  }
+  if (piece_len > (size_t)BT_STACK_BYTES) {
+    if (opt_enc != NULL && ensure_encoder_scratch(opt_enc, piece_len)) {
+      stack = opt_enc->cur_tok;
+      dead = opt_enc->alive;
+    } else {
+      heap_stack = (uint32_t *)malloc(piece_len * sizeof(uint32_t));
+      heap_dead = (uint8_t *)malloc(piece_len);
+      if (heap_stack == NULL || heap_dead == NULL) {
+        free(heap_stack);
+        free(heap_dead);
+        return PTOK_OK; /* the caller falls back to merging */
+      }
+      stack = heap_stack;
+      dead = heap_dead;
+    }
+  }
+  memset(dead, 0, piece_len);
+
+  size_t depth = 0U;
+  size_t pos = 0U;
+  uint32_t next = ptok_bt_longest_prefix(bt, piece, piece_len);
+  bool failed = false;
+  while (next != PTOK_RANK_NONE) {
+    uint32_t cand = next;
+    uint32_t last = (depth > 0U) ? stack[depth - 1U] : PTOK_RANK_NONE;
+    for (;;) {
+      size_t end = pos + (size_t)vocab->id_table[cand].len;
+      if ((end == piece_len || dead[end] == 0U) &&
+          (last == PTOK_RANK_NONE || bt_valid_pair_memo(bt, memo, last, cand))) {
+        stack[depth++] = cand;
+        pos = end;
+        next = (pos < piece_len) ? ptok_bt_longest_prefix(bt, piece + pos, piece_len - pos) : PTOK_RANK_NONE;
+        break;
+      }
+      uint32_t shorter = bt->next_prefix[cand];
+      if (shorter != PTOK_RANK_NONE) {
+        cand = shorter;
+        continue;
+      }
+      /* Nothing fits here: give up this position and retry the previous one with a shorter token. */
+      dead[pos] = 1U;
+      if (depth == 0U) {
+        failed = true;
+        next = PTOK_RANK_NONE;
+        break;
+      }
+      depth--;
+      pos -= (size_t)vocab->id_table[last].len;
+      next = last; /* its end is now dead, so the loop moves on to its shorter prefixes */
+      break;
+    }
+  }
+  ptok_status_t st = PTOK_OK;
+  if (!failed && pos == piece_len) {
+    size_t wp = *io_pos;
+    size_t next_wp = 0U;
+    if (!checked_add_sz(wp, depth, &next_wp)) {
+      st = PTOK_ERR_BUFFER_TOO_SMALL;
+    } else {
+      if (next_wp <= out_cap && out_tokens != NULL) {
+        memcpy(out_tokens + wp, stack, depth * sizeof(uint32_t));
+      }
+      *io_pos = next_wp;
+      *out_used = true;
+    }
+  }
+  free(heap_stack);
+  free(heap_dead);
+  return st;
+}
+
+ptok_status_t ptok_bpe_merge_reference(
+  const ptok_vocab_t *vocab,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  if (piece_len == 0U) {
+    return PTOK_OK;
+  }
+  if (piece_len <= PTOK_SMALL_BPE_MAX) {
+    return bpe_merge_small_stack_cached(vocab, piece, piece_len, out_tokens, out_cap, io_pos, NULL, 0U, 0U);
+  }
+  ptok_encoder_t tmp_enc;
+  memset(&tmp_enc, 0, sizeof(tmp_enc));
+  tmp_enc.vocab = vocab;
+  tmp_enc.cache_gen = 1U;
+  tmp_enc.pair_cache_gen = 1U;
+  ptok_status_t st = bpe_merge_large_heap(&tmp_enc, piece, piece_len, out_tokens, out_cap, io_pos);
+  free(tmp_enc.alive);
+  free(tmp_enc.prev_idx);
+  free(tmp_enc.next_idx);
+  free(tmp_enc.cur_tok);
+  free(tmp_enc.heap);
+  return st;
+}
+
+#ifndef PTOK_CBMC
 static inline uint64_t large_piece_fp64(const uint8_t *piece, size_t piece_len) {
   uint64_t w0 = 0ULL, wm = 0ULL, we = 0ULL;
   memcpy(&w0, piece, 8U);
@@ -1904,6 +2595,15 @@ static inline void populate_piece_cache_from_out(
   }
 }
 
+static inline bool piece_has_high_byte(const uint8_t *piece, size_t piece_len) {
+  for (size_t i = 0U; i < piece_len; i++) {
+    if (piece[i] >= 0x80U) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static inline ptok_status_t encode_piece_into(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,
@@ -2138,11 +2838,27 @@ static inline ptok_status_t encode_piece_into(
   return bpe_merge_small_stack_cached(
     vocab, piece, piece_len, out_tokens, out_cap, io_pos, cache_slot, cgen, h32);
 #else
+  size_t start_wp = *io_pos;
+  /* Pieces with non-ASCII bytes (long runs of text without spaces) take the backtracking encoder; it reports
+     `bt_used == false` when its tables are unavailable, and the merge paths below run instead. */
+  if (piece_has_high_byte(piece, piece_len)) {
+    bool bt_used = false;
+    ptok_status_t bst = ptok_bt_encode_piece(
+      vocab, opt_enc, piece, piece_len, out_tokens, out_cap, io_pos, &bt_used);
+    if (bst != PTOK_OK) {
+      return bst;
+    }
+    if (bt_used) {
+      populate_piece_cache_from_out(
+        cache_slot, cgen, h32, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos);
+      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, start_wp, *io_pos, false);
+      return PTOK_OK;
+    }
+  }
   if (piece_len <= PTOK_SMALL_BPE_MAX) {
     return bpe_merge_small_stack_cached(
       vocab, piece, piece_len, out_tokens, out_cap, io_pos, cache_slot, cgen, h32);
   }
-  size_t start_wp = *io_pos;
   if (is_homogeneous_piece(piece, piece_len)) {
     bool fast_ok = true;
     ptok_status_t hst = bpe_merge_homogeneous_exact(

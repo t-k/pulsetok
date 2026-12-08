@@ -1,0 +1,14 @@
+encoding	script	length	repetition	api
+o200k_base	kana_kanji	medium_17_64	none	encode
+cl100k_base	kana_kanji	medium_17_64	none	encode
+o200k_base	kana_kanji	long_65_128	none	encode_ordinary
+cl100k_base	kana_kanji	xlong_129_4000	none	encode_batch_threads
+o200k_base	kana_kanji	xlong_129_4000	one_char_repeated	encode
+cl100k_base	emoji	long_65_128	one_char_repeated	encode
+o200k_base	mixed	xlong_129_4000	word_repeated	encode_batch_threads
+r50k_base	kana_kanji	medium_17_64	none	encode
+o200k_base	hangul	long_65_128	none	count
+cl100k_base	thai	xlong_129_4000	none	encode
+o200k_base	combining	medium_17_64	none	encode
+p50k_base	cyrillic	short_3_16	none	encode
+o200k_base	ascii	xlong_129_4000	one_char_repeated	encode

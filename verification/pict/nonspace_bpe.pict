@@ -1,0 +1,6 @@
+# Backtracking BPE on text without spaces, compared with tiktoken 0.14.0
+encoding: r50k_base, p50k_base, cl100k_base, o200k_base
+script: ascii, cyrillic, kana_kanji, hangul, thai, emoji, mixed, combining
+length: short_3_16, medium_17_64, long_65_128, xlong_129_4000
+repetition: none, one_char_repeated, word_repeated
+api: encode, encode_ordinary, encode_batch_threads, count

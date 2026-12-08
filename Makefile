@@ -50,12 +50,19 @@ $(SHLIB_TARGET): $(LIB_SRCS) $(LIB_HEADERS)
 # The same tests with a four-slot BERT chunk cache, so that every lookup shares its set with other chunks.
 build/test_main_small_cache: $(LIB_SRCS) $(LIB_HEADERS) test/test_main.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DPTOK_BERT_CHUNK_CACHE_CAP=4U -DPTOK_BERT_WIDE_CACHE_CAP=2U \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DPTOK_BERT_CHUNK_CACHE_CAP=4U -DPTOK_BERT_WIDE_CACHE_CAP=2U -DPTOK_BT_MEMO_BITS=2U \
 	  $(LIB_SRCS) test/test_main.c $(LDFLAGS_PLAT) -o build/test_main_small_cache
 
-test: build/test_main build/test_main_small_cache build/ptok_cli
+# Backtracking tables refused by their node limit: every piece takes the merge paths.
+build/test_main_no_bt: $(LIB_SRCS) $(LIB_HEADERS) test/test_main.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DPTOK_BT_MAX_NODES=8U \
+	  $(LIB_SRCS) test/test_main.c $(LDFLAGS_PLAT) -o build/test_main_no_bt
+
+test: build/test_main build/test_main_small_cache build/test_main_no_bt build/ptok_cli
 	./build/test_main
 	./build/test_main_small_cache
+	./build/test_main_no_bt
 
 diff-test: build/ptok_cli $(SHLIB_TARGET)
 	sh scripts/run-diff-test.sh

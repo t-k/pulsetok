@@ -346,7 +346,56 @@ struct ptok_vocab {
 #else
   ptok_atomic_ptr lazy_lin_masks;
 #endif
+  /* Lazy immutable tables for the backtracking BPE encoder (`ptok_bt_tables_t`), built on the first piece with
+     a byte >= 0x80 */
+#ifdef PTOK_CBMC
+  void *lazy_bt_tables;
+#else
+  ptok_atomic_ptr lazy_bt_tables;
+#endif
 };
+
+/* Tables for the exact backtracking BPE encoder of `PTOK_MODEL_BPE_BYTES` vocabularies (see `ptok_bpe.c`).
+   Token IDs are ranks. A token is usable when its own bytes encode to itself; only usable tokens are in the trie,
+   the canonical pair table, and the prefix chains. */
+#ifndef PTOK_BT_MAX_NODES
+#define PTOK_BT_MAX_NODES (1U << 23)
+#endif
+#ifndef PTOK_BT_MEMO_BITS
+#define PTOK_BT_MEMO_BITS 18U
+#endif
+typedef struct ptok_bt_pair_slot {
+  uint32_t left;
+  uint32_t right;
+  uint32_t merged; /* `PTOK_RANK_NONE` marks an empty slot */
+} ptok_bt_pair_slot_t;
+typedef struct ptok_bt_edge {
+  uint32_t key; /* parent node * 256 + byte + 1; 0 marks an empty slot */
+  uint32_t child;
+} ptok_bt_edge_t;
+typedef struct ptok_bt_char_edge {
+  uint32_t node_plus1; /* 0 marks an empty slot */
+  uint32_t idx;        /* 16 payload bits of a 3-byte UTF-8 sequence */
+  uint32_t child;      /* node after the 3 bytes */
+  uint32_t best;       /* deepest usable token within the 3 bytes, or `PTOK_RANK_NONE` */
+} ptok_bt_char_edge_t;
+typedef struct ptok_bt_tables {
+  uint32_t n_ids;              /* max_token_id + 1 */
+  uint32_t n_nodes;            /* trie nodes, node 0 is the root */
+  uint32_t canon_mask;
+  uint32_t edge_mask;
+  uint32_t *split_left;        /* [n_ids] left side of the last merge forming the token; the token itself if none */
+  uint32_t *split_right;       /* [n_ids] right side, likewise */
+  uint32_t *next_prefix;       /* [n_ids] longest proper prefix that is a usable token, or `PTOK_RANK_NONE` */
+  uint32_t *node_tok;          /* [n_nodes] usable token ending at the node, or `PTOK_RANK_NONE` */
+  ptok_bt_pair_slot_t *canon;  /* (left, right) of each canonical split -> merged token */
+  ptok_bt_edge_t *edges;       /* trie edges in open addressing */
+  uint32_t *utf8_3_node;       /* [65536] node after a 3-byte UTF-8 sequence, indexed by its 16 payload bits; 0 if none */
+  uint32_t *utf8_3_best;       /* [65536] longest usable token within those 3 bytes */
+  ptok_bt_char_edge_t *char_edges; /* (node, 3-byte UTF-8 sequence) -> node after it, for every such full path */
+  uint32_t char_mask;
+  uint32_t root_child[256];
+} ptok_bt_tables_t;
 
 /* Static 512 KiB 3-byte & 4-byte prefix length bitmasks (`bit (L - 1)` for `3 <= L <= 32`, `bit 0` for `L > 32`) */
 typedef struct ptok_lin_prefix_masks {
@@ -562,6 +611,7 @@ struct ptok_encoder {
   uint32_t pair_cache_gen;
   ptok_dyn_pair_cache_slot_t *pair_cache;
   ptok_lin_bpe_memo_t *lin_memo;
+  uint64_t *bt_memo; /* pair-validity memo of the backtracking encoder, `1 << PTOK_BT_MEMO_BITS` slots */
   size_t large_cache_alloc_bytes;
   uint32_t large_cache_hand;
   ptok_large_piece_slot_t large_cache[PTOK_LARGE_CACHE_SLOTS];
@@ -622,6 +672,28 @@ bool ptok_vocab_lookup_pair_merge(
 uint32_t ptok_crc32c_compute(const uint8_t *data, size_t len);
 void populate_special_masks(ptok_vocab_t *v);
 const ptok_lin_prefix_masks_t *ptok_vocab_get_lin_masks(const ptok_vocab_t *vocab);
+const ptok_bt_tables_t *ptok_vocab_get_bt_tables(const ptok_vocab_t *vocab);
+void ptok_bt_tables_free(ptok_bt_tables_t *bt);
+bool ptok_bt_valid_pair(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
+uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes, size_t len);
+ptok_status_t ptok_bt_encode_piece(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *opt_enc,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos,
+  bool *out_used
+);
+ptok_status_t ptok_bpe_merge_reference(
+  const ptok_vocab_t *vocab,
+  const uint8_t *piece,
+  size_t piece_len,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+);
 
 /* Raw builder item types shared between `.tiktoken` and HuggingFace `tokenizer.json` loaders */
 typedef struct ptok_build_tok {

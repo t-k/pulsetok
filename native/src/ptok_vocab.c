@@ -2144,9 +2144,11 @@ void ptok_vocab_free(ptok_vocab_t *vocab) {
   }
 #ifdef PTOK_CBMC
   free(vocab->lazy_lin_masks);
+  ptok_bt_tables_free((ptok_bt_tables_t *)vocab->lazy_bt_tables);
 #else
   void *lin_masks = ptok_atomic_ptr_load_rlx(&vocab->lazy_lin_masks);
   free(lin_masks);
+  ptok_bt_tables_free((ptok_bt_tables_t *)ptok_atomic_ptr_load_rlx(&vocab->lazy_bt_tables));
 #endif
   free(vocab->owned_pair_merges);
   free(vocab->owned_unigram_nodes);

@@ -106,6 +106,30 @@ def render(report):
                                 {"tokie (ndarray)": "tokie_u32_mbs", "tf-text FastBertTokenizer": "tf_text_fast_bert_mbs",
                                  "BlingFire": "blingfire_buf_mbs"}))
 
+    real_rows = report.get("real_text_workloads") or []
+    if real_rows:
+        lines.extend((
+            "", "## Real documents, short texts and chat prompts · single-thread Python list", "",
+            "Non-repeating text. pulsetok and splintr clear their caches before each whole-document call. "
+            "Short texts and chat prompts are encoded one call per text with caches kept. "
+            "`*` marks an engine whose IDs differ from the first engine in the row.", "",
+            "| Tokenizer | Workload | KiB | Texts | pulsetok | Fastest rival | pulsetok / rival |",
+            "| --- | --- | ---: | ---: | ---: | --- | ---: |",
+        ))
+        for row in real_rows:
+            engines = row["engines"]
+            ours = engines.get("pulsetok", {})
+            rivals = [(name, v) for name, v in engines.items() if name != "pulsetok" and v.get("exact")]
+            best = max(rivals, key=lambda kv: kv[1]["mbs"], default=None)
+            ours_cell = f"{ours.get('mbs', 0):.1f}{'' if ours.get('exact', True) else '*'}"
+            if best is None:
+                rival_cell, ratio = "n/a", "n/a"
+            else:
+                rival_cell = f"{best[0]} {best[1]['mbs']:.1f}"
+                ratio = f"{ours.get('mbs', 0) / best[1]['mbs']:.2f}x" if best[1]["mbs"] else "n/a"
+            lines.append(f"| {row['tokenizer']} | {row['workload']} | {row['bytes'] / 1024:.0f} | {row['texts']} | "
+                         f"{ours_cell} | {rival_cell} | {ratio} |")
+
     lines.extend((
         "", "## Parallel encode · cache diagnostic", "",
         "pulsetok clears its result cache before every call. Gigatoken uses its minimum cache budget and repeats the input on the same encoder. The ratio describes these two cache settings.", "",

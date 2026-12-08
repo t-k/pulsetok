@@ -424,6 +424,7 @@ def main() -> int:
         "workloads": [],
         "phase2_phase3_hf_workloads": [],
         "hf_wordpiece_clip_workloads": [],
+        "real_text_workloads": [],
     }
     default_gt_cache = gt.get_max_cache_bytes()
 
@@ -1059,6 +1060,17 @@ def main() -> int:
 
     n_engines = 8 if HAS_TOKENDAGGER else 7
     out_json = BUILD_DIR / "bench_results.json"
+    # 6. Non-repeating documents, short texts, and chat prompts (tools/bench_real_text.py)
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pulsetok_pkg  # type: ignore[import-not-found]
+
+    # The package must use the extension this run built, not an older copy inside `python/pulsetok`.
+    ext_file = pathlib.Path(pulsetok_pkg._cext.__file__).resolve()
+    assert ext_file == pathlib.Path(_pulsetok_pyext.__file__).resolve(), f"pulsetok imported a stale extension: {ext_file}"
+
+    from tools.bench_real_text import run_section
+
+    report["real_text_workloads"] = run_section(pulsetok_pkg, fetch_hub_tokenizer_json)
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"Saved full {n_engines}-engine benchmark JSON to {out_json}")
     return 0

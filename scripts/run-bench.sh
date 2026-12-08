@@ -55,6 +55,11 @@ esac
   tools/pulsetok_pyext.c \
   $STRIP_LINK \
   -o "build/_pulsetok_pyext${EXTSUF}"
+# The `pulsetok` package imports an extension inside `python/pulsetok` before the one in `build/`, so a
+# copy left there by an in-place build is replaced with this one.
+if [ -f "python/pulsetok/_pulsetok_pyext${EXTSUF}" ]; then
+  cp "build/_pulsetok_pyext${EXTSUF}" "python/pulsetok/_pulsetok_pyext${EXTSUF}"
+fi
 
 # Optionally build TokenDagger 0.1.1 (C++17 + PCRE2 JIT) if pcre2 headers/libs are installed
 TD_ROOT="build/tokendagger_ext/tokendagger-0.1.1"

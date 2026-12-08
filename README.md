@@ -5,7 +5,7 @@
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
 - **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 23,229 differential checks.
-- **Fast**: on English documentation and source code, 12 to 26 times the single-thread throughput of `tiktoken` and 2.7 to 4 times that of the fastest other engine measured; on BERT WordPiece, faster than every other engine measured. Japanese text with the OpenAI encodings is an exception. See [Performance](#performance).
+- **Fast**: on an Apple M5 Max, English documentation and source code encode at 12 to 26 times the single-thread throughput of `tiktoken` and 2.7 to 4 times that of the fastest other engine measured, and BERT WordPiece is the fastest measured, by a narrow margin on Japanese. Japanese text with the OpenAI encodings is an exception, and the margins vary by machine. See [Performance](#performance).
 - **Small and portable**: one native library of about 320 to 340 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).
 
@@ -124,6 +124,10 @@ These inputs do not repeat: a Japanese novel (936 KiB), English documentation fr
 `pulsetok` is not fast on Japanese text with the OpenAI encodings. Japanese sentences have no spaces, so the pre-tokenizer produces long pieces, and `pulsetok`'s merge loop for long non-ASCII pieces runs at about the speed of `tiktoken`'s. Quicktok and splintr-rs are 3 to 9 times faster there.
 
 When the same documents are split into short texts at blank lines and encoded one call at a time, `pulsetok` is the fastest measured engine for English, code, and BERT Japanese, by 1.2 to 1.8 times. Chat prompts with special tokens encode at 83.6 MiB/s for Qwen2.5 (`tokenizers`: 7.4) and 21.7 MiB/s for TinyLlama (`tokenizers`: 8.1).
+
+### On other machines
+
+The benchmark workflow measured the same documents on GitHub-hosted runners for this release. With the OpenAI encodings, `pulsetok` encoded English documentation and source code at 1.4 to 2.8 times the fastest other engine as whole documents and 1.0 to 1.6 times as short texts, and Japanese stayed slower than Quicktok and splintr-rs. With `bert-base-uncased`, tokie was faster on some rows: the Japanese novel on the macOS arm64 runner (`pulsetok` at 0.79 times tokie for the whole document and 0.95 times for short texts) and the English documentation as one document on the Linux x86-64 runner (0.95 times). `pulsetok` was faster on the other BERT rows.
 
 ### Other engines measured
 

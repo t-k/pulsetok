@@ -174,6 +174,7 @@ void ptok_vocab_free(ptok_vocab_t *vocab);
 
 uint32_t ptok_vocab_max_token_id(const ptok_vocab_t *vocab);
 size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab);
+size_t ptok_vocab_assigned_count(const ptok_vocab_t *vocab);
 size_t ptok_vocab_special_count(const ptok_vocab_t *vocab);
 ptok_status_t ptok_vocab_special_info(
   const ptok_vocab_t *vocab,
@@ -182,6 +183,12 @@ ptok_status_t ptok_vocab_special_info(
   size_t *out_len,
   uint32_t *out_token_id,
   bool *out_is_special
+);
+ptok_status_t ptok_vocab_special_raw_key(
+  const ptok_vocab_t *vocab,
+  size_t index,
+  const uint8_t **out_bytes,
+  size_t *out_len
 );
 ptok_profile_t ptok_vocab_profile(const ptok_vocab_t *vocab);
 ptok_model_kind_t ptok_vocab_model_kind(const ptok_vocab_t *vocab);
@@ -325,6 +332,13 @@ ptok_status_t ptok_encode_single_piece(
 );
 
 ptok_status_t ptok_encode_single_token(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t *out_token
+);
+
+ptok_status_t ptok_encode_mergeable_token(
   const ptok_vocab_t *vocab,
   const uint8_t *bytes,
   size_t len,

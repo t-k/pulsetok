@@ -1480,6 +1480,247 @@ def verify_phase4_hf_and_dropin_oracle() -> int:
             pass
     checks += 5
 
+    # 6. Round-2 Review Regression Suite:
+    #    - Direct `Tokenizer.from_file("foo.ptok")` + warm `.ptok` cache hit proof (no silent rebuild)
+    #    - Disallowed special `"bc"` NOT masked by longer non-special `AddedToken("abc", normalized=False)`
+    #    - Shared `model.vocab` ∩ `added_tokens` IDs (`"##s"` in WordPiece & `"ca"` in BPE merges)
+    #    - Normalized `AddedToken("HELLO", normalized=True)` `token_to_id` vs `id_to_token` across `.ptok`
+    #    - All-or-nothing ByteLevel `AddedToken("Ġ🚀")` decode/id_to_token/token_to_id parity
+    #    - `0o777` / symlinked cache dir rejection & `from_pretrained` mutable-revision online revalidation
+    import email.message
+    import io
+    import urllib.error as _uerr
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = pathlib.Path(td)
+        priv_cache = td_p / "priv_cache"
+        priv_cache.mkdir(mode=0o700)
+        old_env_cache = os.environ.get("PULSETOK_CACHE_DIR")
+        os.environ["PULSETOK_CACHE_DIR"] = str(priv_cache)
+        try:
+            # (a) Direct `.ptok` load & warm cache hit proof (monkeypatching `from_hf_json_str` & `from_tiktoken_mem`)
+            jfile = td_p / "warm_test.json"
+            jfile.write_text(hf_pp.to_str(), encoding="utf-8")
+            t_cold = pt.Tokenizer.from_file(jfile, cache_ptok=True)
+            direct_ptok = td_p / "direct_saved.ptok"
+            direct_ptok.write_bytes(t_cold._core.to_ptok_bytes())
+            t_direct = pt.Tokenizer.from_file(direct_ptok)
+            assert t_direct.encode("Hello worlds", add_special_tokens=True) == [1, 3, 4, 5, 2]
+
+            orig_cext = pt._cext
+
+            class _WarmOnlyEncoderProxy:
+                def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+                    return orig_cext.Encoder(*args, **kwargs)
+
+                @staticmethod
+                def from_hf_json_str(_s: str) -> Any:
+                    raise AssertionError("Warm .ptok cache unexpectedly fell back to from_hf_json_str!")
+
+                @staticmethod
+                def from_tiktoken_mem(*_a: Any) -> Any:
+                    raise AssertionError("Warm tiktoken .ptok cache unexpectedly fell back to from_tiktoken_mem!")
+
+            import types
+
+            with pt._CACHE_LOCK:
+                pt._ENCODING_CACHE.pop("gpt2", None)
+            _ = pt.get_encoding("gpt2")  # populate `.ptok` cache in `priv_cache`
+            with pt._CACHE_LOCK:
+                pt._ENCODING_CACHE.pop("gpt2", None)
+
+            pt._cext = types.SimpleNamespace(Encoder=_WarmOnlyEncoderProxy)  # type: ignore[assignment]
+            try:
+                t_warm = pt.Tokenizer.from_file(jfile, cache_ptok=True)
+                assert t_warm.encode("Hello worlds", add_special_tokens=True) == [1, 3, 4, 5, 2]
+                g2_warm = pt.get_encoding("gpt2")
+                assert g2_warm.encode("hello world") == tiktoken.get_encoding("gpt2").encode("hello world")
+            finally:
+                pt._cext = orig_cext  # type: ignore[assignment]
+            checks += 3
+        finally:
+            if old_env_cache is None:
+                os.environ.pop("PULSETOK_CACHE_DIR", None)
+            else:
+                os.environ["PULSETOK_CACHE_DIR"] = old_env_cache
+
+        # (b) Disallowed special `"bc"` inside longer non-special `AddedToken("abc", normalized=False)`
+        hf_ov = HFTokenizer(models.BPE(vocab={"a": 0, "b": 1, "c": 2}, merges=[]))
+        hf_ov.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_ov.add_tokens([AddedToken("abc", special=False, normalized=False)])
+        hf_ov.add_special_tokens([AddedToken("bc", special=True, normalized=False)])
+        pt_ov = pt.Tokenizer.from_str(hf_ov.to_str())
+        ov_enc = pt_ov.as_tiktoken()
+        assert pt_ov.encode("abc") == [3]
+        assert ov_enc.encode("abc", allowed_special="all") == [3]
+        assert ov_enc.encode("abc", disallowed_special=()) == [3]
+        for fn in (
+            lambda: ov_enc.encode("abc"),
+            lambda: ov_enc.encode("abc", allowed_special=set(), disallowed_special={"bc"}),
+            lambda: ov_enc.encode_batch(["a", "abc"]),
+            lambda: ov_enc.count("abc"),
+            lambda: ov_enc.count_batch(["a", "abc"]),
+        ):
+            try:
+                fn()
+                raise AssertionError("Expected ValueError for disallowed 'bc' inside 'abc'")
+            except ValueError as exc:
+                assert "'bc'" in str(exc)
+        checks += 8
+
+        # (c) Shared `model.vocab` ∩ `added_tokens` IDs in WordPiece (`"##s"`) and BPE merges (`"ca"`)
+        hf_swp = HFTokenizer(
+            models.WordPiece(vocab={"[UNK]": 0, "cat": 1, "##s": 2}, unk_token="[UNK]")
+        )
+        hf_swp.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_swp.decoder = decoders.WordPiece(prefix="##", cleanup=False)
+        hf_swp.add_tokens([AddedToken("##s", special=False)])
+        hf_swp_r = HFTokenizer.from_str(hf_swp.to_str())
+        pt_swp = pt.Tokenizer.from_str(hf_swp.to_str())
+        assert pt_swp.encode("cats") == hf_swp_r.encode("cats", add_special_tokens=False).ids == [1, 2]
+        assert pt_swp.get_vocab_size(False) == hf_swp_r.get_vocab_size(False) == 3
+        assert pt_swp.get_vocab_size(True) == hf_swp_r.get_vocab_size(True) == 3
+        assert pt_swp.token_to_id("##s") == hf_swp_r.token_to_id("##s") == 2
+        assert pt_swp.id_to_token(2) == hf_swp_r.id_to_token(2) == "##s"
+
+        hf_sbpe = HFTokenizer(
+            models.BPE(vocab={"c": 0, "a": 1, "b": 2, "ca": 3}, merges=[("c", "a")])
+        )
+        hf_sbpe.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_sbpe.add_tokens([AddedToken("ca", special=False)])
+        hf_sbpe_r = HFTokenizer.from_str(hf_sbpe.to_str())
+        pt_sbpe = pt.Tokenizer.from_str(hf_sbpe.to_str())
+        assert pt_sbpe.encode("cab") == hf_sbpe_r.encode("cab", add_special_tokens=False).ids == [3, 2]
+        assert pt_sbpe.get_vocab_size(False) == hf_sbpe_r.get_vocab_size(False) == 4
+        assert pt_sbpe.get_vocab_size(True) == hf_sbpe_r.get_vocab_size(True) == 4
+        checks += 8
+
+        # (d) Normalized `AddedToken("HELLO", special=False, normalized=True)` + ByteLevel `AddedToken("Ġ🚀")`
+        hf_nkey = HFTokenizer(
+            models.WordPiece(vocab={"[UNK]": 0, "world": 1}, unk_token="[UNK]")
+        )
+        hf_nkey.normalizer = normalizers.Lowercase()
+        hf_nkey.pre_tokenizer = pre_tokenizers.Whitespace()
+        hf_nkey.add_tokens([AddedToken("HELLO", special=False, normalized=True)])
+        hf_nkey_r = HFTokenizer.from_str(hf_nkey.to_str())
+        nkey_ptok = td_p / "nkey.ptok"
+        nkey_ptok.write_bytes(pt.Tokenizer.from_str(hf_nkey.to_str())._core.to_ptok_bytes())
+        for pt_nk in (pt.Tokenizer.from_str(hf_nkey.to_str()), pt.Tokenizer.from_file(nkey_ptok)):
+            assert pt_nk.id_to_token(2) == hf_nkey_r.id_to_token(2) == "hello"
+            assert pt_nk.token_to_id("HELLO") == hf_nkey_r.token_to_id("HELLO") == 2
+            assert pt_nk.token_to_id("hello") == hf_nkey_r.token_to_id("hello") is None
+            assert pt_nk.decode([2]) == hf_nkey_r.decode([2], skip_special_tokens=False) == "hello"
+            checks += 4
+
+        hf_aon = HFTokenizer(models.BPE(vocab={"a": 0, "Ġ": 1}, merges=[]))
+        hf_aon.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        hf_aon.decoder = decoders.ByteLevel()
+        hf_aon.add_special_tokens([AddedToken("Ġx", special=True), AddedToken("Ġ🚀", special=True)])
+        hf_aon_r = HFTokenizer.from_str(hf_aon.to_str())
+        pt_aon = pt.Tokenizer.from_str(hf_aon.to_str())
+        for tid in range(4):
+            assert pt_aon.id_to_token(tid) == hf_aon_r.id_to_token(tid)
+            assert pt_aon.decode([tid]) == hf_aon_r.decode([tid], skip_special_tokens=False)
+            checks += 2
+        for probe in ("a", "Ġ", "Ġx", " x", "Ġ🚀", " 🚀"):
+            assert pt_aon.token_to_id(probe) == hf_aon_r.token_to_id(probe)
+            checks += 1
+
+        # (e) `0o777` & symlinked cache dir rejection + `from_pretrained` mutable-revision online revalidation
+        if hasattr(os, "geteuid"):
+            bad_777 = td_p / "world_writable"
+            bad_777.mkdir()
+            os.chmod(bad_777, 0o777)
+            try:
+                pt.Tokenizer.from_pretrained("org/model", cache_dir=bad_777, local_files_only=True)
+                raise AssertionError("Expected PermissionError on 0o777 cache_dir")
+            except PermissionError:
+                pass
+
+            sym_target = td_p / "sym_target"
+            sym_target.mkdir(mode=0o700)
+            sym_cache = td_p / "sym_cache"
+            os.symlink(sym_target, sym_cache)
+            try:
+                pt.Tokenizer.from_pretrained("org/model", cache_dir=sym_cache, local_files_only=True)
+                raise AssertionError("Expected PermissionError on symlinked cache_dir")
+            except PermissionError:
+                pass
+            checks += 2
+
+        # Mocked HTTP revalidation: stale local HF_HUB_CACHE `refs/main` must NOT mask online `"main"` update!
+        fake_hf_hub = td_p / "fake_hf_hub"
+        stale_sha = "1" * 40
+        stale_snap = fake_hf_hub / "models--org--demo" / "snapshots" / stale_sha
+        stale_refs = fake_hf_hub / "models--org--demo" / "refs"
+        stale_snap.mkdir(parents=True)
+        stale_refs.mkdir(parents=True)
+        v1_tok = HFTokenizer(models.WordPiece(vocab={"[UNK]": 0, "old": 1}, unk_token="[UNK]"))
+        v1_tok.pre_tokenizer = pre_tokenizers.Whitespace()
+        v2_tok = HFTokenizer(models.WordPiece(vocab={"[UNK]": 0, "old": 1, "fresh": 2}, unk_token="[UNK]"))
+        v2_tok.pre_tokenizer = pre_tokenizers.Whitespace()
+        (stale_snap / "tokenizer.json").write_text(v1_tok.to_str(), encoding="utf-8")
+        (stale_refs / "main").write_text(stale_sha + "\n", encoding="utf-8")
+
+        hub_priv = td_p / "hub_priv"
+        hub_priv.mkdir(mode=0o700)
+        seen_if_none_match: list[str | None] = []
+        http_calls = 0
+
+        class _FakeResp:
+            def __init__(self, body: bytes, etag: str) -> None:
+                self._body = body
+                self.headers = email.message.Message()
+                self.headers["ETag"] = etag
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_a: Any) -> None:
+                return None
+
+        class _FakeOpener:
+            def open(self, req: _ureq.Request, timeout: int = 30) -> _FakeResp:
+                nonlocal http_calls
+                _ = timeout
+                http_calls += 1
+                inm = req.get_header("If-none-match")
+                seen_if_none_match.append(inm)
+                if inm == '"etag-v2"':
+                    raise _uerr.HTTPError(req.full_url, 304, "Not Modified", email.message.Message(), io.BytesIO(b""))
+                return _FakeResp(v2_tok.to_str().encode("utf-8"), '"etag-v2"')
+
+        old_hf_cache = os.environ.get("HF_HUB_CACHE")
+        old_build_opener = _ureq.build_opener
+        os.environ["HF_HUB_CACHE"] = str(fake_hf_hub)
+        _ureq.build_opener = lambda *_h: _FakeOpener()  # type: ignore[assignment]
+        try:
+            # Offline before online fetch -> falls back to local HF_HUB_CACHE (`v1_tok`)
+            t_off1 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv, local_files_only=True)
+            assert t_off1.token_to_id("fresh") is None and http_calls == 0
+
+            # Online mutable `revision="main"` -> fetches `v2_tok` despite stale local `refs/main`!
+            t_on1 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv)
+            assert t_on1.token_to_id("fresh") == 2 and http_calls == 1 and seen_if_none_match == [None]
+
+            # Second online call -> sends `If-None-Match: "etag-v2"`, gets 304, serves `v2_tok`!
+            t_on2 = pt.Tokenizer.from_pretrained("org/demo", cache_dir=hub_priv)
+            assert t_on2.token_to_id("fresh") == 2 and http_calls == 2 and seen_if_none_match[-1] == '"etag-v2"'
+
+            #Immutable 40-hex commit SHA -> hits local `snapshots/<sha>` with ZERO HTTP calls!
+            t_imm = pt.Tokenizer.from_pretrained("org/demo", revision=stale_sha, cache_dir=hub_priv)
+            assert t_imm.token_to_id("old") == 1 and t_imm.token_to_id("fresh") is None and http_calls == 2
+            checks += 4
+        finally:
+            _ureq.build_opener = old_build_opener  # type: ignore[assignment]
+            if old_hf_cache is None:
+                os.environ.pop("HF_HUB_CACHE", None)
+            else:
+                os.environ["HF_HUB_CACHE"] = old_hf_cache
+
     print(f"[diff-oracle] Phase 4 HF (WordPiece/CLIP/NFC-NFKD/AddedToken) & drop-in tiktoken: {checks} checks passed (0 divergences)")
     return checks
 

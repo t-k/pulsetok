@@ -287,6 +287,7 @@ struct ptok_vocab {
   const ptok_hash_slot_t *hash_slots;     /* [hash_cap] */
   const ptok_id_entry_t *id_table;        /* [max_token_id + 1] */
   const ptok_special_entry_t *specials;   /* [n_specials] */
+  const ptok_id_entry_t *spec_raw_keys;   /* [n_specials] or NULL (v3 pre-normalized lookup keys) */
   const uint8_t *blob;                    /* Mergeable + special token bytes */
   uint32_t blob_len;
   uint64_t special_first_mask_lo;         /* Quick 128-bit ASCII/byte bloom filter for specials */
@@ -543,6 +544,8 @@ typedef struct ptok_build_spec {
   uint32_t len;
   uint32_t decoded_off; /* Optional separate decoded bytes slice (`decoded_len > 0U`) for ByteLevel AddedToken */
   uint32_t decoded_len;
+  uint32_t raw_off;     /* Optional pre-normalized lookup key slice (`raw_len > 0U`) for normalized AddedToken */
+  uint32_t raw_len;
   uint32_t token_id;
   uint8_t added_kind; /* 0 = special, 1 = non-special raw (pre-norm), 2 = non-special normalized (post-norm) */
 } ptok_build_spec_t;

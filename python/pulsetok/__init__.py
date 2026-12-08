@@ -248,22 +248,13 @@ def _atomic_write_bytes(target: pathlib.Path, data: bytes) -> None:
 
 
 def _atomic_save_ptok(core: Any, target: pathlib.Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".ptok_img_", suffix=".ptok")
-    os.close(fd)
-    try:
-        core.save_ptok(tmp_name)
-        os.replace(tmp_name, target)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    _atomic_write_bytes(target, core.to_ptok_bytes())
 
 
-def _verify_private_cache_dir(cand: pathlib.Path, *, strict_mode: bool) -> bool:
+def _verify_private_cache_dir(cand: pathlib.Path, *, strict_private: bool = False) -> bool:
     try:
+        if cand.is_symlink():
+            return False
         cand.mkdir(parents=True, exist_ok=True, mode=0o700)
         st = os.lstat(cand)
         if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
@@ -271,11 +262,9 @@ def _verify_private_cache_dir(cand: pathlib.Path, *, strict_mode: bool) -> bool:
         if hasattr(os, "geteuid"):
             if st.st_uid != os.geteuid():
                 return False
-            if strict_mode and (st.st_mode & 0o077) != 0:
-                os.chmod(cand, 0o700)
-                st = os.lstat(cand)
-                if (st.st_mode & 0o077) != 0:
-                    return False
+            bad_mask = 0o077 if strict_private else 0o022
+            if (st.st_mode & bad_mask) != 0:
+                return False
         fd, tmp_name = tempfile.mkstemp(dir=str(cand), prefix=".probe_")
         os.close(fd)
         os.unlink(tmp_name)
@@ -288,9 +277,9 @@ def _get_cache_dir() -> pathlib.Path:
     env_dir = os.environ.get("PULSETOK_CACHE_DIR")
     if env_dir:
         p = pathlib.Path(env_dir)
-        if _verify_private_cache_dir(p, strict_mode=False):
+        if _verify_private_cache_dir(p, strict_private=False):
             return p
-        raise PermissionError(f"Invalid or unowned PULSETOK_CACHE_DIR: {p}")
+        raise PermissionError(f"Invalid, group/world-writable, or unowned PULSETOK_CACHE_DIR: {p}")
 
     candidates: list[tuple[pathlib.Path, bool]] = []
     if sys.platform == "win32":
@@ -307,20 +296,23 @@ def _get_cache_dir() -> pathlib.Path:
     uid_suffix = str(os.geteuid()) if hasattr(os, "geteuid") else str(os.getpid())
     candidates.append((pathlib.Path(tempfile.gettempdir()) / f"pulsetok-cache-{uid_suffix}", True))
 
-    for cand, strict_mode in candidates:
-        if _verify_private_cache_dir(cand, strict_mode=strict_mode):
+    for cand, strict_private in candidates:
+        if _verify_private_cache_dir(cand, strict_private=strict_private):
             return cand
     return pathlib.Path(tempfile.mkdtemp(prefix="pulsetok-cache-"))
 
 
 def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pathlib.Path) -> bytes:
     url_sha1 = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    blobs_dir = cache_dir / "tiktoken_blobs"
+    blobs_dir_ok = _verify_private_cache_dir(blobs_dir, strict_private=False)
     search_dirs: list[pathlib.Path] = []
     for env_key in ("TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
         val = os.environ.get(env_key)
         if val:
             search_dirs.append(pathlib.Path(val))
-    search_dirs.append(cache_dir / "tiktoken_blobs")
+    if blobs_dir_ok:
+        search_dirs.append(blobs_dir)
     search_dirs.append(pathlib.Path(tempfile.gettempdir()) / "data-gym-cache")
     # Also check repo `build/vocab` when running offline inside isolated verification sandboxes
     repo_vocab = pathlib.Path(__file__).resolve().parents[2] / "build" / "vocab"
@@ -346,10 +338,11 @@ def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pat
             f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual_sha256}"
         )
 
-    try:
-        _atomic_write_bytes(cache_dir / "tiktoken_blobs" / url_sha1, data)
-    except OSError:
-        pass
+    if blobs_dir_ok:
+        try:
+            _atomic_write_bytes(blobs_dir / url_sha1, data)
+        except OSError:
+            pass
     return data
 
 
@@ -439,7 +432,9 @@ class Encoding:
         self._special_tokens: dict[str, int] = {}
         self._special_str_to_indices: dict[str, list[int]] = {}
         self._special_token_ids: set[int] = set()
-        for idx, (raw_bytes, tid, is_spec) in enumerate(self._core.special_tokens_list()):
+        for idx, (raw_bytes, tid, is_spec, _raw_key_bytes) in enumerate(
+            self._core.special_tokens_list()
+        ):
             if not is_spec:
                 continue
             s = raw_bytes.decode("utf-8", errors="surrogatepass")
@@ -802,12 +797,12 @@ def get_encoding(encoding_name: str) -> Encoding:
 
     url, expected_sha256 = _TIKTOKEN_BLOBS[encoding_name]
     cache_dir = _get_cache_dir()
-    ptok_cache_path = cache_dir / f"{encoding_name}.v3_{expected_sha256[:32]}.ptok"
+    ptok_cache_path = cache_dir / f"{encoding_name}.v3r3_{expected_sha256[:32]}.ptok"
 
     core = None
     try:
         if ptok_cache_path.is_file() and not ptok_cache_path.is_symlink():
-            core = _cext.Encoder(str(ptok_cache_path), True, True)
+            core = _cext.Encoder(str(ptok_cache_path), True, False)
     except (OSError, ValueError):
         core = None
 
@@ -816,7 +811,7 @@ def get_encoding(encoding_name: str) -> Encoding:
         core = _cext.Encoder.from_tiktoken_mem(encoding_name, raw_bytes)
         try:
             _atomic_save_ptok(core, ptok_cache_path)
-            core = _cext.Encoder(str(ptok_cache_path), True, True)
+            core = _cext.Encoder(str(ptok_cache_path), True, False)
         except (OSError, ValueError):
             pass
 
@@ -873,6 +868,7 @@ class _SafeHFRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _validate_hf_repo_and_revision(identifier: str, revision: str) -> None:
@@ -958,13 +954,14 @@ class Tokenizer:
         self._post_prefix_ids: list[int] = [int(x) for x in pre_ids]
         self._post_suffix_ids: list[int] = [int(x) for x in suf_ids]
         self._added_id_to_str: dict[int, str] = {}
-        self._added_str_to_id: dict[str, int] = {}
-        for raw_bytes, tid, _is_spec in _core.special_tokens_list():
-            s = raw_bytes.decode("utf-8", errors="surrogatepass")
+        self._added_key_to_id: dict[str, int] = {}
+        for match_bytes, tid, _is_spec, raw_key_bytes in _core.special_tokens_list():
+            match_s = match_bytes.decode("utf-8", errors="surrogatepass")
+            key_s = raw_key_bytes.decode("utf-8", errors="surrogatepass")
             itid = int(tid)
-            self._added_str_to_id[s] = itid
+            self._added_key_to_id[key_s] = itid
             if itid not in self._added_id_to_str:
-                self._added_id_to_str[itid] = s
+                self._added_id_to_str[itid] = match_s
 
     def _apply_post_processor(self, ids: list[int]) -> list[int]:
         if self._post_unsupported:
@@ -981,22 +978,22 @@ class Tokenizer:
         if not p.is_file():
             raise FileNotFoundError(f"Tokenizer file not found: {p}")
         if p.suffix == ".ptok":
-            return cls(_cext.Encoder(str(p), True, True), name=p.stem)
+            return cls(_cext.Encoder(str(p), True, False), name=p.stem)
 
         raw = p.read_bytes()
         if cache_ptok:
             digest = hashlib.sha256(raw).hexdigest()[:32]
             cache_dir = _get_cache_dir()
-            ptok_path = cache_dir / f"hf_{digest}.v3r2.ptok"
+            ptok_path = cache_dir / f"hf_{digest}.v3r3.ptok"
             try:
                 if ptok_path.is_file() and not ptok_path.is_symlink():
-                    return cls(_cext.Encoder(str(ptok_path), True, True), name=p.stem)
+                    return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem)
             except (OSError, ValueError):
                 pass
             core = _cext.Encoder.from_hf_json_str(raw.decode("utf-8"))
             try:
                 _atomic_save_ptok(core, ptok_path)
-                core = _cext.Encoder(str(ptok_path), True, True)
+                core = _cext.Encoder(str(ptok_path), True, False)
             except (OSError, ValueError):
                 pass
             return cls(core, name=p.stem)
@@ -1019,6 +1016,7 @@ class Tokenizer:
         revision: str = "main",
         auth_token: str | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
+        local_files_only: bool = False,
     ) -> "Tokenizer":
         local_candidate = pathlib.Path(identifier)
         if local_candidate.is_file():
@@ -1029,106 +1027,145 @@ class Tokenizer:
         _validate_hf_repo_and_revision(identifier, revision)
         is_immutable_commit = bool(_COMMIT_SHA_RE.match(revision))
 
-        # Check local HuggingFace Hub cache first for exact revision match (never arbitrary snapshot)
-        hf_hub_dirs: list[pathlib.Path] = []
-        for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
-            if os.environ.get(env_key):
-                hf_hub_dirs.append(pathlib.Path(os.environ[env_key]))
-        hf_home = os.environ.get("HF_HOME")
-        if hf_home:
-            hf_hub_dirs.append(pathlib.Path(hf_home) / "hub")
-        try:
-            hf_hub_dirs.append(pathlib.Path.home() / ".cache" / "huggingface" / "hub")
-        except RuntimeError:
-            pass
-
-        model_dir_name = "models--" + identifier.replace("/", "--")
-        for hub_dir in hf_hub_dirs:
-            mroot = hub_dir / model_dir_name
-            if is_immutable_commit:
-                snap_tok = mroot / "snapshots" / revision / "tokenizer.json"
-                if snap_tok.is_file():
-                    inst = cls.from_file(snap_tok)
-                    inst._enc.name = identifier
-                    return inst
-            else:
-                refs_root = mroot / "refs"
-                ref_file = refs_root / revision
-                try:
-                    if (
-                        refs_root.is_dir()
-                        and ref_file.is_file()
-                        and refs_root.resolve() in ref_file.resolve().parents
-                    ):
-                        commit = ref_file.read_text(encoding="utf-8").strip()
-                        if _COMMIT_SHA_RE.match(commit):
-                            snap_tok = mroot / "snapshots" / commit / "tokenizer.json"
-                            if snap_tok.is_file():
-                                inst = cls.from_file(snap_tok)
-                                inst._enc.name = identifier
-                                return inst
-                except OSError:
-                    pass
-
         if cache_dir is not None:
             cdir = pathlib.Path(cache_dir)
-            if not _verify_private_cache_dir(cdir, strict_mode=False):
-                raise PermissionError(f"Invalid or unowned cache_dir: {cdir}")
         else:
             cdir = _get_cache_dir() / "hf_hub"
-            cdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        blobs_dir = cdir / "blobs"
+        refs_dir = cdir / "refs"
+        for sub in (cdir, blobs_dir, refs_dir):
+            if not _verify_private_cache_dir(sub, strict_private=False):
+                raise PermissionError(f"Invalid, group/world-writable, or unowned cache_dir: {sub}")
 
         safe_key = hashlib.sha256(f"{identifier}@{revision}".encode("utf-8")).hexdigest()[:32]
-        cached_json = cdir / f"{safe_key}_tokenizer.json"
-        etag_path = cdir / f"{safe_key}_tokenizer.etag"
+        meta_path = refs_dir / f"{safe_key}.meta"
 
-        need_fetch = True
-        if is_immutable_commit and cached_json.is_file() and not cached_json.is_symlink():
-            need_fetch = False
-
-        if need_fetch:
-            quoted_id = "/".join(urllib.parse.quote(part, safe="") for part in identifier.split("/"))
-            quoted_rev = "/".join(urllib.parse.quote(part, safe="") for part in revision.split("/"))
-            url = f"https://huggingface.co/{quoted_id}/resolve/{quoted_rev}/tokenizer.json"
-            headers: dict[str, str] = {"User-Agent": f"pulsetok/{__version__}"}
-            tok = (
-                auth_token
-                or os.environ.get("HF_TOKEN")
-                or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-            )
-            if tok:
-                headers["Authorization"] = f"Bearer {tok}"
-            if not is_immutable_commit and cached_json.is_file() and etag_path.is_file():
-                try:
-                    prev_etag = etag_path.read_text(encoding="utf-8").strip()
-                    if prev_etag:
-                        headers["If-None-Match"] = prev_etag
-                except OSError:
-                    pass
-            opener = urllib.request.build_opener(_SafeHFRedirectHandler())
-            req = urllib.request.Request(url, headers=headers)
+        def _read_cached_meta() -> tuple[pathlib.Path | None, str]:
             try:
-                with opener.open(req, timeout=30) as resp:
-                    data = resp.read()
-                    new_etag = resp.headers.get("ETag") or resp.headers.get("X-Repo-Commit") or ""
-                _atomic_write_bytes(cached_json, data)
-                if new_etag:
+                if not meta_path.is_file() or meta_path.is_symlink():
+                    return (None, "")
+                lines = meta_path.read_text(encoding="utf-8").splitlines()
+                if not lines or not _SHA256_HEX_RE.match(lines[0]):
+                    return (None, "")
+                bsha = lines[0]
+                etag_val = lines[1].strip() if len(lines) > 1 else ""
+                bpath = blobs_dir / f"{bsha}.json"
+                if not bpath.is_file() or bpath.is_symlink():
+                    return (None, "")
+                if hashlib.sha256(bpath.read_bytes()).hexdigest() != bsha:
+                    return (None, "")
+                return (bpath, etag_val)
+            except OSError:
+                return (None, "")
+
+        def _find_local_hf_hub_snapshot() -> pathlib.Path | None:
+            hf_hub_dirs: list[pathlib.Path] = []
+            for env_key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+                if os.environ.get(env_key):
+                    hf_hub_dirs.append(pathlib.Path(os.environ[env_key]))
+            hf_home = os.environ.get("HF_HOME")
+            if hf_home:
+                hf_hub_dirs.append(pathlib.Path(hf_home) / "hub")
+            try:
+                hf_hub_dirs.append(pathlib.Path.home() / ".cache" / "huggingface" / "hub")
+            except RuntimeError:
+                pass
+
+            model_dir_name = "models--" + identifier.replace("/", "--")
+            for hub_dir in hf_hub_dirs:
+                mroot = hub_dir / model_dir_name
+                if is_immutable_commit:
+                    snap_tok = mroot / "snapshots" / revision / "tokenizer.json"
+                    if snap_tok.is_file():
+                        return snap_tok
+                else:
+                    refs_root = mroot / "refs"
+                    ref_file = refs_root / revision
                     try:
-                        _atomic_write_bytes(etag_path, new_etag.encode("utf-8"))
+                        if (
+                            refs_root.is_dir()
+                            and ref_file.is_file()
+                            and refs_root.resolve() in ref_file.resolve().parents
+                        ):
+                            commit = ref_file.read_text(encoding="utf-8").strip()
+                            if _COMMIT_SHA_RE.match(commit):
+                                snap_tok = mroot / "snapshots" / commit / "tokenizer.json"
+                                if snap_tok.is_file():
+                                    return snap_tok
                     except OSError:
                         pass
-            except urllib.error.HTTPError as exc:
-                if exc.code == 304 and cached_json.is_file() and not cached_json.is_symlink():
-                    pass
-                else:
-                    raise
-            except urllib.error.URLError:
-                if not (cached_json.is_file() and not cached_json.is_symlink()):
-                    raise
+            return None
 
-        inst = cls.from_file(cached_json)
-        inst._enc.name = identifier
-        return inst
+        def _load_named(tok_path: pathlib.Path) -> "Tokenizer":
+            inst = cls.from_file(tok_path)
+            inst._enc.name = identifier
+            return inst
+
+        offline_only = (
+            bool(local_files_only)
+            or os.environ.get("HF_HUB_OFFLINE") == "1"
+            or os.environ.get("TRANSFORMERS_OFFLINE") == "1"
+        )
+        cached_blob, prev_etag = _read_cached_meta()
+
+        if is_immutable_commit:
+            if cached_blob is not None:
+                return _load_named(cached_blob)
+            local_snap = _find_local_hf_hub_snapshot()
+            if local_snap is not None:
+                return _load_named(local_snap)
+            if offline_only:
+                raise FileNotFoundError(
+                    f"Tokenizer {identifier!r}@{revision!r} not found in local cache (local_files_only=True)"
+                )
+        elif offline_only:
+            if cached_blob is not None:
+                return _load_named(cached_blob)
+            local_snap = _find_local_hf_hub_snapshot()
+            if local_snap is not None:
+                return _load_named(local_snap)
+            raise FileNotFoundError(
+                f"Tokenizer {identifier!r}@{revision!r} not found in local cache (local_files_only=True)"
+            )
+
+        quoted_id = "/".join(urllib.parse.quote(part, safe="") for part in identifier.split("/"))
+        quoted_rev = "/".join(urllib.parse.quote(part, safe="") for part in revision.split("/"))
+        url = f"https://huggingface.co/{quoted_id}/resolve/{quoted_rev}/tokenizer.json"
+        headers: dict[str, str] = {"User-Agent": f"pulsetok/{__version__}"}
+        tok = (
+            auth_token
+            or os.environ.get("HF_TOKEN")
+            or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        )
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        if not is_immutable_commit and cached_blob is not None and prev_etag:
+            headers["If-None-Match"] = prev_etag
+
+        opener = urllib.request.build_opener(_SafeHFRedirectHandler())
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(req, timeout=30) as resp:
+                data = resp.read()
+                new_etag = (
+                    resp.headers.get("ETag") or resp.headers.get("X-Repo-Commit") or ""
+                ).replace("\r", "").replace("\n", "")
+            blob_sha = hashlib.sha256(data).hexdigest()
+            blob_path = blobs_dir / f"{blob_sha}.json"
+            _atomic_write_bytes(blob_path, data)
+            _atomic_write_bytes(meta_path, f"{blob_sha}\n{new_etag}\n".encode("utf-8"))
+            return _load_named(blob_path)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and cached_blob is not None:
+                return _load_named(cached_blob)
+            raise
+        except urllib.error.URLError:
+            if cached_blob is not None:
+                return _load_named(cached_blob)
+            local_snap = _find_local_hf_hub_snapshot()
+            if local_snap is not None:
+                return _load_named(local_snap)
+            raise
 
     def as_tiktoken(self) -> Encoding:
         return self._enc
@@ -1214,7 +1251,7 @@ class Tokenizer:
 
     def token_to_id(self, token: str | bytes) -> int | None:
         if isinstance(token, str):
-            added_hit = self._added_str_to_id.get(token)
+            added_hit = self._added_key_to_id.get(token)
             if added_hit is not None:
                 return added_hit
             if self._is_byte_level:
@@ -1222,15 +1259,14 @@ class Tokenizer:
                     raw = bytes(_GPT2_CHAR_TO_BYTE[ch] for ch in token)
                 except KeyError:
                     return None
-                try:
-                    tid = self._enc.encode_single_token(raw)
-                except KeyError:
-                    return None
-                return None if tid in self._added_id_to_str else tid
-        try:
-            return self._enc.encode_single_token(token)
-        except KeyError:
-            return None
+                res = self._core.lookup_mergeable_token(raw)
+                return None if res is None else int(res)
+            res = self._core.lookup_mergeable_token(token)
+            return None if res is None else int(res)
+        if isinstance(token, (bytes, bytearray, memoryview)):
+            res = self._core.lookup_mergeable_token(bytes(token))
+            return None if res is None else int(res)
+        raise TypeError("token_to_id expects str or bytes")
 
     def id_to_token(self, token_id: int) -> str | None:
         added_str = self._added_id_to_str.get(int(token_id))
@@ -1246,7 +1282,7 @@ class Tokenizer:
 
     def get_vocab_size(self, with_added_tokens: bool = True) -> int:
         if with_added_tokens:
-            return int(self._core.mergeable_count()) + len(self._added_id_to_str)
+            return int(self._core.assigned_count())
         return int(self._core.mergeable_count())
 
 

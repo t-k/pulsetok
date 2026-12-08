@@ -585,6 +585,27 @@ static PyObject *PyPulsetok_save_ptok(PyPulsetokObject *self, PyObject *arg) {
   Py_RETURN_NONE;
 }
 
+static PyObject *PyPulsetok_to_ptok_bytes(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
+  sync_py_encoder_after_fork(self);
+  if (self->vocab == NULL) {
+    PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
+    return NULL;
+  }
+  uint8_t *img = NULL;
+  size_t img_len = 0U;
+  ptok_status_t st = ptok_vocab_save_image_mem(self->vocab, &img, &img_len);
+  if (st == PTOK_ERR_OOM) {
+    return PyErr_NoMemory();
+  }
+  if (st != PTOK_OK) {
+    PyErr_Format(PyExc_RuntimeError, "ptok_vocab_save_image_mem failed (status=%d)", (int)st);
+    return NULL;
+  }
+  PyObject *res = PyBytes_FromStringAndSize((const char *)img, (Py_ssize_t)img_len);
+  free(img);
+  return res;
+}
+
 static PyObject *encode_ordinary_impl(PyPulsetokObject *self, PyObject *arg, int clear_first, int return_list) {
   sync_py_encoder_after_fork(self);
   if (self->vocab == NULL || self->enc == NULL) {
@@ -1422,6 +1443,36 @@ static PyObject *PyPulsetok_encode_single_token(PyPulsetokObject *self, PyObject
   return PyLong_FromUnsignedLong((unsigned long)tid);
 }
 
+static PyObject *PyPulsetok_lookup_mergeable_token(PyPulsetokObject *self, PyObject *arg) {
+  sync_py_encoder_after_fork(self);
+  if (self->vocab == NULL) {
+    PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
+    return NULL;
+  }
+  const uint8_t *ptr = NULL;
+  size_t len = 0U;
+  if (PyUnicode_Check(arg)) {
+    Py_ssize_t slen = 0;
+    const char *sp = PyUnicode_AsUTF8AndSize(arg, &slen);
+    if (sp == NULL) {
+      return NULL;
+    }
+    ptr = (const uint8_t *)sp;
+    len = (size_t)slen;
+  } else if (PyBytes_Check(arg)) {
+    ptr = (const uint8_t *)PyBytes_AS_STRING(arg);
+    len = (size_t)PyBytes_GET_SIZE(arg);
+  } else {
+    PyErr_SetString(PyExc_TypeError, "lookup_mergeable_token expects str or bytes");
+    return NULL;
+  }
+  uint32_t tid = 0U;
+  if (ptok_encode_mergeable_token(self->vocab, ptr, len, &tid) != PTOK_OK) {
+    Py_RETURN_NONE;
+  }
+  return PyLong_FromUnsignedLong((unsigned long)tid);
+}
+
 static PyObject *PyPulsetok_decode_single_token_bytes(PyPulsetokObject *self, PyObject *arg) {
   sync_py_encoder_after_fork(self);
   if (self->vocab == NULL) {
@@ -1588,13 +1639,20 @@ static PyObject *PyPulsetok_special_tokens_list(PyPulsetokObject *self, PyObject
     size_t blen = 0U;
     uint32_t tid = 0U;
     bool is_spec = true;
-    if (ptok_vocab_special_info(self->vocab, i, &bptr, &blen, &tid, &is_spec) != PTOK_OK) {
+    const uint8_t *rptr = NULL;
+    size_t rlen = 0U;
+    if (ptok_vocab_special_info(self->vocab, i, &bptr, &blen, &tid, &is_spec) != PTOK_OK ||
+        ptok_vocab_special_raw_key(self->vocab, i, &rptr, &rlen) != PTOK_OK) {
       Py_DECREF(out);
       PyErr_SetString(PyExc_RuntimeError, "ptok_vocab_special_info failed");
       return NULL;
     }
     PyObject *tup = Py_BuildValue(
-      "(y#kO)", (const char *)bptr, (Py_ssize_t)blen, (unsigned long)tid, is_spec ? Py_True : Py_False);
+      "(y#kOy#)",
+      (const char *)bptr, (Py_ssize_t)blen,
+      (unsigned long)tid,
+      is_spec ? Py_True : Py_False,
+      (const char *)rptr, (Py_ssize_t)rlen);
     if (tup == NULL) {
       Py_DECREF(out);
       return NULL;
@@ -1618,6 +1676,14 @@ static PyObject *PyPulsetok_mergeable_count(PyPulsetokObject *self, PyObject *Py
     return NULL;
   }
   return PyLong_FromSize_t(ptok_vocab_mergeable_count(self->vocab));
+}
+
+static PyObject *PyPulsetok_assigned_count(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
+  if (self->vocab == NULL) {
+    PyErr_SetString(PyExc_RuntimeError, "Encoder is uninitialized");
+    return NULL;
+  }
+  return PyLong_FromSize_t(ptok_vocab_assigned_count(self->vocab));
 }
 
 static PyObject *PyPulsetok_model_kind(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
@@ -1880,6 +1946,7 @@ static PyMethodDef PyPulsetok_methods[] = {
   {"from_tiktoken_file", (PyCFunction)PyPulsetok_from_tiktoken_file, METH_VARARGS | METH_CLASS, "Load Encoder from .tiktoken file and preset."},
   {"from_tiktoken_mem", (PyCFunction)PyPulsetok_from_tiktoken_mem, METH_VARARGS | METH_CLASS, "Load Encoder from .tiktoken bytes and preset."},
   {"save_ptok", (PyCFunction)PyPulsetok_save_ptok, METH_O, "Serialize compiled PTOK binary image to disk."},
+  {"to_ptok_bytes", (PyCFunction)PyPulsetok_to_ptok_bytes, METH_NOARGS, "Serialize compiled PTOK binary image to Python bytes."},
   {"encode_ordinary", (PyCFunction)PyPulsetok_encode_ordinary, METH_O, "Encode text ignoring special tokens (warm cache)."},
   {"encode_ordinary_cold", (PyCFunction)PyPulsetok_encode_ordinary_cold, METH_O, "Clear piece cache and encode text ignoring special tokens."},
   {"encode_ordinary_parallel", (PyCFunction)PyPulsetok_encode_ordinary_parallel, METH_VARARGS, "Multi-threaded ordinary encode using verified newline/space boundaries."},
@@ -1891,12 +1958,14 @@ static PyMethodDef PyPulsetok_methods[] = {
   {"encode_to_buffer_cold", (PyCFunction)PyPulsetok_encode_to_buffer_cold, METH_O, "Clear piece cache and encode text into reusable C u32 buffer."},
   {"encode_to_buffer_parallel", (PyCFunction)PyPulsetok_encode_to_buffer_parallel, METH_VARARGS, "Multi-threaded ordinary encode using a call-private C u32 buffer; returns token count (int)."},
   {"encode_single_token", (PyCFunction)PyPulsetok_encode_single_token, METH_O, "Look up exact single token ID for str or bytes."},
+  {"lookup_mergeable_token", (PyCFunction)PyPulsetok_lookup_mergeable_token, METH_O, "Look up mergeable model.vocab token ID for str or bytes, or None."},
   {"decode_single_token_bytes", (PyCFunction)PyPulsetok_decode_single_token_bytes, METH_O, "Return exact raw bytes for a single token ID."},
   {"decode_tokens_bytes", (PyCFunction)PyPulsetok_decode_tokens_bytes, METH_O, "Return list[bytes] for a sequence of token IDs."},
   {"token_byte_values", (PyCFunction)PyPulsetok_token_byte_values, METH_NOARGS, "Return list[bytes] for all mergeable tokens."},
-  {"special_tokens_list", (PyCFunction)PyPulsetok_special_tokens_list, METH_NOARGS, "Return list[(bytes, id, is_special)] in bitset index order."},
+  {"special_tokens_list", (PyCFunction)PyPulsetok_special_tokens_list, METH_NOARGS, "Return list[(match_bytes, id, is_special, raw_key_bytes)] in bitset index order."},
   {"max_token_value", (PyCFunction)PyPulsetok_max_token_value, METH_NOARGS, "Return maximum assigned token ID."},
   {"mergeable_count", (PyCFunction)PyPulsetok_mergeable_count, METH_NOARGS, "Return mergeable vocabulary token count."},
+  {"assigned_count", (PyCFunction)PyPulsetok_assigned_count, METH_NOARGS, "Return total distinct assigned token ID count."},
   {"model_kind", (PyCFunction)PyPulsetok_model_kind, METH_NOARGS, "Return model kind enum value."},
   {"profile", (PyCFunction)PyPulsetok_profile, METH_NOARGS, "Return pre-tokenizer profile enum value."},
   {"is_byte_level", (PyCFunction)PyPulsetok_is_byte_level, METH_NOARGS, "Return whether vocabulary uses ByteLevel byte mapping."},

@@ -1271,10 +1271,10 @@ static bool decode_gpt2_bytelevel_str(
   return *out_len > 0U;
 }
 
-/* Decode an `AddedToken` under `ByteLevel` decoder: GPT-2 byte-mapped codepoints (`33..323`)
-   decode to their raw byte, while unmapped Unicode codepoints (e.g. emoji) stay UTF-8 verbatim.
-   Indexes `arena->data` via `src_off` so `realloc` inside `arena_push_byte`/`arena_reserve`
-   never invalidates the source pointer. */
+/* Decode an `AddedToken` under `ByteLevel` decoder: matching HuggingFace `ByteLevel::decode_chain`,
+   conversion is ALL-OR-NOTHING per token — if every codepoint maps to a GPT-2 byte (`33..323`),
+   emit those raw bytes; if ANY codepoint is outside the GPT-2 byte map (e.g. `"Ġ🚀"`), keep the
+   entire UTF-8 token string verbatim. */
 static bool decode_gpt2_bytelevel_added_str(
   byte_arena_t *arena,
   size_t src_off,
@@ -1289,18 +1289,21 @@ static bool decode_gpt2_bytelevel_added_str(
     uint8_t st = PtokWire_utf8_decode_step(
       arena->data + src_off, (uint32_t)src_len, (uint32_t)pos, &cp);
     if (st == 0U) {
-      uint8_t raw_b = arena->data[src_off + pos];
-      if (!arena_push_byte(arena, raw_b)) return false;
-      pos += 1U;
-      continue;
+      arena->len = start;
+      *out_off = src_off;
+      *out_len = src_len;
+      return true;
     }
     uint32_t mapped = PtokWire_gpt2_cp_to_byte(cp);
-    if (mapped < 256U) {
-      if (!arena_push_byte(arena, (uint8_t)mapped)) return false;
-    } else {
-      if (!arena_reserve(arena, (size_t)st)) return false;
-      memcpy(arena->data + arena->len, arena->data + src_off + pos, (size_t)st);
-      arena->len += (size_t)st;
+    if (mapped >= 256U) {
+      arena->len = start;
+      *out_off = src_off;
+      *out_len = src_len;
+      return true;
+    }
+    if (!arena_push_byte(arena, (uint8_t)mapped)) {
+      arena->len = start;
+      return false;
     }
     pos += (size_t)st;
   }
@@ -2462,6 +2465,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
       continue;
     }
 
+    const uint8_t *orig_ptr = raw_str_arena.data + added[a].off;
+    size_t orig_len = (size_t)added[a].len;
     size_t boff = blob_arena.len;
     if (!arena_reserve(&blob_arena, src_len)) {
       free(owned_norm);
@@ -2477,6 +2482,25 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     memcpy(blob_arena.data + boff, src_ptr, src_len);
     blob_arena.len += src_len;
     free(owned_norm);
+
+    size_t raw_boff = boff;
+    size_t raw_blen = src_len;
+    if (orig_len != src_len || memcmp(orig_ptr, blob_arena.data + boff, src_len) != 0) {
+      raw_boff = blob_arena.len;
+      raw_blen = orig_len;
+      if (!arena_reserve(&blob_arena, orig_len)) {
+        free(blob_arena.data);
+        free(raw_str_arena.data);
+        free(added);
+        free(raw_vocab);
+        free(raw_merges);
+        free(spec_items);
+        free(tok_items);
+        return PTOK_ERR_OOM;
+      }
+      memcpy(blob_arena.data + raw_boff, orig_ptr, orig_len);
+      blob_arena.len += orig_len;
+    }
 
     size_t dec_boff = boff;
     size_t dec_blen = src_len;
@@ -2498,6 +2522,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     spec_items[n_specs].len = (uint32_t)src_len;
     spec_items[n_specs].decoded_off = (uint32_t)dec_boff;
     spec_items[n_specs].decoded_len = (uint32_t)dec_blen;
+    spec_items[n_specs].raw_off = (uint32_t)raw_boff;
+    spec_items[n_specs].raw_len = (uint32_t)raw_blen;
     spec_items[n_specs].token_id = added[a].token_id;
     spec_items[n_specs].added_kind = akind;
     if (akind != 0U) {
@@ -2592,14 +2618,15 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         break;
       }
     }
-    if (is_spec_id) {
-      continue;
-    }
 
     size_t surf_off = 0U, surf_len = 0U;
     if (is_byte_level) {
       if (!decode_gpt2_bytelevel_str(
             raw_str_arena.data + raw_vocab[i].raw_off, rlen, &blob_arena, &surf_off, &surf_len)) {
+        if (is_spec_id) {
+          /* Non-ByteLevel special string duplicated in `model.vocab` — handled by `spec_items` */
+          continue;
+        }
         free(temp_idx);
         free(blob_arena.data);
         free(raw_str_arena.data);
@@ -2744,17 +2771,6 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
         free(spec_items);
         free(tok_items);
         return PTOK_ERR_CORRUPT_VOCAB;
-      }
-      bool touches_special = false;
-      for (size_t s = 0U; s < n_specs; s++) {
-        uint32_t sid = spec_items[s].token_id;
-        if (lid == sid || rid == sid || mid == sid) {
-          touches_special = true;
-          break;
-        }
-      }
-      if (touches_special) {
-        continue;
       }
       merge_items[n_valid_merges].left_id = lid;
       merge_items[n_valid_merges].right_id = rid;

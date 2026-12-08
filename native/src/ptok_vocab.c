@@ -617,6 +617,7 @@ typedef struct image_offsets {
   size_t off_hash;
   size_t off_id;
   size_t off_spec;
+  size_t off_spec_raw;
   size_t off_pair_merges;
   size_t off_unigram_nodes;
   size_t off_unigram_edges;
@@ -634,6 +635,7 @@ static bool compute_image_section_offsets_v12(
   uint32_t n_unigram_edges,
   uint32_t blob_len,
   bool include_pair2,
+  bool include_spec_raw,
   image_offsets_t *out
 ) {
   const size_t img_max = 0x7FFFFFFFU;
@@ -662,6 +664,10 @@ static bool compute_image_section_offsets_v12(
   if (!ptok_checked_add_bounded(cur, id_count * sizeof(ptok_id_entry_t), img_max, &cur)) return false;
   out->off_spec = cur;
   if (!ptok_checked_add_bounded(cur, (size_t)n_specials * sizeof(ptok_special_entry_t), img_max, &cur)) return false;
+  out->off_spec_raw = cur;
+  if (ver == 3U && include_spec_raw && n_specials > 0U) {
+    if (!ptok_checked_add_bounded(cur, (size_t)n_specials * sizeof(ptok_id_entry_t), img_max, &cur)) return false;
+  }
   out->off_pair_merges = cur;
   if (ver >= 2U && pair_merge_cap > 0U) {
     if ((size_t)pair_merge_cap > img_max / sizeof(ptok_pair_merge_slot_t)) return false;
@@ -796,6 +802,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   uint8_t dec_strip_start = 0U;
   uint8_t dec_strip_stop = 0U;
   bool has_nonspecial_added = false;
+  bool has_spec_raw = false;
   bool post_unsupported = false;
   uint8_t post_n_prefix = 0U;
   uint8_t post_n_suffix = 0U;
@@ -864,15 +871,18 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       uint8_t p_flags = image[v3off + 22U];
       post_n_prefix = image[v3off + 23U];
       post_n_suffix = image[v3off + 24U];
+      uint8_t raw_flag = image[v3off + 25U];
       if (cont_prefix_len > PTOK_MAX_AFFIX_BYTES || end_suffix_len > PTOK_MAX_AFFIX_BYTES ||
-          ns_flag > 1U || p_flags > 1U ||
+          ns_flag > 1U || p_flags > 1U || raw_flag > 1U ||
+          (raw_flag != 0U && n_specials == 0U) ||
           post_n_prefix > PTOK_MAX_POST_IDS || post_n_suffix > PTOK_MAX_POST_IDS ||
           (p_flags != 0U && (post_n_prefix != 0U || post_n_suffix != 0U))) {
         return PTOK_ERR_CORRUPT_VOCAB;
       }
       has_nonspecial_added = (ns_flag != 0U);
+      has_spec_raw = (raw_flag != 0U);
       post_unsupported = (p_flags != 0U);
-      for (size_t rp = 25U; rp < 32U; rp++) {
+      for (size_t rp = 26U; rp < 32U; rp++) {
         if (image[v3off + rp] != 0U) return PTOK_ERR_CORRUPT_VOCAB;
       }
       memcpy(cont_prefix, image + v3off + 32U, 16U);
@@ -934,7 +944,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   image_offsets_t offs;
   if (!compute_image_section_offsets_v12(
         ver, hash_cap, max_token_id, n_specials, pair_merge_cap,
-        n_unigram_nodes, n_unigram_edges, blob_len, has_pair2 != 0U, &offs) ||
+        n_unigram_nodes, n_unigram_edges, blob_len, has_pair2 != 0U, has_spec_raw, &offs) ||
       offs.total != image_len) {
     return PTOK_ERR_CORRUPT_VOCAB;
   }
@@ -950,6 +960,10 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   const ptok_hash_slot_t *hash_slots = (const ptok_hash_slot_t *)(const void *)(image + offs.off_hash);
   const ptok_id_entry_t *id_table = (const ptok_id_entry_t *)(const void *)(image + offs.off_id);
   const ptok_special_entry_t *specials = (const ptok_special_entry_t *)(const void *)(image + offs.off_spec);
+  const ptok_id_entry_t *spec_raw_keys =
+    (ver == 3U && has_spec_raw && n_specials > 0U)
+      ? (const ptok_id_entry_t *)(const void *)(image + offs.off_spec_raw)
+      : NULL;
   const ptok_pair_merge_slot_t *pair_merges =
     (ver >= 2U && pair_merge_cap > 0U)
       ? (const ptok_pair_merge_slot_t *)(const void *)(image + offs.off_pair_merges)
@@ -987,6 +1001,18 @@ ptok_status_t ptok_vocab_from_image_borrowed(
         return PTOK_ERR_CORRUPT_VOCAB;
       }
     }
+    if (spec_raw_keys != NULL) {
+      uint32_t roff = spec_raw_keys[s].off;
+      uint32_t rlen = spec_raw_keys[s].len;
+      if (rlen == 0U || rlen > max_token_bytes || roff > blob_len || blob_len - roff < rlen) {
+        return PTOK_ERR_CORRUPT_VOCAB;
+      }
+      for (uint32_t j = 0U; j < rlen; j++) {
+        if (blob[roff + j] == 0U) {
+          return PTOK_ERR_CORRUPT_VOCAB;
+        }
+      }
+    }
   }
   for (size_t pk = 0U; pk < (size_t)post_n_prefix; pk++) {
     uint32_t pid = post_prefix_ids[pk];
@@ -1017,7 +1043,9 @@ ptok_status_t ptok_vocab_from_image_borrowed(
       return PTOK_ERR_CORRUPT_VOCAB;
     }
 
-    /* Track exact 1-to-1 partition of assigned `id_table` IDs into mergeable (1) XOR special (2) */
+    /* Track assigned `id_table` IDs: bit 0 (`1U`) = mergeable, bit 1 (`2U`) = special/added.
+       In `ver == 1U` (tiktoken), mergeable and special IDs are strictly disjoint; in `ver >= 2U`
+       (HuggingFace `tokenizer.json`), an `AddedToken` may share an ID with `model.vocab`. */
     uint8_t *id_kind = (uint8_t *)calloc((size_t)max_token_id + 1U, 1U);
     if (id_kind == NULL) {
       return PTOK_ERR_OOM;
@@ -1041,7 +1069,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           return PTOK_ERR_CORRUPT_VOCAB;
         }
       }
-      id_kind[tid] = 2U;
+      id_kind[tid] |= 2U;
     }
 
     uint32_t occupied = 0U;
@@ -1054,11 +1082,13 @@ ptok_status_t ptok_vocab_from_image_borrowed(
         uint32_t off = hash_slots[k].off;
         uint32_t len = hash_slots[k].len;
         if (r > max_token_id || off == PTOK_RANK_NONE || len == 0U || len > max_token_bytes ||
-            off > blob_len || blob_len - off < len || id_kind[r] != 0U) {
+            off > blob_len || blob_len - off < len ||
+            (id_kind[r] & 1U) != 0U || (ver == 1U && id_kind[r] != 0U)) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
-        bool id_ok = (id_table[r].off == off && id_table[r].len == len);
+        bool id_ok = (id_table[r].off == off && id_table[r].len == len) ||
+                     (ver >= 2U && (id_kind[r] & 2U) != 0U);
         if (!id_ok && ver >= 2U && decode_byte_fallback && len == 6U) {
           uint8_t fb_val = 0U;
           if (PtokWire_parse_hex_byte_token((uint8_t *)(blob + off), 6U, &fb_val) &&
@@ -1076,7 +1106,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
-        id_kind[r] = 1U;
+        id_kind[r] |= 1U;
         if (len == 2U) {
           expected_pair2++;
         }
@@ -1104,7 +1134,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           return PTOK_ERR_CORRUPT_VOCAB;
         }
       } else {
-        if (r > max_token_id || id_kind[r] != 1U) {
+        if (r > max_token_id || (id_kind[r] & 1U) == 0U) {
           free(id_kind);
           return PTOK_ERR_CORRUPT_VOCAB;
         }
@@ -1155,7 +1185,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           actual_pair2++;
           uint8_t b0 = (uint8_t)(p >> 8U);
           uint8_t b1 = (uint8_t)(p & 0xFFU);
-          if (r > max_token_id || id_kind[r] != 1U || id_table[r].len != 2U ||
+          if (r > max_token_id || (id_kind[r] & 1U) == 0U || id_table[r].len != 2U ||
               blob[id_table[r].off] != b0 || blob[id_table[r].off + 1U] != b1) {
             free(id_kind);
             return PTOK_ERR_CORRUPT_VOCAB;
@@ -1198,7 +1228,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
           uint32_t mrk = pair_merges[k].rank;
           uint32_t mid = pair_merges[k].merged_id;
           if (lid > max_token_id || rid > max_token_id || mid > max_token_id ||
-              id_kind[lid] != 1U || id_kind[rid] != 1U || id_kind[mid] != 1U ||
+              (id_kind[lid] & 1U) == 0U || (id_kind[rid] & 1U) == 0U || (id_kind[mid] & 1U) == 0U ||
               mrk == PTOK_RANK_NONE) {
             free(surf_off_by_id);
             free(surf_len_by_id);
@@ -1347,9 +1377,9 @@ ptok_status_t ptok_vocab_from_image_borrowed(
         }
       }
       if (trie_ok) {
-        /* Reverse check: every mergeable vocabulary ID (`id_kind[id] == 1`) must appear in the trie */
+        /* Reverse check: every mergeable vocabulary ID (`(id_kind[id] & 1U) != 0`) must appear in the trie */
         for (uint32_t id = 0U; id <= max_token_id; id++) {
-          if (id_kind[id] == 1U && seen_in_trie[id] == 0U) {
+          if ((id_kind[id] & 1U) != 0U && seen_in_trie[id] == 0U) {
             trie_ok = false;
             break;
           }
@@ -1399,6 +1429,7 @@ ptok_status_t ptok_vocab_from_image_borrowed(
   v->hash_slots = hash_slots;
   v->id_table = id_table;
   v->specials = specials;
+  v->spec_raw_keys = spec_raw_keys;
   v->blob = blob;
   v->blob_len = blob_len;
   v->pair_merge_cap = pair_merge_cap;
@@ -1443,11 +1474,17 @@ ptok_status_t ptok_vocab_build_from_desc(
   *out_vocab = NULL;
   bool has_spec_id_alias = false;
   bool has_spec_decoded_diff = false;
+  bool has_spec_raw_diff = false;
   for (size_t s = 0U; s < desc->n_specials; s++) {
     if (desc->specials[s].decoded_len > 0U &&
         (desc->specials[s].decoded_off != desc->specials[s].off ||
          desc->specials[s].decoded_len != desc->specials[s].len)) {
       has_spec_decoded_diff = true;
+    }
+    if (desc->specials[s].raw_len > 0U &&
+        (desc->specials[s].raw_off != desc->specials[s].off ||
+         desc->specials[s].raw_len != desc->specials[s].len)) {
+      has_spec_raw_diff = true;
     }
     for (size_t prev = 0U; prev < s && !has_spec_id_alias; prev++) {
       if (desc->specials[prev].token_id == desc->specials[s].token_id) {
@@ -1468,7 +1505,8 @@ ptok_status_t ptok_vocab_build_from_desc(
                   desc->post_n_suffix > 0U ||
                   desc->n_specials > 1024U ||
                   has_spec_id_alias ||
-                  has_spec_decoded_diff);
+                  has_spec_decoded_diff ||
+                  has_spec_raw_diff);
   bool emit_v1 = (!need_v3 &&
                   desc->model_kind == PTOK_MODEL_BPE_BYTES &&
                   desc->profile >= PTOK_PROFILE_R50K &&
@@ -1506,16 +1544,21 @@ ptok_status_t ptok_vocab_build_from_desc(
     const ptok_build_spec_t *sp = &desc->specials[s];
     uint32_t doff = sp->decoded_len > 0U ? sp->decoded_off : sp->off;
     uint32_t dlen = sp->decoded_len > 0U ? sp->decoded_len : sp->len;
+    uint32_t roff = sp->raw_len > 0U ? sp->raw_off : sp->off;
+    uint32_t rlen = sp->raw_len > 0U ? sp->raw_len : sp->len;
     if (sp->token_id == PTOK_RANK_NONE || sp->token_id > 2097152U ||
         sp->len == 0U || sp->len > PTOK_MAX_TOKEN_BYTES ||
         dlen == 0U || dlen > PTOK_MAX_TOKEN_BYTES ||
+        rlen == 0U || rlen > PTOK_MAX_TOKEN_BYTES ||
         (size_t)sp->off > desc->blob_len || desc->blob_len - (size_t)sp->off < (size_t)sp->len ||
-        (size_t)doff > desc->blob_len || desc->blob_len - (size_t)doff < (size_t)dlen) {
+        (size_t)doff > desc->blob_len || desc->blob_len - (size_t)doff < (size_t)dlen ||
+        (size_t)roff > desc->blob_len || desc->blob_len - (size_t)roff < (size_t)rlen) {
       return PTOK_ERR_CORRUPT_VOCAB;
     }
     if (sp->token_id > max_id) max_id = sp->token_id;
     if (sp->len > max_tok_bytes) max_tok_bytes = sp->len;
     if (dlen > max_tok_bytes) max_tok_bytes = dlen;
+    if (rlen > max_tok_bytes) max_tok_bytes = rlen;
   }
 
   uint8_t hash_exp = 9U;
@@ -1551,7 +1594,7 @@ ptok_status_t ptok_vocab_build_from_desc(
   if (!compute_image_section_offsets_v12(
         ver, hash_cap, max_id, (uint32_t)desc->n_specials,
         pair_merge_cap, desc->n_unigram_nodes, desc->n_unigram_edges,
-        (uint32_t)desc->blob_len, include_pair2, &offs)) {
+        (uint32_t)desc->blob_len, include_pair2, has_spec_raw_diff, &offs)) {
     return PTOK_ERR_CORRUPT_VOCAB;
   }
 
@@ -1569,6 +1612,10 @@ ptok_status_t ptok_vocab_build_from_desc(
   ptok_hash_slot_t *hash_slots = (ptok_hash_slot_t *)(void *)(img + offs.off_hash);
   ptok_id_entry_t *id_table = (ptok_id_entry_t *)(void *)(img + offs.off_id);
   ptok_special_entry_t *spec_table = (ptok_special_entry_t *)(void *)(img + offs.off_spec);
+  ptok_id_entry_t *spec_raw_table =
+    (ver == 3U && has_spec_raw_diff && desc->n_specials > 0U)
+      ? (ptok_id_entry_t *)(void *)(img + offs.off_spec_raw)
+      : NULL;
   ptok_pair_merge_slot_t *pm_table =
     (ver >= 2U && pair_merge_cap > 0U)
       ? (ptok_pair_merge_slot_t *)(void *)(img + offs.off_pair_merges)
@@ -1663,7 +1710,7 @@ ptok_status_t ptok_vocab_build_from_desc(
         alias_prev = true;
       }
     }
-    if (id_table[tid].off != PTOK_RANK_NONE && !alias_prev) {
+    if (id_table[tid].off != PTOK_RANK_NONE && !alias_prev && ver == 1U) {
       free(img);
       return PTOK_ERR_CORRUPT_VOCAB;
     }
@@ -1678,6 +1725,10 @@ ptok_status_t ptok_vocab_build_from_desc(
     spec_table[s].pad[0] = (ver == 3U && desc->has_nonspecial_added) ? desc->specials[s].added_kind : 0U;
     spec_table[s].pad[1] = 0U;
     spec_table[s].pad[2] = 0U;
+    if (spec_raw_table != NULL) {
+      spec_raw_table[s].off = desc->specials[s].raw_len > 0U ? desc->specials[s].raw_off : soff;
+      spec_raw_table[s].len = desc->specials[s].raw_len > 0U ? desc->specials[s].raw_len : slen;
+    }
   }
 
   uint32_t actual_merges = 0U;
@@ -1757,6 +1808,7 @@ ptok_status_t ptok_vocab_build_from_desc(
       img[v3off + 22U] = desc->post_unsupported ? 1U : 0U;
       img[v3off + 23U] = desc->post_unsupported ? 0U : desc->post_n_prefix;
       img[v3off + 24U] = desc->post_unsupported ? 0U : desc->post_n_suffix;
+      img[v3off + 25U] = has_spec_raw_diff ? 1U : 0U;
       if (desc->cont_prefix_len > 0U) {
         memcpy(img + v3off + 32U, desc->cont_prefix, desc->cont_prefix_len);
       }
@@ -2138,6 +2190,19 @@ size_t ptok_vocab_mergeable_count(const ptok_vocab_t *vocab) {
   return vocab == NULL ? 0U : (size_t)vocab->n_mergeable;
 }
 
+size_t ptok_vocab_assigned_count(const ptok_vocab_t *vocab) {
+  if (vocab == NULL || vocab->id_table == NULL) {
+    return 0U;
+  }
+  size_t cnt = 0U;
+  for (uint32_t id = 0U; id <= vocab->max_token_id; id++) {
+    if (vocab->id_table[id].off != PTOK_RANK_NONE) {
+      cnt++;
+    }
+  }
+  return cnt;
+}
+
 size_t ptok_vocab_special_count(const ptok_vocab_t *vocab) {
   return vocab == NULL ? 0U : (size_t)vocab->n_specials;
 }
@@ -2165,6 +2230,26 @@ ptok_status_t ptok_vocab_special_info(
   }
   if (out_is_special != NULL) {
     *out_is_special = (sp->pad[0] == 0U);
+  }
+  return PTOK_OK;
+}
+
+ptok_status_t ptok_vocab_special_raw_key(
+  const ptok_vocab_t *vocab,
+  size_t index,
+  const uint8_t **out_bytes,
+  size_t *out_len
+) {
+  if (vocab == NULL || index >= (size_t)vocab->n_specials) {
+    return PTOK_ERR_INVALID_ARG;
+  }
+  uint32_t off = vocab->spec_raw_keys != NULL ? vocab->spec_raw_keys[index].off : vocab->specials[index].off;
+  uint32_t len = vocab->spec_raw_keys != NULL ? vocab->spec_raw_keys[index].len : vocab->specials[index].len;
+  if (out_bytes != NULL) {
+    *out_bytes = vocab->blob + off;
+  }
+  if (out_len != NULL) {
+    *out_len = (size_t)len;
   }
   return PTOK_OK;
 }
@@ -2873,6 +2958,26 @@ ptok_status_t ptok_encode_single_token(
       *out_token = vocab->specials[s].token_id;
       return PTOK_OK;
     }
+  }
+  return PTOK_ERR_INVALID_TOKEN_ID;
+}
+
+ptok_status_t ptok_encode_mergeable_token(
+  const ptok_vocab_t *vocab,
+  const uint8_t *bytes,
+  size_t len,
+  uint32_t *out_token
+) {
+  if (vocab == NULL || out_token == NULL || (len > 0U && bytes == NULL)) {
+    return PTOK_ERR_INVALID_ARG;
+  }
+  if (len == 0U) {
+    return PTOK_ERR_INVALID_TOKEN_ID;
+  }
+  uint32_t r = ptok_vocab_lookup_bytes(vocab, bytes, len);
+  if (r != PTOK_RANK_NONE) {
+    *out_token = r;
+    return PTOK_OK;
   }
   return PTOK_ERR_INVALID_TOKEN_ID;
 }

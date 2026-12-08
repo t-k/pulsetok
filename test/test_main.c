@@ -2548,6 +2548,126 @@ static void test_hf_json_untyped_model_inference(void) {
 #undef UNTYPED_VOCAB
 }
 
+/* The BERT profile encodes raw text chunk by chunk through a cache when an encoder is supplied.
+   The stateless API always takes the general path, so the two must agree on every input. */
+static void test_bert_chunked_path_matches_general_path(void) {
+#define BERT_EQ_VOCAB \
+  "\"vocab\":{\"[UNK]\":0,\"a\":1,\"b\":2,\"ab\":3,\"##a\":4,\"##b\":5,\"c\":6,\"d\":7,\"##d\":8,\"9\":9," \
+  "\"##9\":10,\"cd\":11,\"e\":12,\"##e\":13,\"\\u00e9\":14,\"\\u4e2d\":15,\"\\u6587\":16,\"!\":17,\"_\":18," \
+  "\"#\":19,\"##c\":20,\"un\":21,\"##aff\":22,\"##able\":23,\"\\u00df\":24,\"i\":25,\"##\\u0307\":26," \
+  "\"A\":27,\"##B\":28,\"B\":29,\"\\u00c9\":30,\"\\u8c48\":31,\"\\u3001\":32,\"##\\u0301\":33,\"E\":34}"
+#define BERT_EQ_JSON(norm) \
+  "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],\"normalizer\":" norm "," \
+  "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false}," \
+  "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\"," \
+  "\"max_input_chars_per_word\":100," BERT_EQ_VOCAB "}}"
+#define BERT_NORM(clean, chinese, strip, lower) \
+  "{\"type\":\"BertNormalizer\",\"clean_text\":" clean ",\"handle_chinese_chars\":" chinese \
+  ",\"strip_accents\":" strip ",\"lowercase\":" lower "}"
+  const char *configs[] = {
+    BERT_EQ_JSON(BERT_NORM("true", "true", "null", "true")),
+    BERT_EQ_JSON(BERT_NORM("true", "true", "false", "false")),
+    BERT_EQ_JSON(BERT_NORM("false", "false", "false", "true")),
+    BERT_EQ_JSON(BERT_NORM("true", "false", "true", "false")),
+    /* Steps out of BertNormalizer order: the chunked path must stay off. */
+    BERT_EQ_JSON("{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFD\"},{\"type\":\"Lowercase\"},{\"type\":\"StripAccents\"}]}"),
+  };
+  /* Fragments cover every byte class and the characters each normalizer step treats specially. */
+  static const struct { const char *bytes; size_t len; } frags[] = {
+    {"a", 1}, {"B", 1}, {"ab", 2}, {"Cd9", 3}, {"unaffable", 9}, {"zz", 2},
+    {" ", 1}, {"\t", 1}, {"\n", 1}, {"\r", 1}, {"\x0b", 1}, {"\x01", 1}, {"\x00", 1}, {"\x7f", 1},
+    {"!", 1}, {"_", 1}, {"#", 1},
+    {"\xc3\xa9", 2},         /* e with acute */
+    {"\xc3\x89", 2},         /* E with acute */
+    {"\xcc\x81", 2},         /* combining acute */
+    {"\xc4\xb0", 2},         /* I with dot above: lower-cases to two code points */
+    {"\xc3\x9f", 2},         /* sharp s */
+    {"\xe4\xb8\xad", 3},     /* ideograph */
+    {"\xef\xa4\x80", 3},     /* compatibility ideograph U+F900, decomposes to U+8C48 */
+    {"\xe3\x80\x80", 3},     /* ideographic space */
+    {"\xc2\xa0", 2},         /* no-break space */
+    {"\xe3\x80\x81", 3},     /* ideographic comma */
+    {"\xed\x95\x9c", 3},     /* Hangul syllable */
+    {"\xf0\x9f\x9a\x80", 4}, /* emoji */
+    {"\xff", 1},             /* not UTF-8 */
+    {"\xe4\xb8", 2},         /* truncated sequence */
+  };
+  enum { N_FRAGS = (int)(sizeof(frags) / sizeof(frags[0])), MAX_TEXT = 512, MAX_TOKS = 600 };
+  uint8_t text[MAX_TEXT];
+  static uint32_t want[MAX_TOKS];
+  static uint32_t got[MAX_TOKS];
+
+  for (size_t c = 0U; c < sizeof(configs) / sizeof(configs[0]); c++) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)configs[c], strlen(configs[c]), &v) == PTOK_OK);
+    assert(ptok_vocab_model_kind(v) == PTOK_MODEL_WORDPIECE);
+    ptok_encoder_t *enc = NULL;
+    assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL + (uint64_t)c;
+    size_t n_cases = (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U + 6U;
+    for (size_t t = 0U; t < n_cases; t++) {
+      size_t n = 0U;
+      if (t < (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS) {
+        /* Every sequence of three fragments. */
+        size_t idx = t;
+        for (int k = 0; k < 3; k++) {
+          memcpy(text + n, frags[idx % (size_t)N_FRAGS].bytes, frags[idx % (size_t)N_FRAGS].len);
+          n += frags[idx % (size_t)N_FRAGS].len;
+          idx /= (size_t)N_FRAGS;
+        }
+      } else if (t < (size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U) {
+        /* Random longer sequences. */
+        rng ^= rng << 13U; rng ^= rng >> 7U; rng ^= rng << 17U;
+        size_t count = 1U + (size_t)(rng % 40U);
+        for (size_t k = 0U; k < count; k++) {
+          rng ^= rng << 13U; rng ^= rng >> 7U; rng ^= rng << 17U;
+          size_t f = (size_t)(rng % (uint64_t)N_FRAGS);
+          memcpy(text + n, frags[f].bytes, frags[f].len);
+          n += frags[f].len;
+        }
+      } else {
+        /* One word at each size limit: cache key widths 16, 32, and 128 bytes, and token counts
+           around the small slot (21), the wide slot (64), and the per-word character limit (100). */
+        static const size_t word_lens[6] = {16U, 17U, 22U, 33U, 65U, 129U};
+        n = word_lens[t - ((size_t)N_FRAGS * (size_t)N_FRAGS * (size_t)N_FRAGS + 6000U)];
+        memset(text, 'a', n);
+      }
+      assert(n <= (size_t)MAX_TEXT);
+
+      size_t want_n = 0U;
+      assert(ptok_encode_ordinary(v, text, n, want, (size_t)MAX_TOKS, &want_n) == PTOK_OK);
+      assert(want_n <= (size_t)MAX_TOKS);
+
+      /* First call may fill the cache, the second reads it, and the third runs after a clear. */
+      for (int pass = 0; pass < 3; pass++) {
+        if (pass == 2 && (t % 7U) == 0U) {
+          ptok_encoder_clear_cache(enc);
+        }
+        size_t got_n = 0U;
+        memset(got, 0xA5, sizeof(got));
+        assert(ptok_encode_ordinary_reuse(enc, text, n, got, (size_t)MAX_TOKS, &got_n) == PTOK_OK);
+        assert(got_n == want_n);
+        assert(memcmp(got, want, want_n * sizeof(uint32_t)) == 0);
+      }
+
+      /* A buffer that is one token short reports the same outcome on both paths. */
+      if (want_n > 0U) {
+        size_t short_want = 0U, short_got = 0U;
+        ptok_status_t st_want = ptok_encode_ordinary(v, text, n, want, want_n - 1U, &short_want);
+        ptok_status_t st_got = ptok_encode_ordinary_reuse(enc, text, n, got, want_n - 1U, &short_got);
+        assert(st_want == st_got && short_want == short_got);
+        assert(ptok_encode_ordinary(v, text, n, want, (size_t)MAX_TOKS, &want_n) == PTOK_OK);
+      }
+    }
+    ptok_encoder_free(enc);
+    ptok_vocab_free(v);
+  }
+#undef BERT_EQ_VOCAB
+#undef BERT_EQ_JSON
+#undef BERT_NORM
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -2559,6 +2679,7 @@ int main(void) {
   test_linear_backtrack_seam_parallel_and_decode_canary();
   test_phase4_v3_wordpiece_unorm_clip_bitset();
   test_hf_json_untyped_model_inference();
+  test_bert_chunked_path_matches_general_path();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

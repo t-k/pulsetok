@@ -393,6 +393,30 @@ typedef struct ptok_piece_cache_slot {
 } ptok_piece_cache_slot_t;
 
 #ifndef PTOK_CBMC
+/* Raw-text chunk cache for the BERT profile: a chunk of input bytes between pre-tokenizer
+   boundaries maps to the tokens the normalizer, pre-tokenizer, and model produce for it. */
+/* 16,384 two-slot sets of 128-byte slots (4 MiB per encoder). */
+#define PTOK_BERT_CHUNK_CACHE_CAP 32768U
+#define PTOK_BERT_CHUNK_MAX_KEY 32U
+#define PTOK_BERT_CHUNK_MAX_TOKS 21U
+typedef struct ptok_bert_chunk_slot {
+  uint64_t key[PTOK_BERT_CHUNK_MAX_KEY / 8U];
+  uint32_t gen;
+  uint32_t hash32;
+  uint32_t toks[PTOK_BERT_CHUNK_MAX_TOKS];
+  uint8_t key_len;
+  uint8_t n_toks;
+  uint8_t pad[2];
+} ptok_bert_chunk_slot_t;
+
+/* Second tier for chunks with a longer key or more tokens than a small slot holds. */
+#define PTOK_BERT_WIDE_CACHE_CAP 2048U
+
+typedef struct ptok_bert_punct_slot {
+  uint32_t gen;
+  uint32_t tok;
+} ptok_bert_punct_slot_t;
+
 #define PTOK_SHORT_CACHE_CAP 4096U
 typedef struct ptok_short_piece_slot {
   uint64_t key;
@@ -501,6 +525,15 @@ struct ptok_encoder {
   ptok_thread_pool_t *pool;
 #ifndef PTOK_CBMC
   ptok_short_piece_slot_t *short_cache;
+  ptok_bert_chunk_slot_t *bert_chunk_cache;
+  ptok_piece_cache_slot_t *bert_wide_cache;
+  ptok_bert_punct_slot_t bert_punct[128];
+  uint8_t bert_chunk_mode; /* 0 = off, 1 = split at ASCII boundaries, 2 = also at CJK ideographs */
+  bool bert_lowercase;
+  /* Longest vocabulary entry by first byte: whole entries, and continuation entries measured
+     after the continuing-subword prefix. 255 means "no bound". */
+  uint8_t bert_wp_max_init[256];
+  uint8_t bert_wp_max_cont[256];
   int64_t owner_pid;
   ptok_atomic_u32 in_flight_ops;
 #endif

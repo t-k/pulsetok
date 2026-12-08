@@ -4,8 +4,9 @@ This document defines the release configuration and step-by-step release sequenc
 
 ## 1. One-Time Setup Before First Release (`v0.2.0`)
 
-1. **Create the GitHub Repository & `pypi` Environment**:
-   - Create the GitHub repository and add a deployment environment named **`pypi`** under **Settings → Environments → New environment** (optionally restricting deployment branches/tags to `v*`).
+1. **Create the GitHub Repository, Tag Ruleset, and `pypi` Environment**:
+   - Create the GitHub repository and configure a repository **Tag Ruleset** (**Settings → Rules → Rulesets → New tag ruleset**) protecting `refs/tags/v*` so only maintainers can create/delete release tags and requiring signed tags.
+   - Add a deployment environment named **`pypi`** under **Settings → Environments → New environment**, set **Deployment branches and tags** to **Selected branches and tags** allowing only tag pattern `v*` (plus required reviewers if desired).
 2. **Register Pending Trusted Publisher on PyPI (No API Tokens Needed)**:
    - Open <https://pypi.org/manage/account/publishing/> and add a **Pending Publisher** with the exact values matching `.github/workflows/release.yml`:
      - **PyPI Project Name**: `pulsetok`
@@ -47,7 +48,8 @@ This document defines the release configuration and step-by-step release sequenc
 5. **Post-Publish Verification**:
    - Confirm `https://pypi.org/pypi/pulsetok/X.Y.Z/json` returns HTTP `200` and test `uv run --no-project --with pulsetok==X.Y.Z python -c "import pulsetok; print(pulsetok.__version__)"`.
    - Confirm the GitHub Release `vX.Y.Z` includes:
-     - All platform wheels (`manylinux`, `musllinux`, `macosx_arm64`, `macosx_x86_64`, `win_amd64`, `win_arm64`) and `pulsetok-X.Y.Z.tar.gz` (`sdist`)
+     - All platform wheels (`manylinux`, `musllinux`, `macosx_arm64`, `macosx_x86_64`, `win_amd64`, `win_arm64` across CPython 3.9–3.14) and `pulsetok-X.Y.Z.tar.gz` (`sdist`)
      - SQLite-style single-file C11 amalgamation archives (`pulsetok-amalgamation-vX.Y.Z.tar.gz` and `.zip`)
      - Prebuilt C11 native library & CLI bundles (`pulsetok-c11-vX.Y.Z-<platform>.{tar.gz,zip}`)
      - `SHA256SUMS.txt` and GitHub build provenance attestations
+   - **Recovery Note**: PyPI publications are immutable, so `validate-release-artifacts` verifies every PyPI wheel/`sdist` and every GitHub native/amalgamation bundle *before* `publish-pypi` runs. If `publish-github-release` encounters a transient GitHub API error after `publish-pypi` has already succeeded, use **Re-run failed jobs** (`gh run rerun <release-run-id> --failed`): `publish-pypi` stays skipped while `publish-github-release` idempotently creates or updates the GitHub Release with `--clobber`.

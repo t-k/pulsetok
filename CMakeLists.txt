@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.21)
 project(pulsetok VERSION 0.2.0 LANGUAGES C)
 
 if(MSVC)
@@ -27,9 +27,18 @@ set(PULSETOK_INCLUDE_DIRS
   "${CMAKE_CURRENT_SOURCE_DIR}/native/src"
 )
 
+# On Windows (MSVC/clang-cl), a shared library `pulsetok.dll` also emits an import
+# library `pulsetok.lib`; give the static archive a distinct basename on WIN32 so
+# static and shared targets never collide in multi-target builds or `cmake --install`.
+if(WIN32)
+  set(PULSETOK_STATIC_OUTPUT_NAME pulsetok_static)
+else()
+  set(PULSETOK_STATIC_OUTPUT_NAME pulsetok)
+endif()
+
 add_library(pulsetok_static STATIC ${PULSETOK_SOURCES})
 set_target_properties(pulsetok_static PROPERTIES
-  OUTPUT_NAME pulsetok
+  OUTPUT_NAME ${PULSETOK_STATIC_OUTPUT_NAME}
   C_STANDARD 11
   C_STANDARD_REQUIRED ON
   C_EXTENSIONS OFF

@@ -7,4 +7,6 @@ include pyproject.toml
 include setup.py
 recursive-include native *.h *.c
 include tools/pulsetok_pyext.c
+include tools/ptok_cli.c
+include test/test_main.c
 recursive-include python *.py py.typed

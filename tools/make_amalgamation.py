@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -116,10 +117,47 @@ def build_amalgamation(out_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Pat
     return out_hdr, out_c
 
 
+def _find_windows_vcvarsall() -> tuple[pathlib.Path, str] | None:
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    vswhere = pathlib.Path(pf86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not vswhere.is_file():
+        return None
+    res = subprocess.run(
+        [str(vswhere), "-latest", "-products", "*", "-property", "installationPath"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    inst = res.stdout.strip().splitlines()
+    if res.returncode != 0 or not inst:
+        return None
+    vcvars = pathlib.Path(inst[0].strip()) / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+    if not vcvars.is_file():
+        return None
+    mach = platform.machine().lower()
+    arch = "arm64" if mach in ("arm64", "aarch64") else "x64"
+    return vcvars, arch
+
+
+def _run_msvc_via_vcvars(vcvars: pathlib.Path, arch: str, cl_args: list[str]) -> None:
+    quoted = " ".join(subprocess.list2cmdline([a]) for a in cl_args)
+    bat_cmd = f'call "{vcvars}" {arch} >nul && cl {quoted}'
+    subprocess.run(["cmd.exe", "/d", "/s", "/c", bat_cmd], check=True)
+
+
 def verify_amalgamation(out_dir: pathlib.Path) -> None:
     cc = os.environ.get("CC")
+    vcvars_info: tuple[pathlib.Path, str] | None = None
     if not cc:
-        if pathlib.Path("/usr/bin/clang").is_file():
+        if sys.platform == "win32":
+            cc = shutil.which("cl")
+            if not cc:
+                vcvars_info = _find_windows_vcvarsall()
+                if vcvars_info is not None:
+                    cc = "cl"
+                else:
+                    cc = shutil.which("clang") or shutil.which("gcc") or "cl"
+        elif pathlib.Path("/usr/bin/clang").is_file():
             cc = "/usr/bin/clang"
         else:
             cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc") or shutil.which("cl") or "cc"
@@ -155,40 +193,38 @@ def verify_amalgamation(out_dir: pathlib.Path) -> None:
             encoding="utf-8",
         )
         if is_msvc:
-            subprocess.run(
-                [
-                    cc,
-                    "/nologo",
-                    "/std:c11",
-                    "/utf-8",
-                    "/volatile:iso",
-                    "/O2",
-                    "/W3",
-                    f"/I{out_dir}",
-                    f"/Fo{td_p}\\",
-                    str(out_dir / "pulsetok.c"),
-                    str(ROOT / "tools" / "ptok_cli.c"),
-                    f"/Fe:{cli_bin}",
-                ],
-                check=True,
-            )
-            subprocess.run(
-                [
-                    cc,
-                    "/nologo",
-                    "/std:c11",
-                    "/utf-8",
-                    "/volatile:iso",
-                    "/O2",
-                    "/W3",
-                    f"/I{out_dir}",
-                    f"/Fo{td_p}\\",
-                    str(out_dir / "pulsetok.c"),
-                    str(smoke_c),
-                    f"/Fe:{smoke_bin}",
-                ],
-                check=True,
-            )
+            cli_args = [
+                "/nologo",
+                "/std:c11",
+                "/utf-8",
+                "/volatile:iso",
+                "/O2",
+                "/W3",
+                f"/I{out_dir}",
+                f"/Fo{td_p}\\",
+                str(out_dir / "pulsetok.c"),
+                str(ROOT / "tools" / "ptok_cli.c"),
+                f"/Fe:{cli_bin}",
+            ]
+            smoke_args = [
+                "/nologo",
+                "/std:c11",
+                "/utf-8",
+                "/volatile:iso",
+                "/O2",
+                "/W3",
+                f"/I{out_dir}",
+                f"/Fo{td_p}\\",
+                str(out_dir / "pulsetok.c"),
+                str(smoke_c),
+                f"/Fe:{smoke_bin}",
+            ]
+            if vcvars_info is not None:
+                _run_msvc_via_vcvars(vcvars_info[0], vcvars_info[1], cli_args)
+                _run_msvc_via_vcvars(vcvars_info[0], vcvars_info[1], smoke_args)
+            else:
+                subprocess.run([cc, *cli_args], check=True)
+                subprocess.run([cc, *smoke_args], check=True)
         else:
             subprocess.run(
                 [

@@ -1,0 +1,17 @@
+prefix_rule	boundary	position	after_boundary	api
+prepend_normalizer	special	start	letter	encode
+prepend_normalizer	special	middle	letter	encode
+prepend_normalizer	special	middle	space	encode
+prepend_normalizer	nonspecial_raw	middle	letter	encode
+prepend_normalizer	nonspecial_normalized	middle	letter	encode
+metaspace_first	special	start	letter	encode
+metaspace_first	special	middle	space	encode
+metaspace_always	special	middle	letter	encode
+metaspace_always	nonspecial_normalized	middle	letter	encode
+bytelevel_prefix	special	start	letter	encode
+bytelevel_prefix	nonspecial_normalized	middle	letter	encode
+prepend_normalizer	none	start	letter	parallel
+metaspace_always	none	start	letter	parallel
+bytelevel_prefix	none	start	letter	parallel
+prepend_normalizer	two_specials	middle	letter	encode_batch
+bytelevel_plain	special	middle	letter	encode

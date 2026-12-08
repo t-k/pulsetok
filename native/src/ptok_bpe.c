@@ -318,7 +318,7 @@ static ptok_status_t encode_span_norm_general(
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
   size_t text_len,
-  bool is_first_span,
+  uint8_t span_flags,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
@@ -335,7 +335,7 @@ static bool bert_init_punct_tokens(ptok_encoder_t *enc, const ptok_vocab_t *voca
     uint8_t byte = (uint8_t)b;
     uint32_t tok[2] = {0U, 0U};
     size_t n = 0U;
-    if (encode_span_norm_general(vocab, NULL, &byte, 1U, false, tok, 2U, &n) != PTOK_OK || n != 1U) {
+    if (encode_span_norm_general(vocab, NULL, &byte, 1U, 0U, tok, 2U, &n) != PTOK_OK || n != 1U) {
       return false;
     }
     enc->bert_sep_tok[b] = tok[0];
@@ -2455,7 +2455,7 @@ static ptok_status_t encode_span_post_norm_leaf(
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
   size_t text_len,
-  bool is_first_span,
+  uint8_t span_flags,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
@@ -2467,10 +2467,12 @@ static ptok_status_t encode_span_post_norm_leaf(
   if (prof == PTOK_PROFILE_METASPACE_SPLIT || prof == PTOK_PROFILE_METASPACE_NOSPLIT) {
     bool prepend_meta = false;
     if (vocab->metaspace_prepend == PTOK_METASPACE_UNCONDITIONAL) {
-      prepend_meta = is_first_span;
+      /* `Prepend` + `Replace` normalizer folded into this profile: once per normalizer segment. */
+      prepend_meta = (span_flags & PTOK_SPAN_NORM_START) != 0U;
     } else {
-      bool want_prepend = (vocab->metaspace_prepend == PTOK_METASPACE_ALWAYS) ||
-                          (vocab->metaspace_prepend == PTOK_METASPACE_FIRST && is_first_span);
+      bool want_prepend =
+        (vocab->metaspace_prepend == PTOK_METASPACE_ALWAYS && (span_flags & PTOK_SPAN_SPLIT_START) != 0U) ||
+        (vocab->metaspace_prepend == PTOK_METASPACE_FIRST && (span_flags & PTOK_SPAN_AT_ORIGIN) != 0U);
       bool already_meta = (text[0] == 0x20U) ||
                           (text_len >= 3U && text[0] == 0xE2U && text[1] == 0x96U && text[2] == 0x81U);
       prepend_meta = want_prepend && !already_meta;
@@ -2512,7 +2514,7 @@ static ptok_status_t encode_span_post_norm_leaf(
 #endif
   }
 
-  if (vocab->byte_level_prefix_space && is_first_span && text[0] != 0x20U) {
+  if (vocab->byte_level_prefix_space && (span_flags & PTOK_SPAN_SPLIT_START) != 0U && text[0] != 0x20U) {
     size_t exp_len = 0U;
     if (!checked_add_sz(text_len, 1U, &exp_len)) {
       return PTOK_ERR_INVALID_ARG;
@@ -2554,7 +2556,7 @@ static ptok_status_t encode_span_norm_general(
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
   size_t text_len,
-  bool is_first_span,
+  uint8_t span_flags,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
@@ -2567,7 +2569,7 @@ static ptok_status_t encode_span_norm_general(
   uint8_t *owned_norm = NULL;
   if (vocab->norm_steps[0] != PTOK_NORM_OP_NONE) {
     ptok_status_t nst = ptok_normalize_span(
-      vocab, opt_enc, text, text_len, is_first_span, &norm_ptr, &norm_len, &owned_norm);
+      vocab, opt_enc, text, text_len, (span_flags & PTOK_SPAN_NORM_START) != 0U, &norm_ptr, &norm_len, &owned_norm);
     if (nst != PTOK_OK) {
       return nst;
     }
@@ -2580,7 +2582,7 @@ static ptok_status_t encode_span_norm_general(
   ptok_status_t st = PTOK_OK;
   if (!vocab->has_nonspecial_added) {
     st = encode_span_post_norm_leaf(
-      vocab, opt_enc, norm_ptr, norm_len, is_first_span, out_tokens, out_cap, io_pos);
+      vocab, opt_enc, norm_ptr, norm_len, span_flags, out_tokens, out_cap, io_pos);
     free(owned_norm);
     return st;
   }
@@ -2593,13 +2595,13 @@ static ptok_status_t encode_span_norm_general(
           vocab, 2U, norm_ptr, cur, norm_len, &hit_pos, &hit_len, &hit_tid)) {
       st = encode_span_post_norm_leaf(
         vocab, opt_enc, norm_ptr + cur, norm_len - cur,
-        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+        cur == 0U ? span_flags : (uint8_t)PTOK_SPAN_SPLIT_START, out_tokens, out_cap, io_pos);
       break;
     }
     if (hit_pos > cur) {
       st = encode_span_post_norm_leaf(
         vocab, opt_enc, norm_ptr + cur, hit_pos - cur,
-        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+        cur == 0U ? span_flags : (uint8_t)PTOK_SPAN_SPLIT_START, out_tokens, out_cap, io_pos);
       if (st != PTOK_OK) {
         break;
       }
@@ -2774,7 +2776,7 @@ static ptok_status_t bert_encode_chunk_uncached(
     }
     return bert_wordpiece_ascii_word(vocab, enc, word, chunk_len, out_tokens, out_cap, io_pos);
   }
-  return encode_span_norm_general(vocab, enc, chunk, chunk_len, false, out_tokens, out_cap, io_pos);
+  return encode_span_norm_general(vocab, enc, chunk, chunk_len, 0U, out_tokens, out_cap, io_pos);
 }
 
 /* Reading 16 bytes at offset `16 - n` gives a mask that keeps the first `n` bytes in memory. */
@@ -2928,7 +2930,7 @@ static ptok_status_t bert_encode_chunk(
   size_t *io_pos
 ) {
   if (chunk_len > PTOK_PIECE_CACHE_MAX_KEY) {
-    return encode_span_norm_general(vocab, enc, chunk, chunk_len, false, out_tokens, out_cap, io_pos);
+    return encode_span_norm_general(vocab, enc, chunk, chunk_len, 0U, out_tokens, out_cap, io_pos);
   }
   uint64_t key[2] = {0ULL, 0ULL};
   ptok_bert_chunk_slot_t *set = NULL;
@@ -3128,7 +3130,7 @@ static ptok_status_t encode_span_bert_chunked(
     }
     *io_pos = wp;
     ptok_status_t st = chunk_len > PTOK_PIECE_CACHE_MAX_KEY
-      ? encode_span_norm_general(vocab, enc, text + pos, chunk_len, false, out_tokens, out_cap, io_pos)
+      ? encode_span_norm_general(vocab, enc, text + pos, chunk_len, 0U, out_tokens, out_cap, io_pos)
       : bert_encode_chunk_miss(
           vocab, enc, text + pos, chunk_len, ascii_alnum, key, set, in_wide, out_tokens, out_cap, io_pos);
     if (st != PTOK_OK) {
@@ -3147,7 +3149,7 @@ static ptok_status_t encode_span_norm_and_postadded(
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
   size_t text_len,
-  bool is_first_span,
+  uint8_t span_flags,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
@@ -3158,7 +3160,7 @@ static ptok_status_t encode_span_norm_and_postadded(
   }
 #endif
   return encode_span_norm_general(
-    vocab, opt_enc, text, text_len, is_first_span, out_tokens, out_cap, io_pos);
+    vocab, opt_enc, text, text_len, span_flags, out_tokens, out_cap, io_pos);
 }
 
 static ptok_status_t encode_span_ordinary_ex(
@@ -3166,7 +3168,7 @@ static ptok_status_t encode_span_ordinary_ex(
   ptok_encoder_t *opt_enc,
   const uint8_t *text,
   size_t text_len,
-  bool is_first_span,
+  uint8_t span_flags,
   uint32_t *out_tokens,
   size_t out_cap,
   size_t *io_pos
@@ -3176,11 +3178,11 @@ static ptok_status_t encode_span_ordinary_ex(
   }
   if (!vocab->has_nonspecial_added && vocab->norm_steps[0] == PTOK_NORM_OP_NONE) {
     return encode_span_post_norm_leaf(
-      vocab, opt_enc, text, text_len, is_first_span, out_tokens, out_cap, io_pos);
+      vocab, opt_enc, text, text_len, span_flags, out_tokens, out_cap, io_pos);
   }
   if (!vocab->has_nonspecial_added) {
     return encode_span_norm_and_postadded(
-      vocab, opt_enc, text, text_len, is_first_span, out_tokens, out_cap, io_pos);
+      vocab, opt_enc, text, text_len, span_flags, out_tokens, out_cap, io_pos);
   }
 
   size_t cur = 0U;
@@ -3191,12 +3193,12 @@ static ptok_status_t encode_span_ordinary_ex(
           vocab, 1U, text, cur, text_len, &hit_pos, &hit_len, &hit_tid)) {
       return encode_span_norm_and_postadded(
         vocab, opt_enc, text + cur, text_len - cur,
-        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+        cur == 0U ? span_flags : (uint8_t)PTOK_SPAN_SEGMENT, out_tokens, out_cap, io_pos);
     }
     if (hit_pos > cur) {
       ptok_status_t st = encode_span_norm_and_postadded(
         vocab, opt_enc, text + cur, hit_pos - cur,
-        is_first_span && (cur == 0U), out_tokens, out_cap, io_pos);
+        cur == 0U ? span_flags : (uint8_t)PTOK_SPAN_SEGMENT, out_tokens, out_cap, io_pos);
       if (st != PTOK_OK) {
         return st;
       }
@@ -3222,7 +3224,7 @@ static ptok_status_t encode_span_ordinary(
   size_t out_cap,
   size_t *io_pos
 ) {
-  return encode_span_ordinary_ex(vocab, opt_enc, text, text_len, true, out_tokens, out_cap, io_pos);
+  return encode_span_ordinary_ex(vocab, opt_enc, text, text_len, PTOK_SPAN_INPUT, out_tokens, out_cap, io_pos);
 }
 
 ptok_status_t ptok_encode_single_piece(
@@ -3415,7 +3417,7 @@ typedef struct ptok_par_worker {
   const ptok_vocab_t *vocab;
   const uint8_t *chunk_ptr;
   size_t chunk_len;
-  bool is_first_span;
+  uint8_t span_flags;
   bool is_single_piece_linear;
   bool linear_ok;
   uint32_t *toks;
@@ -3450,7 +3452,7 @@ static void *parallel_encode_worker_main(void *arg) {
     w->linear_ok = (st == PTOK_OK && lok && wp <= cap);
   } else {
     st = encode_span_ordinary_ex(
-      w->vocab, enc, w->chunk_ptr, w->chunk_len, w->is_first_span, buf, cap, &wp);
+      w->vocab, enc, w->chunk_ptr, w->chunk_len, w->span_flags, buf, cap, &wp);
     if (st == PTOK_OK && wp > cap) {
       uint32_t *nb = (uint32_t *)realloc(buf, wp * sizeof(uint32_t));
       if (nb == NULL) {
@@ -3464,7 +3466,7 @@ static void *parallel_encode_worker_main(void *arg) {
       wp = 0U;
       ptok_encoder_clear_cache(enc);
       st = encode_span_ordinary_ex(
-        w->vocab, enc, w->chunk_ptr, w->chunk_len, w->is_first_span, buf, cap, &wp);
+        w->vocab, enc, w->chunk_ptr, w->chunk_len, w->span_flags, buf, cap, &wp);
     }
   }
   ptok_encoder_free(enc);
@@ -3489,10 +3491,10 @@ typedef struct ptok_pool_slot {
   uint8_t *cached_chunk;
   size_t cached_chunk_cap;
   size_t cached_chunk_len;
-  bool cached_first_span;
+  uint8_t cached_span_flags;
   const uint8_t *chunk_ptr;
   size_t chunk_len;
-  bool is_first_span;
+  uint8_t span_flags;
   bool is_single_piece_linear;
   bool linear_ok;
   size_t n_toks;
@@ -3596,7 +3598,7 @@ static void encoder_sync_after_fork(ptok_encoder_t *enc) {
 static void pool_execute_slot(ptok_pool_slot_t *slot) {
   if (!slot->is_single_piece_linear && slot->cached_chunk_len != 0U &&
       slot->cached_chunk_len == slot->chunk_len &&
-      slot->cached_first_span == slot->is_first_span &&
+      slot->cached_span_flags == slot->span_flags &&
       memcmp(slot->cached_chunk, slot->chunk_ptr, slot->chunk_len) == 0) {
     slot->status = PTOK_OK;
     return;
@@ -3637,7 +3639,7 @@ static void pool_execute_slot(ptok_pool_slot_t *slot) {
   }
   ptok_status_t st = encode_span_ordinary_ex(
     vocab, slot->enc, slot->chunk_ptr, slot->chunk_len,
-    slot->is_first_span, slot->toks, slot->toks_cap, &wp);
+    slot->span_flags, slot->toks, slot->toks_cap, &wp);
   if (st == PTOK_OK && wp > slot->toks_cap) {
     if (wp > ((size_t)-1) / sizeof(uint32_t)) {
       slot->status = PTOK_ERR_OOM;
@@ -3654,7 +3656,7 @@ static void pool_execute_slot(ptok_pool_slot_t *slot) {
     ptok_encoder_clear_cache(slot->enc);
     st = encode_span_ordinary_ex(
       vocab, slot->enc, slot->chunk_ptr, slot->chunk_len,
-      slot->is_first_span, slot->toks, slot->toks_cap, &wp);
+      slot->span_flags, slot->toks, slot->toks_cap, &wp);
   }
   slot->n_toks = wp;
   slot->status = st;
@@ -3670,7 +3672,7 @@ static void pool_execute_slot(ptok_pool_slot_t *slot) {
     }
     memcpy(slot->cached_chunk, slot->chunk_ptr, slot->chunk_len);
     slot->cached_chunk_len = slot->chunk_len;
-    slot->cached_first_span = slot->is_first_span;
+    slot->cached_span_flags = slot->span_flags;
   }
 }
 
@@ -4024,7 +4026,7 @@ static bool parallel_try_single_piece_bpe_bytes(
     for (size_t c = 0U; c < n_parts; c++) {
       pool->slots[c].chunk_ptr = piece + c_bounds[c];
       pool->slots[c].chunk_len = c_bounds[c + 1U] - c_bounds[c];
-      pool->slots[c].is_first_span = (c == 0U);
+      pool->slots[c].span_flags = c == 0U ? (uint8_t)PTOK_SPAN_INPUT : 0U;
       pool->slots[c].is_single_piece_linear = true;
       pool->slots[c].linear_ok = false;
       pool->slots[c].status = PTOK_OK;
@@ -4046,7 +4048,7 @@ static bool parallel_try_single_piece_bpe_bytes(
       tmp_workers[c].vocab = vocab;
       tmp_workers[c].chunk_ptr = piece + c_bounds[c];
       tmp_workers[c].chunk_len = c_bounds[c + 1U] - c_bounds[c];
-      tmp_workers[c].is_first_span = (c == 0U);
+      tmp_workers[c].span_flags = c == 0U ? (uint8_t)PTOK_SPAN_INPUT : 0U;
       tmp_workers[c].is_single_piece_linear = true;
       tmp_workers[c].status = PTOK_OK;
     }
@@ -4262,12 +4264,12 @@ static bool try_periodic_spans(
      used to recognize a boundary, so only cut where another full period follows. */
   size_t tail_start = tiles * period;
   ptok_status_t st = encode_span_ordinary_ex(
-    vocab, enc, text, period, true, tile_tokens, MAX_PERIOD, &tile_count);
+    vocab, enc, text, period, PTOK_SPAN_INPUT, tile_tokens, MAX_PERIOD, &tile_count);
   if (st != PTOK_OK || tile_count == 0U || tile_count > period) {
     return false;
   }
   st = encode_span_ordinary_ex(
-    vocab, enc, text + tail_start, text_len - tail_start, false, tail_tokens, 2U * MAX_PERIOD, &tail_count);
+    vocab, enc, text + tail_start, text_len - tail_start, 0U, tail_tokens, 2U * MAX_PERIOD, &tail_count);
   if (st != PTOK_OK || tail_count > text_len - tail_start) {
     return false;
   }
@@ -4431,7 +4433,7 @@ static ptok_status_t encode_ordinary_parallel_core(
     for (size_t c = 0U; c < n_chunks; c++) {
       pool->slots[c].chunk_ptr = text + bounds[c];
       pool->slots[c].chunk_len = bounds[c + 1U] - bounds[c];
-      pool->slots[c].is_first_span = (c == 0U);
+      pool->slots[c].span_flags = c == 0U ? (uint8_t)PTOK_SPAN_INPUT : 0U;
       pool->slots[c].is_single_piece_linear = false;
       pool->slots[c].status = PTOK_OK;
     }
@@ -4475,7 +4477,7 @@ static ptok_status_t encode_ordinary_parallel_core(
     workers[c].vocab = vocab;
     workers[c].chunk_ptr = text + bounds[c];
     workers[c].chunk_len = bounds[c + 1U] - bounds[c];
-    workers[c].is_first_span = (c == 0U);
+    workers[c].span_flags = c == 0U ? (uint8_t)PTOK_SPAN_INPUT : 0U;
     workers[c].is_single_piece_linear = false;
     workers[c].status = PTOK_OK;
   }
@@ -4552,13 +4554,13 @@ ptok_status_t ptok_encode_ordinary_parallel(
     }
     if (sp > 0U && sp < text_len) {
       size_t wp = 0U;
-      ptok_status_t st0 = encode_span_ordinary_ex(vocab, NULL, text, sp, true, out_tokens, out_cap, &wp);
+      ptok_status_t st0 = encode_span_ordinary_ex(vocab, NULL, text, sp, PTOK_SPAN_INPUT, out_tokens, out_cap, &wp);
       if (st0 != PTOK_OK) {
         *out_len = wp;
         return st0;
       }
       ptok_status_t st1 = encode_span_ordinary_ex(
-        vocab, NULL, text + sp, text_len - sp, false, out_tokens, out_cap, &wp);
+        vocab, NULL, text + sp, text_len - sp, 0U, out_tokens, out_cap, &wp);
       *out_len = wp;
       if (st1 != PTOK_OK) {
         return st1;
@@ -4707,7 +4709,7 @@ static ptok_status_t encode_with_special_filters(
   if (mode == PTOK_SPECIAL_IGNORE_ALL || vocab->n_specials == 0U) {
     size_t wp = 0U;
     ptok_status_t st = encode_span_ordinary_ex(
-      vocab, opt_enc, text, text_len, true, out_tokens, out_cap, &wp);
+      vocab, opt_enc, text, text_len, PTOK_SPAN_INPUT, out_tokens, out_cap, &wp);
     *out_len = wp;
     if (st != PTOK_OK) {
       return st;
@@ -4740,9 +4742,9 @@ static ptok_status_t encode_with_special_filters(
           vocab, allowed, unify_pre_added, text, cur, text_len, &hit_pos, &hit_len, &hit_tid)) {
       ptok_status_t st = unify_pre_added
         ? encode_span_norm_and_postadded(
-            vocab, opt_enc, text + cur, text_len - cur, cur == 0U, out_tokens, out_cap, &wp)
+            vocab, opt_enc, text + cur, text_len - cur, cur == 0U ? (uint8_t)PTOK_SPAN_INPUT : (uint8_t)PTOK_SPAN_SEGMENT, out_tokens, out_cap, &wp)
         : encode_span_ordinary_ex(
-            vocab, opt_enc, text + cur, text_len - cur, cur == 0U, out_tokens, out_cap, &wp);
+            vocab, opt_enc, text + cur, text_len - cur, cur == 0U ? (uint8_t)PTOK_SPAN_INPUT : (uint8_t)PTOK_SPAN_SEGMENT, out_tokens, out_cap, &wp);
       if (st != PTOK_OK) {
         *out_len = wp;
         return st;
@@ -4752,9 +4754,9 @@ static ptok_status_t encode_with_special_filters(
     if (hit_pos > cur) {
       ptok_status_t st = unify_pre_added
         ? encode_span_norm_and_postadded(
-            vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U, out_tokens, out_cap, &wp)
+            vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U ? (uint8_t)PTOK_SPAN_INPUT : (uint8_t)PTOK_SPAN_SEGMENT, out_tokens, out_cap, &wp)
         : encode_span_ordinary_ex(
-            vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U, out_tokens, out_cap, &wp);
+            vocab, opt_enc, text + cur, hit_pos - cur, cur == 0U ? (uint8_t)PTOK_SPAN_INPUT : (uint8_t)PTOK_SPAN_SEGMENT, out_tokens, out_cap, &wp);
       if (st != PTOK_OK) {
         *out_len = wp;
         return st;

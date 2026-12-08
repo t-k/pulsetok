@@ -2874,6 +2874,53 @@ static void test_bert_chunk_cache_tiers_and_reuse(void) {
 #undef BERT_EQ_JSON
 #undef BERT_NORM
 
+/* A `Prepend` normalizer runs on every segment that a special token splits off, as in
+   Hugging Face `tokenizers`; Metaspace `prepend_scheme: first` only at offset 0 of the input. */
+static void test_prefix_rules_after_special_tokens(void) {
+#define PFX_JSON(norm, pre) \
+  "{\"added_tokens\":[{\"id\":1,\"content\":\"<s>\",\"special\":true,\"normalized\":false}]," \
+  "\"normalizer\":" norm ",\"pre_tokenizer\":" pre ",\"decoder\":null,\"model\":{\"type\":\"BPE\"," \
+  "\"unk_token\":\"<unk>\",\"fuse_unk\":true,\"vocab\":{\"<unk>\":0,\"<s>\":1,\"\\u2581\":2,\"a\":3,\"\\u2581a\":4}," \
+  "\"merges\":[\"\\u2581 a\"]}}"
+  const char *prepend = PFX_JSON(
+    "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Prepend\",\"prepend\":\"\\u2581\"},"
+    "{\"type\":\"Replace\",\"pattern\":{\"String\":\" \"},\"content\":\"\\u2581\"}]}", "null");
+  const char *first = PFX_JSON(
+    "null", "{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"first\",\"split\":false}");
+  static const struct { const char *text; uint32_t prepend_want[4]; size_t prepend_n; uint32_t first_want[4]; size_t first_n; } cases[] = {
+    {"a", {4}, 1, {4}, 1},
+    {"<s>a", {1, 4}, 2, {1, 3}, 2},
+    {"a<s>a", {4, 1, 4}, 3, {4, 1, 3}, 3},
+    {"<s> a", {1, 2, 4}, 3, {1, 4}, 2},
+    {"a<s><s>a", {4, 1, 1, 4}, 4, {4, 1, 1, 3}, 4},
+  };
+  ptok_special_bitset_opts_t allow_all;
+  memset(&allow_all, 0, sizeof(allow_all));
+  allow_all.special_mode = PTOK_SPECIAL_ALLOW_ALL;
+  for (int which = 0; which < 2; which++) {
+    const char *json = which == 0 ? prepend : first;
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, strlen(json), &v) == PTOK_OK);
+    ptok_encoder_t *enc = NULL;
+    assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+    for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+      const uint32_t *want = which == 0 ? cases[c].prepend_want : cases[c].first_want;
+      size_t want_n = which == 0 ? cases[c].prepend_n : cases[c].first_n;
+      uint32_t got[8];
+      size_t n = 0U;
+      const uint8_t *t = (const uint8_t *)cases[c].text;
+      assert(ptok_encode_bitset(v, t, strlen(cases[c].text), &allow_all, got, 8U, &n, NULL) == PTOK_OK);
+      assert(n == want_n && memcmp(got, want, n * sizeof(uint32_t)) == 0);
+      n = 0U;
+      assert(ptok_encode_bitset_reuse(enc, t, strlen(cases[c].text), &allow_all, got, 8U, &n, NULL) == PTOK_OK);
+      assert(n == want_n && memcmp(got, want, n * sizeof(uint32_t)) == 0);
+    }
+    ptok_encoder_free(enc);
+    ptok_vocab_free(v);
+  }
+#undef PFX_JSON
+}
+
 int main(void) {
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
@@ -2887,6 +2934,7 @@ int main(void) {
   test_hf_json_untyped_model_inference();
   test_bert_chunked_path_matches_general_path();
   test_bert_chunk_cache_tiers_and_reuse();
+  test_prefix_rules_after_special_tokens();
   printf("All pulsetok C11 unit & integration tests passed.\n");
   return 0;
 }

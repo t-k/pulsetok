@@ -1,0 +1,6 @@
+# Prefix rules at special and added-token boundaries, compared with HuggingFace `tokenizers`
+prefix_rule: prepend_normalizer, metaspace_first, metaspace_always, metaspace_never, bytelevel_prefix, bytelevel_plain
+boundary: special, nonspecial_raw, nonspecial_normalized, two_specials, none
+position: start, middle, end
+after_boundary: letter, space, two_spaces, newline, nothing
+api: encode, encode_batch, parallel

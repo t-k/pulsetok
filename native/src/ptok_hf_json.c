@@ -2355,6 +2355,12 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     return PTOK_ERR_CORRUPT_VOCAB;
   }
 
+  bool has_normalized_nonspecial = false;
+  for (size_t a = 0U; a < n_added; a++) {
+    if (!added[a].is_special && added[a].normalized) {
+      has_normalized_nonspecial = true;
+    }
+  }
   uint8_t eff_norm_steps[PTOK_MAX_NORM_STEPS];
   memset(eff_norm_steps, 0, sizeof(eff_norm_steps));
   if (st.saw_metaspace) {
@@ -2369,7 +2375,10 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   } else if (!st.profile_set && !is_byte_level &&
              st.n_norm_steps == 2U &&
              st.norm_steps[0] == PTOK_NORM_OP_PREPEND_META &&
-             st.norm_steps[1] == PTOK_NORM_OP_REPLACE_SPACE_META) {
+             st.norm_steps[1] == PTOK_NORM_OP_REPLACE_SPACE_META &&
+             !has_normalized_nonspecial) {
+    /* Folding the normalizer into the profile skips normalizing added-token content, which
+       Hugging Face matches in normalized form, so it is only done without such tokens. */
     final_profile = PTOK_PROFILE_METASPACE_NOSPLIT;
     final_prepend = PTOK_METASPACE_UNCONDITIONAL;
   } else {

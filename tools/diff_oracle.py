@@ -2167,6 +2167,96 @@ def verify_bert_chunked_path() -> int:
     return checks
 
 
+def verify_span_prefix_rules() -> int:
+    """Check prefix rules at special and added-token boundaries against HuggingFace `tokenizers`.
+
+    Rows come from `verification/pict/span_prefix.tsv`. HuggingFace applies a `Prepend` normalizer to every
+    segment that a special or non-normalized added token splits off, ByteLevel `add_prefix_space` and Metaspace
+    `always` to every pre-tokenizer split, and Metaspace `first` only at offset 0 of the input.
+    """
+    import json
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    def added(i: int, content: str, special: bool, normalized: bool) -> dict[str, object]:
+        return {"id": i, "content": content, "single_word": False, "lstrip": False, "rstrip": False,
+                "normalized": normalized, "special": special}
+
+    meta_vocab: dict[str, int] = {"<unk>": 0, "<s>": 1, "</s>": 2, "XQ": 3, "ZQ": 4}
+    for piece in ["▁", "a", "b", "c", "\n", "▁a", "▁b", "▁▁", "ab", "▁ab", "bc"]:
+        meta_vocab.setdefault(piece, len(meta_vocab))
+    meta_merges = ["▁ a", "▁ b", "▁ ▁", "a b", "▁ ab", "b c"]
+    bl_vocab = {chr(c): c - 33 for c in range(33, 127)}
+    for extra in ["Ġ", "Ċ", "Ġa", "Ġb", "ab", "Ġab"]:
+        bl_vocab.setdefault(extra, len(bl_vocab))
+    bl_vocab.update({"<s>": 1000, "</s>": 1001, "XQ": 1002, "ZQ": 1003})
+    bl_merges = ["Ġ a", "Ġ b", "a b", "Ġ ab"]
+
+    def spec_for(rule: str) -> dict[str, object]:
+        if rule.startswith("bytelevel"):
+            model = {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                     "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+                     "vocab": bl_vocab, "merges": bl_merges}
+            pre = {"type": "ByteLevel", "add_prefix_space": rule == "bytelevel_prefix", "trim_offsets": True,
+                   "use_regex": True}
+            normalizer = None
+            decoder = {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True}
+            ids = (1000, 1001, 1002, 1003)
+        else:
+            model = {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+                     "end_of_word_suffix": None, "fuse_unk": True, "byte_fallback": False,
+                     "vocab": meta_vocab, "merges": meta_merges}
+            decoder = None
+            if rule == "prepend_normalizer":
+                normalizer = {"type": "Sequence", "normalizers": [
+                    {"type": "Prepend", "prepend": "▁"},
+                    {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]}
+                pre = None
+            else:
+                normalizer = None
+                pre = {"type": "Metaspace", "replacement": "▁", "split": False,
+                       "prepend_scheme": rule.split("_", 1)[1]}
+            ids = (1, 2, 3, 4)
+        return {"version": "1.0", "truncation": None, "padding": None,
+                "added_tokens": [added(ids[0], "<s>", True, False), added(ids[1], "</s>", True, False),
+                                 added(ids[2], "XQ", False, False), added(ids[3], "ZQ", False, True)],
+                "normalizer": normalizer, "pre_tokenizer": pre, "post_processor": None, "decoder": decoder,
+                "model": model}
+
+    marks = {"special": "<s>", "nonspecial_raw": "XQ", "nonspecial_normalized": "ZQ", "two_specials": "</s><s>",
+             "none": ""}
+    tails = {"letter": "ab", "space": " ab", "two_spaces": "  ab", "newline": "\nab", "nothing": ""}
+    checks = 0
+    with (ROOT / "verification" / "pict" / "span_prefix.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "span_prefix.tsv is empty"
+    for row in rows:
+        js = json.dumps(spec_for(row["prefix_rule"]))
+        hf = HFTokenizer.from_str(js)
+        ours = pt.Tokenizer.from_str(js)
+        mark, tail = marks[row["boundary"]], tails[row["after_boundary"]]
+        text = {"start": mark + tail + " b", "middle": "a b" + mark + tail, "end": "ab " + tail + mark}[row["position"]]
+        if row["api"] == "parallel":
+            # Long enough to be split across threads; every thread after the first starts inside a split.
+            text = (text + " ab\n") * 20000
+        want = hf.encode(text, add_special_tokens=False).ids
+        if row["api"] == "encode_batch":
+            got = ours.encode_batch([text, text], num_threads=2)
+            assert got == [want, want], f"encode_batch mismatch for {row}: {got[0][:20]} vs {want[:20]}"
+        elif row["api"] == "parallel":
+            got = ours._enc._core.encode_ordinary_parallel(text, 4) if row["boundary"] == "none" else ours.encode(text)
+            assert got == want, f"parallel mismatch for {row}"
+        else:
+            got = ours.encode(text)
+            assert got == want, f"mismatch for {row}: {text!r} -> {got} vs HuggingFace {want}"
+        checks += 1
+    print(f"[diff-oracle] prefix rules at token boundaries (PICT {len(rows)} rows): {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2182,6 +2272,7 @@ def main() -> int:
     total += p4_cnt
     total += verify_hf_model_inference()
     total += verify_bert_chunked_path()
+    total += verify_span_prefix_rules()
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

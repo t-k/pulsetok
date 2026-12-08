@@ -392,6 +392,20 @@ typedef struct ptok_piece_cache_slot {
   uint32_t toks[PTOK_PIECE_CACHE_MAX_TOKS];
 } ptok_piece_cache_slot_t;
 
+/* Where a span of ordinary text starts, for the rules that add a prefix at a start (Hugging Face
+   `tokenizers` 0.23.3 semantics):
+   - NORM_START: the span starts a segment that the normalizer sees on its own, that is the input
+     or text after a special token or a non-normalized added token (`Prepend` normalizer);
+   - SPLIT_START: the span starts a pre-tokenizer split, which also happens after a normalized
+     added token (ByteLevel `add_prefix_space`, Metaspace `prepend_scheme: always`);
+   - AT_ORIGIN: the span starts at offset 0 of the input (Metaspace `prepend_scheme: first`).
+   A span that continues a split, such as a later chunk of parallel encoding, has no flag. */
+#define PTOK_SPAN_NORM_START 1U
+#define PTOK_SPAN_SPLIT_START 2U
+#define PTOK_SPAN_AT_ORIGIN 4U
+#define PTOK_SPAN_SEGMENT (PTOK_SPAN_NORM_START | PTOK_SPAN_SPLIT_START)
+#define PTOK_SPAN_INPUT (PTOK_SPAN_NORM_START | PTOK_SPAN_SPLIT_START | PTOK_SPAN_AT_ORIGIN)
+
 #ifndef PTOK_CBMC
 /* Raw-text chunk cache for the BERT profile: a chunk of input bytes between pre-tokenizer
    boundaries maps to the tokens the normalizer, pre-tokenizer, and model produce for it.

@@ -55,16 +55,11 @@ esac
   tools/pulsetok_pyext.c \
   $STRIP_LINK \
   -o "build/_pulsetok_pyext${EXTSUF}"
-# The `pulsetok` package imports an extension inside `python/pulsetok` before the one in `build/`, so a
-# copy left there by an in-place build is replaced with this one.
-if [ -f "python/pulsetok/_pulsetok_pyext${EXTSUF}" ]; then
-  cp "build/_pulsetok_pyext${EXTSUF}" "python/pulsetok/_pulsetok_pyext${EXTSUF}"
-fi
 
 # Optionally build TokenDagger 0.1.1 (C++17 + PCRE2 JIT) if pcre2 headers/libs are installed
 TD_ROOT="build/tokendagger_ext/tokendagger-0.1.1"
 if [ -f "${PCRE2_PREFIX}/include/pcre2.h" ] && [ ! -f "${TD_ROOT}/tokendagger/_tokendagger_core${EXTSUF}" ]; then
-  uv run --python "$PY_VER" python3 -c '
+  uv run --no-project --python "$PY_VER" python3 -c '
 import io, json, pathlib, tarfile, urllib.request
 dst = pathlib.Path("build/tokendagger_ext")
 dst.mkdir(parents=True, exist_ok=True)
@@ -104,6 +99,13 @@ if [ ! -f "${BF_ROOT}/libblingfiretokdll.${SHLIB_EXT}" ]; then
   else
     echo "BlingFire source fetch failed; continuing without it" >&2
   fi
+fi
+
+# The `pulsetok` package imports an extension inside `python/pulsetok` before the one in `build/`, so a
+# copy left there by an in-place build (`pip install -e .`, or a `uv run` without `--no-project`) is
+# replaced with this run's build. This runs last so that nothing above can leave an older copy behind.
+if [ -f "python/pulsetok/_pulsetok_pyext${EXTSUF}" ]; then
+  cp "build/_pulsetok_pyext${EXTSUF}" "python/pulsetok/_pulsetok_pyext${EXTSUF}"
 fi
 
 uv run --no-project --python "$PY_VER" --no-build \

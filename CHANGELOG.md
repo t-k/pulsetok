@@ -5,6 +5,20 @@ All notable changes to `pulsetok` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `tokenizer.json` files whose `model` has no `type`, such as `bert-base-uncased` and `bert-base-multilingual-cased`, now load as WordPiece. They were read as BPE and produced character-level token IDs. A map vocabulary without `type` that Hugging Face `tokenizers` would not read as BPE or WordPiece is now refused.
+
+### Added
+
+- Benchmark rows for the published `bert-base-uncased` and `clip-vit-base-patch32` tokenizers, in `make bench` and the benchmark workflow summary.
+
+### Changed
+
+- Rewrote the README for users: installation, quickstart, the tokenizers checked against published files, and known limitations. The full benchmark tables moved to `BENCHMARKS.md`.
+
 ## [0.2.2] - 2026-12-08
 
 ### Changed

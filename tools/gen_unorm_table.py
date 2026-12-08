@@ -205,26 +205,28 @@ def main() -> int:
         assert "".join(chr(x) for x in d2) == hf_nfkd.normalize_str(ch)
         assert "".join(chr(x) for x in compose_seq(d2)) == hf_nfkc.normalize_str(ch)
 
-    # Pack decomposition pool and index arrays (`(off << 8) | len`)
+    # Pack longer decompositions first so equal sequences and prefixes can share storage.
+    decompositions = {tuple(seq) for table in (nfd_map, nfkd_map) for seq in table.values()}
     decomp_pool: list[int] = []
-    nfd_keys = sorted(nfd_map.keys())
-    nfd_meta: list[int] = []
-    for k in nfd_keys:
-        seq = nfd_map[k]
+    offsets: dict[tuple[int, ...], int] = {}
+    for seq in sorted(decompositions, key=lambda seq: (-len(seq), seq)):
         assert 1 <= len(seq) <= 32
+        if seq in offsets:
+            continue
         off = len(decomp_pool)
         decomp_pool.extend(seq)
-        nfd_meta.append((off << 8) | len(seq))
-
-    nfkd_keys = sorted(nfkd_map.keys())
-    nfkd_meta: list[int] = []
-    for k in nfkd_keys:
-        seq = nfkd_map[k]
-        assert 1 <= len(seq) <= 32
-        off = len(decomp_pool)
-        decomp_pool.extend(seq)
-        nfkd_meta.append((off << 8) | len(seq))
+        for length in range(1, len(seq) + 1):
+            offsets.setdefault(seq[:length], off)
     assert len(decomp_pool) < (1 << 24)
+    for seq in decompositions:
+        off = offsets[seq]
+        assert tuple(decomp_pool[off : off + len(seq)]) == seq
+
+    # The runtime reads the same (offset << 8) | length metadata.
+    nfd_keys = sorted(nfd_map)
+    nfd_meta = [(offsets[tuple(nfd_map[k])] << 8) | len(nfd_map[k]) for k in nfd_keys]
+    nfkd_keys = sorted(nfkd_map)
+    nfkd_meta = [(offsets[tuple(nfkd_map[k])] << 8) | len(nfkd_map[k]) for k in nfkd_keys]
 
     ccc_keys = sorted(ccc_map.keys())
     ccc_vals = [ccc_map[k] for k in ccc_keys]

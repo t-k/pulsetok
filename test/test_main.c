@@ -1124,6 +1124,30 @@ static void test_hf_json_v2_unigram_and_parallel(void) {
     assert(enc_numbers->pool != NULL);
     assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
     ptok_encoder_free(enc_numbers);
+    const char *units[] = {"Alpha beta 123!\n", "\xE6\xBC\xA2 alpha 123!\n"};
+    for (size_t unit = 0U; unit < sizeof(units) / sizeof(units[0]); unit++) {
+      size_t unit_len = strlen(units[unit]);
+      /* A full period and one final byte includes a truncated UTF-8 lead for the second unit. */
+      size_t input_len = (big_len / unit_len - 1U) * unit_len + 1U;
+      for (size_t j = 0U; j < input_len; j++) {
+        big_txt[j] = (uint8_t)units[unit][j % unit_len];
+      }
+      ptok_encoder_t *enc_periodic = NULL;
+      assert(ptok_encoder_create(v_words, &enc_periodic) == PTOK_OK);
+      assert(ptok_encode_ordinary(v_words, big_txt, input_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               enc_periodic, big_txt, input_len, 4U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
+      assert(enc_periodic->pool == NULL);
+      assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+
+      big_txt[unit_len * 20U + 5U] ^= 1U;
+      assert(ptok_encode_ordinary(v_words, big_txt, input_len, ref_toks, big_len + 64U, &ref_n) == PTOK_OK);
+      assert(ptok_encode_ordinary_parallel_reuse(
+               enc_periodic, big_txt, input_len, 4U, par_toks, big_len + 64U, &par_n) == PTOK_OK);
+      assert(enc_periodic->pool != NULL);
+      assert(par_n == ref_n && memcmp(par_toks, ref_toks, ref_n * sizeof(uint32_t)) == 0);
+      ptok_encoder_free(enc_periodic);
+    }
     for (size_t j = 0U; j < big_len; j++) {
       big_txt[j] = (uint8_t)phrase[j % phrase_len];
     }

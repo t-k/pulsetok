@@ -3156,6 +3156,39 @@ static void pool_destroy(ptok_thread_pool_t *pool) {
   free(pool);
 }
 
+static size_t input_period(const uint8_t *piece, size_t piece_len, size_t max_period) {
+  if (piece_len < max_period + 8U) {
+    return 0U;
+  }
+  size_t period = 2U;
+  while (period <= max_period && memcmp(piece, piece + period, 8U) != 0) {
+    period++;
+  }
+  return period <= max_period && memcmp(piece, piece + period, piece_len - period) == 0 ? period : 0U;
+}
+
+static ptok_status_t copy_periodic_tokens(
+  const uint32_t *tile_tokens, size_t tile_count, size_t tiles,
+  const uint32_t *tail_tokens, size_t tail_count,
+  uint32_t *out_tokens, size_t out_cap, size_t *out_len
+) {
+  size_t repeated = tiles * tile_count;
+  *out_len = repeated + tail_count;
+  if (*out_len > out_cap) {
+    return PTOK_ERR_BUFFER_TOO_SMALL;
+  }
+  if (out_tokens != NULL) {
+    memcpy(out_tokens, tile_tokens, tile_count * sizeof(uint32_t));
+    for (size_t copied = tile_count; copied < repeated;) {
+      size_t extra = repeated - copied < copied ? repeated - copied : copied;
+      memcpy(out_tokens + copied, out_tokens, extra * sizeof(uint32_t));
+      copied += extra;
+    }
+    memcpy(out_tokens + repeated, tail_tokens, tail_count * sizeof(uint32_t));
+  }
+  return PTOK_OK;
+}
+
 /* Reuse a tile within this input only after checking its bytes and both kinds of token seams. */
 static bool try_periodic_bpe_bytes(
   ptok_encoder_t *enc, const uint8_t *piece, size_t piece_len, uint32_t *out_tokens,
@@ -3165,11 +3198,8 @@ static bool try_periodic_bpe_bytes(
     return false;
   }
   enum { MAX_PERIOD = 256U, MAX_TILE = 512U, MIN_TILE = 64U };
-  size_t period = 2U;
-  while (period <= MAX_PERIOD && memcmp(piece, piece + period, 8U) != 0) {
-    period++;
-  }
-  if (period > MAX_PERIOD || memcmp(piece, piece + period, piece_len - period) != 0) {
+  size_t period = input_period(piece, piece_len, MAX_PERIOD);
+  if (period == 0U) {
     return false;
   }
   const ptok_vocab_t *vocab = enc->vocab;
@@ -3181,7 +3211,7 @@ static bool try_periodic_bpe_bytes(
     size_t tiles = piece_len / tile_len;
     size_t tail_start = tiles * tile_len;
     if (bpe_merge_linear_backtrack(enc, piece, tile_len, tile_tokens, MAX_TILE,
-          &tile_count, &tile_ok) != PTOK_OK || !tile_ok || tile_count == 0U) {
+          &tile_count, &tile_ok) != PTOK_OK || !tile_ok || tile_count == 0U || tile_count > tile_len) {
       continue;
     }
     uint32_t last = tile_tokens[tile_count - 1U];
@@ -3190,25 +3220,15 @@ static bool try_periodic_bpe_bytes(
       continue;
     }
     if (bpe_merge_linear_backtrack(enc, piece + tail_start, piece_len - tail_start, tail_tokens,
-          MAX_TILE, &tail_count, &tail_ok) != PTOK_OK || !tail_ok ||
+          MAX_TILE, &tail_count, &tail_ok) != PTOK_OK || !tail_ok || tail_count > piece_len - tail_start ||
         (tail_count != 0U && !is_pair_boundary_valid_bpe_bytes(
           vocab, enc->lin_memo, enc->pair_cache_gen, last, tail_tokens[0]))) {
       continue;
     }
     /* The linear encoder certifies each tile's internal pairs. The checked seams complete
        the certificate of PtokBpeSpec.theorem_pair_verified_bpe_encode_piece for the input. */
-    size_t repeated = tiles * tile_count;
-    *out_len = repeated + tail_count;
-    *out_status = *out_len > out_cap ? PTOK_ERR_BUFFER_TOO_SMALL : PTOK_OK;
-    if (*out_status == PTOK_OK && out_tokens != NULL) {
-      memcpy(out_tokens, tile_tokens, tile_count * sizeof(uint32_t));
-      for (size_t copied = tile_count; copied < repeated;) {
-        size_t extra = repeated - copied < copied ? repeated - copied : copied;
-        memcpy(out_tokens + copied, out_tokens, extra * sizeof(uint32_t));
-        copied += extra;
-      }
-      memcpy(out_tokens + repeated, tail_tokens, tail_count * sizeof(uint32_t));
-    }
+    *out_status = copy_periodic_tokens(
+      tile_tokens, tile_count, tiles, tail_tokens, tail_count, out_tokens, out_cap, out_len);
     return true;
   }
   return false;
@@ -3513,6 +3533,38 @@ static bool vocab_blocks_parallel_split(const ptok_vocab_t *vocab) {
   return false;
 }
 
+static bool try_periodic_spans(
+  const ptok_vocab_t *vocab, ptok_encoder_t *enc,
+  const uint8_t *text, size_t text_len, uint32_t *out_tokens,
+  size_t out_cap, size_t *out_len, ptok_status_t *out_status
+) {
+  enum { MAX_PERIOD = 1024U };
+  size_t period = input_period(text, text_len, MAX_PERIOD);
+  if (period == 0U ||
+      find_safe_parallel_split(vocab->profile, text, text_len, period, period + 1U, false) != period) {
+    return false;
+  }
+  uint32_t tile_tokens[MAX_PERIOD], tail_tokens[2U * MAX_PERIOD];
+  size_t tile_count = 0U, tail_count = 0U;
+  size_t tiles = text_len / period - 1U;
+  /* Keep the last complete period with the tail. A tail may truncate the UTF-8 sequence
+     used to recognize a boundary, so only cut where another full period follows. */
+  size_t tail_start = tiles * period;
+  ptok_status_t st = encode_span_ordinary_ex(
+    vocab, enc, text, period, true, tile_tokens, MAX_PERIOD, &tile_count);
+  if (st != PTOK_OK || tile_count == 0U || tile_count > period) {
+    return false;
+  }
+  st = encode_span_ordinary_ex(
+    vocab, enc, text + tail_start, text_len - tail_start, false, tail_tokens, 2U * MAX_PERIOD, &tail_count);
+  if (st != PTOK_OK || tail_count > text_len - tail_start) {
+    return false;
+  }
+  *out_status = copy_periodic_tokens(
+    tile_tokens, tile_count, tiles, tail_tokens, tail_count, out_tokens, out_cap, out_len);
+  return true;
+}
+
 /* CL100K and O200K keep a single space after a comma separate from an ASCII digit run. */
 static size_t find_number_space_split(const uint8_t *text, size_t start, size_t end) {
   const uint8_t *cur = text + start - 2U;
@@ -3618,6 +3670,11 @@ static ptok_status_t encode_ordinary_parallel_core(
 
   size_t bounds[PTOK_MAX_PAR_WORKERS + 1U];
   bool allow_alternative = vocab_allows_word_space_split(vocab);
+  ptok_status_t periodic_status = PTOK_OK;
+  if (allow_alternative &&
+      try_periodic_spans(vocab, opt_enc, text, text_len, out_tokens, out_cap, out_len, &periodic_status)) {
+    return periodic_status;
+  }
   size_t n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, false, allow_alternative, bounds);
   if (n_chunks == 1U && allow_alternative) {
     n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, true, false, bounds);

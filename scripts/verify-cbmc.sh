@@ -239,9 +239,11 @@ schedule_harness "proof_bpe_pairs_cascade" 0 \
   "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1 -DPTOK_SMALL_BPE_MAX=5U" \
   "--unwindset ${UW_BP_BASE},bpe_pairs_encode_piece_into.3:4 --unwind 3"
 
+# Loop numbers count every loop in ptok_decode_text, so adding a decoder branch shifts them
+# (`cbmc --show-loops` lists them): .10 is the Metaspace byte loop and .14 the byte-fallback run.
 schedule_harness "proof_decode_text_bytefallback_and_metaspace" 0 \
   "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_NO_WORDPIECE=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1" \
-  "--unwindset proof_decode_text_bytefallback_and_metaspace.0:257,ptok_decode_text.8:5,ptok_decode_text.12:5 --unwind 3"
+  "--unwindset proof_decode_text_bytefallback_and_metaspace.0:257,ptok_decode_text.10:5,ptok_decode_text.14:5 --unwind 3"
 
 # 17: Unigram Viterbi DP round-trip
 schedule_harness "proof_unigram_viterbi_roundtrip" 0 \

@@ -10,6 +10,8 @@ workflows:
     '.github/workflows/ci.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-python@v5.6.0'
+    '.github/workflows/formal.yml':
+        - 'actions/checkout@v4.4.0'
     '.github/workflows/release.yml':
         - 'actions/attest-build-provenance@v2.4.0'
         - 'actions/checkout@v4.4.0'

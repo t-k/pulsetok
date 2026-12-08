@@ -21,9 +21,18 @@ if [ -d "$pulse_lib" ]; then
 fi
 
 cache=build/fstar-proof
+if [ "${PTOK_VERIFY_NOCACHE:-0}" = "1" ]; then
+  # Check every module again instead of reusing `.checked` files from an earlier run.
+  mkdir -p build
+  cache=$(mktemp -d build/fstar-proof-nocache.XXXXXX)
+fi
 mkdir -p "$cache"
 scratch=$(mktemp -d "$cache/extract.XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
+if [ "$cache" = build/fstar-proof ]; then
+  trap 'rm -rf "$scratch"' EXIT
+else
+  trap 'rm -rf "$cache"' EXIT
+fi
 
 for module in PtokBpeSpec PtokHfUnigramSpec PtokWire; do
   echo "[fstar] Verifying proof/fstar/$module.fst ..."

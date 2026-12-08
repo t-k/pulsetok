@@ -1,0 +1,47 @@
+name: Formal Verification
+
+# Proof gates that need more time than a pull request should wait for. CBMC runs here with no cache;
+# the F*, Pulse, and PAL gates need a toolchain that is not packaged for GitHub runners and run locally
+# with `PTOK_VERIFY_NOCACHE=1 make verify-all` before each release (see VERIFICATION.md).
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cbmc-and-gates:
+    name: CBMC Harnesses (no cache), Z3 SMT & Gate Self-Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Clang, Z3, and CBMC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang z3 cbmc
+          cbmc --version
+
+      - name: Test that the verification gates fail when a verifier fails
+        run: make verify-gates
+
+      - name: Run the Z3 SMT equivalence proofs
+        run: make verify-smt
+
+      - name: Run every CBMC harness with no cache
+        env:
+          PTOK_VERIFY_NOCACHE: "1"
+        run: make verify-cbmc

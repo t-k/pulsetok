@@ -249,8 +249,7 @@ ptok_status_t ptok_encode_ordinary_reuse(
 );
 
 /* Multi-threaded ordinary encoding using independent pre-tokenizer boundaries.
-   Plain CL100K/O200K byte-BPE can also split before a space between ASCII letters
-   when no newline split is available.
+   Plain CL100K/O200K byte-BPE can use nearby ASCII word-space or comma-space-digit boundaries when the next safe newline is distant.
    The thread count is an upper bound, capped at 16 workers.
    A zero thread count selects the online CPU count before applying that cap.
    Produces bit-for-bit identical token IDs to single-thread `ptok_encode_ordinary`. */

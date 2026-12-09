@@ -4,9 +4,9 @@
 
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
-- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 23,229 differential checks.
-- **Fast**: on an Apple M5 Max, English documentation and source code encode at 12 to 26 times the single-thread throughput of `tiktoken` and 2.7 to 4 times that of the fastest other engine measured, and BERT WordPiece is the fastest measured, by a narrow margin on Japanese. Japanese text with the OpenAI encodings is an exception, and the margins vary by machine. See [Performance](#performance).
-- **Small and portable**: one native library of about 320 to 340 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
+- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 24,152 differential checks.
+- **Fast**: on GitHub-hosted macOS arm64 and Linux x86-64 runners, whole English, Japanese, and source code documents encode faster than with every other engine measured, with the OpenAI encodings and with BERT WordPiece, at 1.1 to 2.8 times the fastest of them. Short Japanese texts with `o200k_base` are an exception. See [Performance](#performance).
+- **Small and portable**: one native library of about 350 to 410 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).
 
 ## Installation
@@ -103,31 +103,36 @@ Other differences from Hugging Face `tokenizers`:
 
 ## Performance
 
-All numbers are single-thread throughput in MiB/s on an Apple M5 Max, where higher is better, with Python `list[int]` output. Before a row is timed, the benchmark checks that every engine returns the same token IDs. [BENCHMARKS.md](https://github.com/t-k/pulsetok/blob/main/BENCHMARKS.md) has every table, the engine versions, and how to run the benchmark yourself.
+All numbers are single-thread throughput in MiB/s, where higher is better, with Python `list[int]` output. Before a row is timed, the benchmark checks that every engine returns the same token IDs. [BENCHMARKS.md](https://github.com/t-k/pulsetok/blob/main/BENCHMARKS.md) has every table, the engine versions, and how to run the benchmark yourself.
 
 ### Real documents
 
-These inputs do not repeat: a Japanese novel (936 KiB), English documentation from the CPython tutorial (160 KiB), and CPython source code (385 KiB). Each document is encoded in one call with caches cleared first.
+These inputs do not repeat: a Japanese novel (936 KiB), English documentation from the CPython tutorial (160 KiB), and CPython source code (385 KiB). A document is encoded in one call with caches cleared first, or split into short texts at blank lines and encoded one call per text. The numbers below are from the benchmark workflow on GitHub-hosted runners (macOS arm64 and Linux x86-64) for this release. A ratio is `pulsetok` divided by the fastest other engine; bold marks rows where `pulsetok` is faster.
 
-| Tokenizer | Input | Reference | Fastest other engine | **`pulsetok`** |
-| --- | --- | ---: | ---: | ---: |
-| `cl100k_base` | English documentation | 27.3 (`tiktoken`) | 190.4 (Quicktok) | **509.9** |
-| `cl100k_base` | Source code | 26.7 (`tiktoken`) | 187.4 (Quicktok) | **696.3** |
-| `cl100k_base` | Japanese novel | 23.4 (`tiktoken`) | 93.2 (Quicktok) | 29.2 |
-| `o200k_base` | English documentation | 40.1 (`tiktoken`) | 165.3 (Quicktok) | **485.2** |
-| `o200k_base` | Source code | 39.8 (`tiktoken`) | 175.6 (Quicktok) | **709.5** |
-| `o200k_base` | Japanese novel | 23.2 (`tiktoken`) | 86.3 (Quicktok) | 23.1 |
-| `bert-base-uncased` | English documentation | 5.8 (`tokenizers`) | 200.2 (tokie) | **233.0** |
-| `bert-base-uncased` | Source code | 5.8 (`tokenizers`) | 181.8 (tokie) | **252.4** |
-| `bert-base-uncased` | Japanese novel | 5.1 (`tokenizers`) | 101.2 (tokie) | **103.5** |
+| Tokenizer | Input | macOS: fastest other | macOS: `pulsetok` | macOS: ratio | Linux: fastest other | Linux: `pulsetok` | Linux: ratio |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cl100k_base` | Japanese novel as one document | 39.6 (Quicktok) | **58.1** | 1.47× | 31.8 (Quicktok) | **53.8** | 1.69× |
+| `cl100k_base` | Japanese novel as short texts | 65.7 (splintr-rs) | 65.5 | 1.00× | 59.5 (splintr-rs) | **60.5** | 1.02× |
+| `cl100k_base` | English documentation as one document | 43.5 (Quicktok) | **51.3** | 1.18× | 67.5 (Quicktok) | **141.4** | 2.10× |
+| `cl100k_base` | English documentation as short texts | 64.5 (splintr-rs) | 64.4 | 1.00× | 63.2 (splintr-rs) | **66.5** | 1.05× |
+| `cl100k_base` | Source code as one document | 74.4 (Quicktok) | **113.2** | 1.52× | 76.3 (Quicktok) | **187.1** | 2.45× |
+| `cl100k_base` | Source code as short texts | 75.3 (splintr-rs) | **90.6** | 1.20× | 67.8 (splintr-rs) | **80.5** | 1.19× |
+| `o200k_base` | Japanese novel as one document | 34.7 (Quicktok) | **49.8** | 1.43× | 31.0 (Quicktok) | **52.4** | 1.69× |
+| `o200k_base` | Japanese novel as short texts | 80.1 (splintr-rs) | 51.2 | 0.64× | 72.3 (splintr-rs) | 59.9 | 0.83× |
+| `o200k_base` | English documentation as one document | 62.9 (Quicktok) | **69.8** | 1.11× | 64.6 (Quicktok) | **144.7** | 2.24× |
+| `o200k_base` | English documentation as short texts | 69.9 (splintr-rs) | **90.9** | 1.30× | 59.0 (splintr-rs) | **65.1** | 1.10× |
+| `o200k_base` | Source code as one document | 68.0 (Quicktok) | **136.4** | 2.01× | 69.3 (Quicktok) | **193.5** | 2.79× |
+| `o200k_base` | Source code as short texts | 66.5 (splintr-rs) | **108.9** | 1.64× | 67.1 (splintr-rs) | **82.7** | 1.23× |
+| `bert-base-uncased` | Japanese novel as one document | 55.4 (tokie) | **67.4** | 1.22× | 39.9 (tokie) | **72.6** | 1.82× |
+| `bert-base-uncased` | Japanese novel as short texts | 50.6 (tokie) | **83.8** | 1.66× | 46.1 (tokie) | **89.4** | 1.94× |
+| `bert-base-uncased` | English documentation as one document | 99.8 (tokie) | **110.6** | 1.11× | 77.4 (tokie) | **105.7** | 1.37× |
+| `bert-base-uncased` | English documentation as short texts | 58.3 (tokie) | **108.4** | 1.86× | 44.4 (tokie) | **61.5** | 1.38× |
+| `bert-base-uncased` | Source code as one document | 94.2 (tokie) | **127.0** | 1.35× | 72.4 (tokie) | **129.3** | 1.79× |
+| `bert-base-uncased` | Source code as short texts | 70.8 (tokie) | **128.0** | 1.81× | 47.5 (tokie) | **78.6** | 1.65× |
 
-`pulsetok` is not fast on Japanese text with the OpenAI encodings. Japanese sentences have no spaces, so the pre-tokenizer produces long pieces, and `pulsetok`'s merge loop for long non-ASCII pieces runs at about the speed of `tiktoken`'s. Quicktok and splintr-rs are 3 to 9 times faster there.
+For reference, `tiktoken` encoded these documents at 9 to 18 MiB/s and Hugging Face `tokenizers` encoded `bert-base-uncased` at 1.2 to 2.8 MiB/s on the same runners. Chat prompts with special tokens encode at 35.9 to 37.5 MiB/s for Qwen2.5 (`tokenizers`: 2.2 to 3.4) and about 12 MiB/s for TinyLlama (`tokenizers`: 2.9 to 3.8).
 
-When the same documents are split into short texts at blank lines and encoded one call at a time, `pulsetok` is the fastest measured engine for English, code, and BERT Japanese, by 1.2 to 1.8 times. Chat prompts with special tokens encode at 83.6 MiB/s for Qwen2.5 (`tokenizers`: 7.4) and 21.7 MiB/s for TinyLlama (`tokenizers`: 8.1).
-
-### On other machines
-
-The benchmark workflow measured the same documents on GitHub-hosted runners for this release. With the OpenAI encodings, `pulsetok` encoded English documentation and source code at 1.4 to 2.8 times the fastest other engine as whole documents and 1.0 to 1.6 times as short texts, and Japanese stayed slower than Quicktok and splintr-rs. With `bert-base-uncased`, tokie was faster on some rows: the Japanese novel on the macOS arm64 runner (`pulsetok` at 0.79 times tokie for the whole document and 0.95 times for short texts) and the English documentation as one document on the Linux x86-64 runner (0.95 times). `pulsetok` was faster on the other BERT rows.
+Japanese text has no spaces, so the OpenAI pre-tokenizer produces long pieces. `pulsetok` encodes them with an exact backtracking BPE, which makes the Japanese novel about 4 times faster than in 0.3.0. When the novel is split into short texts, splintr-rs is as fast as `pulsetok` with `cl100k_base` and faster with `o200k_base`: it keeps every piece it has seen in a cache, while `pulsetok` keeps a fixed cache of a few thousand pieces per encoder to bound memory.
 
 ### Other engines measured
 

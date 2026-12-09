@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-09
+
+This release makes Japanese and other text without spaces much faster. Token IDs are unchanged.
+
+### Changed
+
+- With the OpenAI encodings, pieces with non-ASCII bytes are encoded by an exact backtracking BPE instead of the merge loop. On the benchmark's Japanese novel, `cl100k_base` and `o200k_base` are about 4 times faster than in 0.3.0 and faster than Quicktok and splintr-rs as whole documents, on an Apple M5 Max and on the GitHub-hosted macOS arm64 and Linux x86-64 runners. The tables for this are built once per vocabulary on the first such piece and shared by all encoders: 5 MiB for `r50k_base`, 9.5 MiB for `cl100k_base`, and 20.4 MiB for `o200k_base`, built in 30 to 200 ms. Each encoder also keeps a 512 KiB memo. Hugging Face BPE tokenizers, such as those of Qwen and Llama 3, still use the merge loop.
+- BERT WordPiece with an encoder is about 1.6 times faster than in 0.3.0 on Japanese text. On the GitHub-hosted runners, `bert-base-uncased` is now faster than tokie on every measured input, including the Japanese novel on macOS arm64, where 0.3.0 was slower. Each encoder for a BERT model allocates two more tables as they are first needed: 512 KiB for ideographs and 512 KiB for WordPiece by character.
+- The macOS wheels are compiled at `-O2` instead of `-Os`. The extension is 48 KiB larger.
+- `make bench` builds its extension with the same optimization level as the wheels on each platform.
+
 ## [0.3.0] - 2026-12-09
 
 This release fixes several cases where `pulsetok` returned token IDs or text different from Hugging Face `tokenizers`, and refuses some `tokenizer.json` files that it used to accept with different results.

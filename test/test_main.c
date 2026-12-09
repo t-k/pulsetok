@@ -759,22 +759,73 @@ static void test_piece_cache_lookup_and_limits(void) {
   /* In a full bucket (a cache of one bucket), a store replaces the oldest record and keeps the others. */
   ptok_encoder_clear_cache(enc);
   enc->piece_cache.n_buckets = 1U;
-  for (size_t k = 0U; k < 5U; k++) {
+  for (size_t k = 0U; k < 6U; k++) {
     assert(!piece_cache_serves_markers(v, enc, piece, 10U + k));
     for (size_t j = 0U; j <= k; j++) {
       bool want = j + PTOK_PIECE_CACHE_WAYS > k;
       assert(piece_cache_holds(enc, piece, 10U + j) == want);
     }
+    if (k + 1U == PTOK_PIECE_CACHE_WAYS) { /* every way of the bucket is looked up */
+      for (size_t j = 0U; j <= k; j++) {
+        piece_cache_poison(enc, piece_cache_entry(enc, piece, 10U + j));
+      }
+      for (size_t j = 0U; j <= k; j++) {
+        assert(piece_cache_serves_markers(v, enc, piece, 10U + j));
+      }
+    }
   }
 
-  /* An output buffer that the piece fills exactly is stored from; one that is too small is not. */
-  for (size_t cap = 299U; cap <= 300U; cap++) {
+  /* Counting without output stores the pieces that the encoder stages directly (short ones; longer ones are
+     staged from the output, so counting does not store them). */
+  static uint8_t a_run[40];
+  memset(a_run, 'a', sizeof(a_run)); /* "aaaa" is one token: 10 tokens */
+  ptok_encoder_clear_cache(enc);
+  size_t count = 0U;
+  assert(ptok_encode_ordinary_reuse(enc, a_run, 40U, NULL, 0U, &count) == PTOK_ERR_BUFFER_TOO_SMALL);
+  assert(count == 10U && piece_cache_holds(enc, a_run, 40U));
+
+  /* With the ring off, the large-piece cache takes pieces of more than 128 bytes, and serves them. */
+  assert(ptok_encoder_set_cache_bytes(enc, 0U) == PTOK_OK);
+  for (size_t len = 128U; len <= 129U; len++) {
     ptok_encoder_clear_cache(enc);
-    static uint32_t out[300];
+    assert(!piece_cache_serves_markers(v, enc, piece, len));
+    ptok_large_piece_slot_t *found = NULL;
+    for (size_t sl = 0U; sl < PTOK_LARGE_CACHE_SLOTS; sl++) {
+      ptok_large_piece_slot_t *ls = &enc->large_cache[sl];
+      if (ls->gen == enc->cache_gen && (size_t)ls->key_len == len && memcmp(ls->key, piece, len) == 0) {
+        found = ls;
+      }
+    }
+    assert((found != NULL) == (len > PTOK_PIECE_CACHE_MAX_KEY));
+    if (found != NULL) {
+      for (size_t i = 0U; i < (size_t)found->n_toks; i++) {
+        found->toks[i] = 0xFFFF0000U + (uint32_t)i;
+      }
+      assert(piece_cache_serves_markers(v, enc, piece, len));
+    }
+  }
+  assert(ptok_encoder_set_cache_bytes(enc, PTOK_PIECE_CACHE_DEFAULT_BYTES) == PTOK_OK);
+
+  /* When the generation counter wraps, a clear resets the generations of the large-piece cache. */
+  for (size_t sl = 0U; sl < PTOK_LARGE_CACHE_SLOTS; sl++) {
+    enc->large_cache[sl].gen = 7U;
+  }
+  enc->cache_gen = 0xFFFFFFFFU;
+  ptok_encoder_clear_cache(enc);
+  assert(enc->cache_gen == 1U);
+  for (size_t sl = 0U; sl < PTOK_LARGE_CACHE_SLOTS; sl++) {
+    assert(enc->large_cache[sl].gen == 0U);
+  }
+
+  /* The 1- and 2-byte paths write nothing past the capacity of the output. */
+  static const uint8_t one[] = "q";
+  static const uint8_t two[] = "qx";
+  for (size_t k = 0U; k < 2U; k++) {
+    uint32_t out2[3] = {0xABCDU, 0xABCDU, 0xABCDU};
     size_t n = 0U;
-    ptok_status_t st = ptok_encode_ordinary_reuse(enc, piece, 300U, out, cap, &n);
-    assert(st == (cap == 300U ? PTOK_OK : PTOK_ERR_BUFFER_TOO_SMALL));
-    assert(piece_cache_holds(enc, piece, 300U) == (cap == 300U));
+    ptok_status_t st = ptok_encode_ordinary_reuse(enc, k == 0U ? one : two, k + 1U, out2, k, &n);
+    assert(st == PTOK_ERR_BUFFER_TOO_SMALL && n == k + 1U);
+    assert(out2[k] == 0xABCDU && out2[k + 1U] == 0xABCDU);
   }
 
   /* Sizes at the limits: just below the minimum is raised to it, the maximum is accepted. */

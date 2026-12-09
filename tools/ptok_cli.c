@@ -430,6 +430,9 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
       continue;
     }
     if (!usable[id]) continue;
+    if (ptok_bt_canonical_merge(bt, bt->split_left[id], bt->split_right[id]) != id) {
+      BTC_FAIL("token %u: its split (%u, %u) does not look up to it", id, bt->split_left[id], bt->split_right[id]);
+    }
     size_t m = btc_limited_bpe(v, b, len, id, tok, start);
     if (m != 2U || tok[0] != bt->split_left[id] || tok[1] != bt->split_right[id]) {
       BTC_FAIL("token %u: split (%u, %u), rank-limited BPE gives %zu tokens (%u, %u)", id, bt->split_left[id],

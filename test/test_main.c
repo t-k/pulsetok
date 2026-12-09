@@ -1749,6 +1749,18 @@ static void test_bt_tables_and_encoder_match_reference(void) {
     assert(bt->split_left[want_split[i][0]] == want_split[i][1]);
     assert(bt->split_right[want_split[i][0]] == want_split[i][2]);
   }
+  /* Every pair of usable tokens looks up to the token it is the canonical split of, and to nothing otherwise. */
+  for (uint32_t l = 0U; l <= v->max_token_id; l++) {
+    for (uint32_t r = 0U; r <= v->max_token_id; r++) {
+      uint32_t want = PTOK_RANK_NONE;
+      for (uint32_t id = 0U; id <= v->max_token_id; id++) {
+        if (bt->split_left[id] == l && bt->split_right[id] == r && (l != id || r != id)) {
+          want = id;
+        }
+      }
+      assert(ptok_bt_canonical_merge(bt, l, r) == want);
+    }
+  }
   /* Next shorter prefix: the longest proper prefix that encodes to itself; never "ddd". */
   static const uint32_t want_next[][2] = {
     {258U, 257U}, {260U, 259U}, {262U, 256U}, {256U, 0x81U}, {265U, 258U}, {267U, 266U},

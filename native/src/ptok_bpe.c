@@ -1428,6 +1428,7 @@ void ptok_bt_tables_free(ptok_bt_tables_t *bt) {
   free(bt->utf8_3_node);
   free(bt->utf8_3_best);
   free(bt->char_edges);
+  free(bt->canon_filter);
   free(bt);
 }
 
@@ -1441,7 +1442,30 @@ static inline uint32_t bt_mix32(uint64_t k) {
 #endif
 }
 
+/* Almost every pair the encoder looks up is not a canonical split, so a small filter in front of the pair table
+   answers most lookups from one word (8 bytes per 6 pairs or so: 256 KiB for o200k_base, where the table has
+   6 MiB). The build and the lookups share this hash, so a canonical split always has its three bits. */
+static inline uint64_t bt_canon_filter_hash(uint64_t k) {
+#ifdef PTOK_CBMC
+  return k ^ (k >> 29U) ^ (k << 7U);
+#else
+  k *= 0xBF58476D1CE4E5B9ULL;
+  k ^= k >> 31U;
+  k *= 0x94D049BB133111EBULL;
+  return k ^ (k >> 29U);
+#endif
+}
+
+static inline uint64_t bt_canon_filter_bits(uint64_t h) {
+  return (1ULL << (h & 63U)) | (1ULL << ((h >> 6U) & 63U)) | (1ULL << ((h >> 12U) & 63U));
+}
+
 static uint32_t bt_canon_get(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+  uint64_t fh = bt_canon_filter_hash(((uint64_t)left << 32U) | (uint64_t)right);
+  uint64_t bits = bt_canon_filter_bits(fh);
+  if ((bt->canon_filter[(uint32_t)(fh >> 32U) & bt->canon_filter_mask] & bits) != bits) {
+    return PTOK_RANK_NONE;
+  }
   uint32_t h = bt_mix32(((uint64_t)left << 32U) | (uint64_t)right) & bt->canon_mask;
   for (;;) {
     const ptok_bt_pair_slot_t *s = &bt->canon[h];
@@ -1485,6 +1509,10 @@ static inline uint32_t bt_edge_get(const ptok_bt_tables_t *bt, uint32_t node, ui
     }
     b = (b + PTOK_BT_EDGE_BUCKET) & bt->edge_mask;
   }
+}
+
+uint32_t ptok_bt_canonical_merge(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+  return bt_canon_get(bt, left, right);
 }
 
 uint32_t ptok_bt_child(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte) {
@@ -1738,15 +1766,22 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
     }
   }
 
-  /* 2. Canonical pair table at load factor <= 1/2. */
+  /* 2. Canonical pair table at load factor <= 1/2, and its filter with at least 8 words per 48 pairs (10 bits a
+     pair or more). */
   if (ok) {
     uint32_t cap = 16U;
     while (cap < 2U * n_split + 2U) {
       cap *= 2U;
     }
+    uint32_t words = 1U;
+    while (words * 6U < n_split) {
+      words *= 2U;
+    }
     bt->canon = (ptok_bt_pair_slot_t *)malloc((size_t)cap * sizeof(ptok_bt_pair_slot_t));
-    ok = bt->canon != NULL;
+    bt->canon_filter = (uint64_t *)calloc((size_t)words, sizeof(uint64_t));
+    ok = bt->canon != NULL && bt->canon_filter != NULL;
     if (ok) {
+      bt->canon_filter_mask = words - 1U;
       bt->canon_mask = cap - 1U;
       for (uint32_t i = 0U; i < cap; i++) {
         bt->canon[i].merged = PTOK_RANK_NONE;
@@ -1762,6 +1797,8 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
         bt->canon[h].left = bt->split_left[id];
         bt->canon[h].right = bt->split_right[id];
         bt->canon[h].merged = id;
+        uint64_t fh = bt_canon_filter_hash(((uint64_t)bt->split_left[id] << 32U) | (uint64_t)bt->split_right[id]);
+        bt->canon_filter[(uint32_t)(fh >> 32U) & bt->canon_filter_mask] |= bt_canon_filter_bits(fh);
       }
     }
   }

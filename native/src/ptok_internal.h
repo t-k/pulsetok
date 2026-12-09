@@ -431,6 +431,8 @@ typedef struct ptok_bt_tables {
   uint32_t *next_prefix;       /* [n_ids] longest proper prefix that is a usable token, or `PTOK_RANK_NONE` */
   uint32_t *node_tok;          /* [n_nodes] usable token ending at the node, or `PTOK_RANK_NONE` */
   ptok_bt_pair_slot_t *canon;  /* (left, right) of each canonical split -> merged token */
+  uint64_t *canon_filter;      /* blocked Bloom filter of the canonical splits: three bits in one word per pair */
+  uint32_t canon_filter_mask;  /* words - 1 */
   ptok_bt_edge_t *edges;       /* trie edges in open addressing */
   uint32_t *utf8_3_node;       /* [65536] node after a 3-byte UTF-8 sequence, indexed by its 16 payload bits; 0 if none */
   uint32_t *utf8_3_best;       /* [65536] longest usable token within those 3 bytes */
@@ -718,6 +720,8 @@ const ptok_bt_tables_t *ptok_vocab_get_bt_tables(const ptok_vocab_t *vocab);
 void ptok_bt_tables_free(ptok_bt_tables_t *bt);
 bool ptok_bt_valid_pair(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
 uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes, size_t len);
+/* The token whose canonical split is (left, right), or `PTOK_RANK_NONE`. */
+uint32_t ptok_bt_canonical_merge(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
 /* The trie child of a node value along one byte (a node value with flags, 0 if none). */
 uint32_t ptok_bt_child(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte);
 ptok_status_t ptok_bt_encode_piece(

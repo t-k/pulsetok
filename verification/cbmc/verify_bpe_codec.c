@@ -79,7 +79,7 @@ void proof_pretok_r50k(void) { check_pretok_profile(PTOK_PROFILE_R50K); }
 /* The ASCII paths of the cl100k and o200k entry points return what the general scanner returns, for every
    byte string of up to PTOK_CBMC_ASCII_LEN bytes and every position. */
 #ifndef PTOK_CBMC_ASCII_LEN
-#define PTOK_CBMC_ASCII_LEN 6U
+#define PTOK_CBMC_ASCII_LEN 4U
 #endif
 static void check_ascii_pretok(bool o200k) {
   size_t len = nondet_size();

@@ -361,8 +361,11 @@ struct ptok_vocab {
 #ifndef PTOK_BT_MAX_NODES
 #define PTOK_BT_MAX_NODES (1U << 23)
 #endif
+/* Pair-validity memo: 2^16 slots (512 KiB per encoder). Once the pair-table filter made a validity check cheap, a
+   2 MiB memo cost more in cache misses than it saved; 2^16 halved the misses of a simulated 2 MiB cache on
+   Japanese text and was as fast on a large cache. */
 #ifndef PTOK_BT_MEMO_BITS
-#define PTOK_BT_MEMO_BITS 18U
+#define PTOK_BT_MEMO_BITS 16U
 #endif
 /* The 3-byte UTF-8 table (65536 entries) and the character edges only speed up UTF-8 text; CBMC turns them off,
    since its fixtures have no UTF-8 lead bytes and building the table is out of its reach. The first edge table

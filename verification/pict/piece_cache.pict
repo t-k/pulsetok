@@ -1,0 +1,7 @@
+# The resizable piece cache (`set_cache_bytes`), compared with tiktoken 0.14.0
+encoding: r50k_base, cl100k_base, o200k_base
+cache_size: off_0, raised_1, min_4096, odd_5003, small_65536, default, large_64m
+text: kana_kanji, ascii_words, mixed, emoji, code
+length: short_texts, long_parallel
+repetition: once, repeated_in_call, repeated_calls, clear_between
+api: encode, encode_ordinary, encode_batch_threads, count

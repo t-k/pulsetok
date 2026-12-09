@@ -855,6 +855,11 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
         ],
         check=True,
     )
+    # The package imports an extension inside its own directory first (a local build or `make bench` puts
+    # one there). Replace it with the fresh build, so the package-level checks below test this tree.
+    in_package = ROOT / "python" / "pulsetok" / f"_pulsetok_pyext{so_ext}"
+    if in_package.exists():
+        shutil.copyfile(so_path, in_package)
     sys.path.insert(0, str(build_dir))
     import _pulsetok_pyext  # type: ignore[import-not-found]
 
@@ -2554,6 +2559,120 @@ def verify_nonspace_bpe(ptok_map: dict[str, tuple[tiktoken.Encoding, pathlib.Pat
     return checks
 
 
+def _piece_cache_texts(rng: random.Random, text: str, length: str, repetition: str) -> list[str]:
+    """Texts for one row of `piece_cache.tsv`: 24 short texts, or 2 texts long enough for the parallel path."""
+    def one(n_chars: int) -> str:
+        parts: list[str] = []
+        size = 0
+        while size < n_chars:
+            if text == "ascii_words":
+                w = "".join(rng.choice("abcdefghij") for _ in range(rng.randint(1, 12)))
+                parts.append(w + rng.choice([" ", " ", ", ", ".\n"]))
+            elif text == "code":
+                parts.append(rng.choice(["def f(x):\n    return x + 1\n", "for (i = 0; i < n; i++) {\n",
+                                         "  let y = foo(bar, 42);\n", "}\n", "# comment line\n"]))
+            else:
+                script = {"kana_kanji": "kana_kanji", "mixed": "mixed", "emoji": "emoji"}[text]
+                parts.append(_nonspace_text(rng, script, rng.choice(["short_3_16", "medium_17_64",
+                                                                      "long_65_128"]), "none"))
+                parts.append(rng.choice(["。", "、", "\n", " "]))
+            size += len(parts[-1])
+        s = "".join(parts)
+        if repetition == "repeated_in_call":
+            s = (s + "\n") * 3
+        return s
+    if length == "long_parallel":
+        return [one(140_000) for _ in range(2)]
+    return [one(rng.randint(20, 1200)) for _ in range(24)]
+
+
+def verify_piece_cache_sizes(ptok_map: dict[str, tuple[tiktoken.Encoding, pathlib.Path]]) -> int:
+    """The piece cache at every size gives the tokens of tiktoken (rows of `verification/pict/piece_cache.tsv`).
+
+    Each row uses its own encoder, so the sizes do not leak into the shared `get_encoding` instances. Rows
+    with repetition encode the texts three times (`clear_between` empties the cache before the last two),
+    so later rounds hit records, including records that a small cache has overwritten.
+    """
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    sizes = {"off_0": 0, "raised_1": 1, "min_4096": 4096, "odd_5003": 5003, "small_65536": 65536,
+             "default": None, "large_64m": 64 << 20}
+    with (ROOT / "verification" / "pict" / "piece_cache.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "piece_cache.tsv is empty"
+    images = {name: pt.get_encoding(name)._core.to_ptok_bytes() for name in sorted({r["encoding"] for r in rows})}
+    checks = 0
+    for i, row in enumerate(rows):
+        ref = ptok_map[row["encoding"]][0]
+        ours = pt.Encoding(row["encoding"], _core=pt._cext.Encoder.from_ptok_bytes(images[row["encoding"]]))
+        assert ours.cache_bytes == 4 << 20, f"default cache size {ours.cache_bytes}"
+        want_size = sizes[row["cache_size"]]
+        if want_size is not None:
+            ours.set_cache_bytes(want_size)
+            got = ours.cache_bytes
+            if want_size == 0:
+                assert got == 0, f"cache off reports {got}"
+            else:
+                floor = max(want_size, 4096)
+                assert floor - 4 < got <= floor, f"cache size {want_size} -> {got}"
+            checks += 1
+        rng = random.Random(0xCAC4E000 + i)
+        texts = _piece_cache_texts(rng, row["text"], row["length"], row["repetition"])
+        want = [ref.encode_ordinary(t) for t in texts]
+        rounds = 1 if row["repetition"] in ("once", "repeated_in_call") else 3
+        for r in range(rounds):
+            if row["repetition"] == "clear_between" and r > 0:
+                ours._core.clear_cache()
+            api = row["api"]
+            if api == "encode":
+                got_ids = [ours.encode(t) for t in texts]
+            elif api == "encode_ordinary":
+                got_ids = [ours.encode_ordinary(t) for t in texts]
+            elif api == "encode_batch_threads":
+                got_ids = ours.encode_ordinary_batch(texts, num_threads=4)
+            elif api == "count":
+                counts = [ours.count(t) for t in texts]
+                assert counts == [len(w) for w in want], f"count mismatch for {row} round {r}"
+                checks += len(texts)
+                continue
+            else:
+                raise AssertionError(f"unknown api {api}")
+            for t, g, w in zip(texts, got_ids, want):
+                assert g == w, f"mismatch for {row} round {r}: {t[:40]!r} -> {g[:12]} vs tiktoken {w[:12]}"
+            checks += len(texts)
+    # Argument checks, on a private encoder.
+    enc = pt.Encoding("cl100k_base", _core=pt._cext.Encoder.from_ptok_bytes(images.get("cl100k_base")
+                                                                            or pt.get_encoding("cl100k_base")._core.to_ptok_bytes()))
+    for bad, exc in ((1 << 30) + 1, ValueError), (-1, OverflowError), (1.5, TypeError), ("4096", TypeError):
+        try:
+            enc.set_cache_bytes(bad)  # type: ignore[arg-type]
+        except exc:
+            checks += 1
+        else:
+            raise AssertionError(f"set_cache_bytes({bad!r}) did not raise {exc.__name__}")
+    assert enc.cache_bytes == 4 << 20, "a refused size changed the cache"
+    enc.set_cache_bytes(1 << 30)
+    assert enc.cache_bytes == 1 << 30
+    enc.set_cache_bytes(0)
+    assert enc.cache_bytes == 0 and enc.encode_ordinary("cache off 日本語") == ptok_map["cl100k_base"][0].encode_ordinary("cache off 日本語")
+    checks += 2
+    # `Tokenizer` passes the size to its encoding.
+    for name, js in build_hf_test_models():
+        try:
+            tok = pt.Tokenizer.from_str(js)
+        except ValueError:
+            continue
+        texts = ["hello world", "日本語のテキスト", "a  b\n\nc"]
+        ids = [tok.encode(t) for t in texts]
+        tok.set_cache_bytes(4096)
+        assert tok.cache_bytes == 4096, f"{name}: Tokenizer.cache_bytes {tok.cache_bytes}"
+        assert [tok.encode(t) for t in texts] == ids and [tok.encode(t) for t in texts] == ids, f"{name}: resized"
+        checks += 1
+    print(f"[diff-oracle] piece cache sizes (PICT {len(rows)} rows): {checks} checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2575,6 +2694,7 @@ def main() -> int:
     total += verify_hf_adapter_defaults()
     total += verify_pickle_and_special_overlap()
     total += verify_nonspace_bpe(ptok_map)
+    total += verify_piece_cache_sizes(ptok_map)
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

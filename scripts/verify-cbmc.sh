@@ -231,10 +231,16 @@ schedule_harness "proof_bpe_homogeneous_inv_fallback" 0 \
   "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
   "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,proof_bpe_homogeneous_inv_fallback.0:9 --unwind 5"
 
-# 9: Direct-mapped piece memoization cache & generation wraparound
+# 9: The piece cache in the encoder (miss, hit, clear, generation wraparound, overwritten record)
+UW_PIECE_CACHE="piece_cache_find.0:5,piece_cache_find.1:5,piece_cache_store.0:5,piece_cache_store.1:5,piece_cache_store.2:5"
 schedule_harness "proof_piece_cache_equiv" 1 \
-  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=2U -DPTOK_PIECE_CACHE_CAP=2U" \
-  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_hash_bytes32.0:4,ptok_encoder_clear_cache.0:5,ptok_encoder_clear_cache.1:5,ptok_encoder_clear_cache.2:3,proof_piece_cache_equiv.1:3,bpe_merge_small_stack_cached.0:3,bpe_merge_small_stack_cached.1:2,bpe_merge_small_stack_cached.2:2,bpe_merge_small_stack_cached.3:1,ptok_bpe_find_min_small.0:2,ptok_bpe_compact_left.0:2 --unwind 3"
+  "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=2U" \
+  "--unwindset init_cbmc_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_hash_bytes32.0:4,ptok_encoder_clear_cache.0:5,ptok_encoder_clear_cache.1:3,$UW_PIECE_CACHE,proof_piece_cache_equiv.1:5,bpe_merge_small_stack_cached.0:3,bpe_merge_small_stack_cached.1:2,bpe_merge_small_stack_cached.2:2,bpe_merge_small_stack_cached.3:1,ptok_bpe_find_min_small.0:2,ptok_bpe_compact_left.0:2 --unwind 3"
+
+# 9b: The piece cache's ring arena: symbolic stores and clears of three keys with symbolic hashes,
+# lengths and tokens in an arena of symbolic capacity; a hit is always the key's own tokens
+schedule_harness "proof_piece_cache_ring" 0 "$BPE_BYTES_ONLY" \
+  "--unwindset $UW_PIECE_CACHE,proof_piece_cache_ring.0:5,proof_piece_cache_ring.1:5,proof_piece_cache_ring.2:4,proof_piece_cache_ring.3:5,proof_piece_cache_ring.4:4,proof_piece_cache_ring.5:4,proof_piece_cache_ring.6:4,proof_piece_cache_ring.7:5,proof_piece_cache_ring.8:4,proof_piece_cache_ring.9:5 --unwind 2"
 
 # 10: Encoder scratch growth OOM rollback atomicity
 schedule_harness "proof_encoder_oom_atomicity" 0 \

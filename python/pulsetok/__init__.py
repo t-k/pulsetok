@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from typing import AbstractSet, Any, Collection, Iterator, Literal, Mapping, Sequence
+from operator import index as _index
 
 try:
     from . import _pulsetok_pyext as _cext  # type: ignore[attr-defined]
@@ -1103,6 +1104,24 @@ class Encoding:
     def is_special_token(self, token: int) -> bool:
         return token in self._special_token_ids
 
+    def set_cache_bytes(self, n_bytes: int) -> None:
+        """Resize the piece cache to about `n_bytes` and empty it (the default is 4 MiB).
+
+        The cache remembers the tokens of pieces (words, or runs of text without spaces) of up to 128
+        bytes, so text that repeats pieces encodes faster; its memory grows with use up to the size set.
+        A larger cache helps when many distinct pieces recur, for example many short documents in a
+        language written without spaces. Sizes below 4 KiB are raised to 4 KiB, 0 turns the cache off,
+        and sizes above 1 GiB raise `ValueError`. The size also applies to the encoders used for long
+        texts (which are encoded in parallel) and by the batch methods. It is not pickled. `get_encoding` returns a shared instance, so the size
+        set on it applies to every user of that encoding in the process.
+        """
+        self._core.set_cache_bytes(_index(n_bytes))
+
+    @property
+    def cache_bytes(self) -> int:
+        """The size of the piece cache in bytes, as allocated (0 when it is off)."""
+        return int(self._core.cache_bytes())
+
     def _resolve_special_policy(
         self,
         allowed_special: Literal["all"] | AbstractSet[str],
@@ -1766,6 +1785,15 @@ class Tokenizer:
             self._added_raw_bytes_to_id[bytes(raw_key_bytes)] = itid
             if itid not in self._added_id_to_str:
                 self._added_id_to_str[itid] = match_s
+
+    def set_cache_bytes(self, n_bytes: int) -> None:
+        """Resize the piece cache to about `n_bytes` and empty it; see `Encoding.set_cache_bytes`."""
+        self._enc.set_cache_bytes(n_bytes)
+
+    @property
+    def cache_bytes(self) -> int:
+        """The size of the piece cache in bytes, as allocated (0 when it is off)."""
+        return self._enc.cache_bytes
 
     def _apply_post_processor(self, ids: list[int]) -> list[int]:
         if self._post_unsupported:

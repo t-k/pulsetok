@@ -11,7 +11,7 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-for model in BpeMergeHeap ParallelSlotLimit BertChunkCache LazyTablePublish; do
+for model in BpeMergeHeap ParallelSlotLimit BertChunkCache LazyTablePublish PieceCacheRing; do
   echo "[tla] $model ..."
   "$tla_bin" -workers auto -metadir "$tmp/$model" \
     -config "verification/tla/$model.cfg" "verification/tla/$model.tla"

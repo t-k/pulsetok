@@ -227,6 +227,17 @@ ptok_status_t ptok_vocab_post_processor(
  */
 ptok_status_t ptok_encoder_create(const ptok_vocab_t *vocab, ptok_encoder_t **out_enc);
 void ptok_encoder_clear_cache(ptok_encoder_t *enc);
+
+/* Resizes the encoder's piece cache, which remembers the tokens of pieces up to 128 bytes, and empties
+ * it. The default is 4 MiB. Sizes below 4 KiB are raised to 4 KiB; 0 turns the cache off. The cache
+ * holds the pieces themselves, so its memory grows with use up to the size set. The workers of
+ * `ptok_encode_ordinary_parallel_reuse` take the same size. Returns `PTOK_ERR_INVALID_ARG` above 1 GiB
+ * and `PTOK_ERR_OOM` when the allocation fails, in which case the old cache stays. Like every call on
+ * an encoder, it must not run concurrently with another call on the same encoder. */
+ptok_status_t ptok_encoder_set_cache_bytes(ptok_encoder_t *enc, size_t cache_bytes);
+
+/* The size of the encoder's piece cache in bytes, as allocated; 0 when it is off. */
+size_t ptok_encoder_cache_bytes(const ptok_encoder_t *enc);
 void ptok_encoder_free(ptok_encoder_t *enc);
 
 /* Encode ordinary text/bytes (ignores special tokens; lossless for all byte slices) */

@@ -467,20 +467,63 @@ typedef struct ptok_heap_node {
 } ptok_heap_node_t;
 
 #ifdef PTOK_CBMC
-#ifndef PTOK_PIECE_CACHE_CAP
-#define PTOK_PIECE_CACHE_CAP 4U
-#endif
 #define PTOK_PIECE_CACHE_MAX_KEY 4U
 #define PTOK_PIECE_CACHE_MAX_TOKS 4U
 #else
-#define PTOK_PIECE_CACHE_CAP 4096U
 #define PTOK_PIECE_CACHE_MAX_KEY 128U
 #define PTOK_PIECE_CACHE_MAX_TOKS 64U
 #endif
-#define PTOK_PIECE_CACHE_MASK (PTOK_PIECE_CACHE_CAP - 1U)
 
-/* Direct-mapped memoization cache slot for multi-token & single-token pre-tokenized pieces
-   (400 bytes in release mode; covers CJK clauses up to 42 characters / 128 UTF-8 bytes) */
+/* The piece cache: pieces of at most `PTOK_PIECE_CACHE_MAX_KEY` bytes that encode to at most
+   `PTOK_PIECE_CACHE_MAX_TOKS` tokens, kept as variable-length records in a ring arena.
+
+   A record is the tokens (4 bytes each) followed by the key bytes padded to 4. Records are appended at
+   the write cursor `(lap, off)`: the arena is written lap after lap, and a record never crosses the end
+   of the arena (the cursor moves to the next lap instead). A record written at `(L, o)` is intact while
+   the cursor is in lap `L`, or in lap `L + 1` at an offset of at most `o`; any write that reached its
+   bytes moved the cursor past that. Clearing moves the cursor two laps ahead, which invalidates every
+   record at once. Laps are 32-bit: before the lap counter would wrap, the index is emptied and counting
+   starts again, so every entry in the index was written in the current count.
+
+   The index is a table of 4-way buckets of entries pointing at records. An all-zero entry is never valid
+   because the cursor starts in lap 2. */
+#define PTOK_PIECE_CACHE_WAYS 4U
+#define PTOK_PIECE_RECORD_MAX \
+  (4U * PTOK_PIECE_CACHE_MAX_TOKS + ((PTOK_PIECE_CACHE_MAX_KEY + 3U) & ~3U))
+#ifdef PTOK_CBMC
+#ifndef PTOK_PIECE_CACHE_DEFAULT_BYTES
+#define PTOK_PIECE_CACHE_DEFAULT_BYTES 128U
+#endif
+#define PTOK_PIECE_CACHE_MIN_BYTES 128U
+#else
+#define PTOK_PIECE_CACHE_DEFAULT_BYTES ((size_t)4U << 20U)
+#define PTOK_PIECE_CACHE_MIN_BYTES ((size_t)4096U)
+#endif
+#define PTOK_PIECE_CACHE_MAX_BYTES ((size_t)1U << 30U)
+#ifndef PTOK_PIECE_CACHE_LAP_LIMIT /* tests lower it to reach the wrap */
+#define PTOK_PIECE_CACHE_LAP_LIMIT 0xFFFFFFF0U
+#endif
+#define PTOK_PIECE_CACHE_FIRST_LAP 2U
+
+typedef struct ptok_piece_entry {
+  uint32_t lap; /* where the record starts */
+  uint32_t off;
+  uint32_t hash32;
+  uint16_t key_len;
+  uint16_t n_toks;
+} ptok_piece_entry_t;
+
+typedef struct ptok_piece_cache {
+  ptok_piece_entry_t *entries; /* `n_buckets * PTOK_PIECE_CACHE_WAYS`; NULL when the cache is off */
+  uint8_t *arena;
+  uint32_t lap; /* the write cursor; `off <= arena_cap`, a multiple of 4 */
+  uint32_t off;
+  uint32_t n_buckets;
+  uint32_t arena_cap; /* a multiple of 4, at least `PTOK_PIECE_RECORD_MAX` */
+} ptok_piece_cache_t;
+
+/* A fixed-size slot holding one piece and its tokens: the BERT wide-chunk cache, and the staging area
+   the encoder fills before it copies a result into the piece cache. */
 typedef struct ptok_piece_cache_slot {
   uint32_t gen;
   uint32_t hash32;
@@ -669,7 +712,8 @@ struct ptok_encoder {
   uint32_t *cur_tok;
   ptok_heap_node_t *heap;
   uint32_t cache_gen;
-  ptok_piece_cache_slot_t *piece_cache;
+  ptok_piece_cache_t piece_cache;
+  size_t piece_cache_bytes; /* the size asked for; 0 = off */
   uint32_t pair_cache_gen;
   ptok_dyn_pair_cache_slot_t *pair_cache;
   ptok_lin_bpe_memo_t *lin_memo;

@@ -45,6 +45,8 @@ typedef struct {
   uint64_t par_owner_uid;
   int par_clear_pending;
   uint8_t *owned_image; /* Image copy that `vocab` borrows (from `from_ptok_bytes`), or NULL */
+  int cache_bytes_set; /* `set_cache_bytes` was called: new encoders take `cache_bytes` */
+  size_t cache_bytes;
 } PyPulsetokObject;
 
 /* Monotonic 64-bit per-thread UID (never recycled across thread exit or glibc `__reclaim_stacks` after `fork()`) */
@@ -1010,6 +1012,8 @@ typedef struct {
 
 typedef struct {
   const ptok_vocab_t *vocab;
+  int cache_bytes_set;
+  size_t cache_bytes;
   const ptok_special_bitset_opts_t *opts;
   bool ordinary_only;
   bool count_only;
@@ -1022,7 +1026,10 @@ typedef struct {
 static void *py_batch_worker_main(void *arg) {
   py_batch_ctx_t *ctx = (py_batch_ctx_t *)arg;
   ptok_encoder_t *enc = NULL;
-  if (ptok_encoder_create(ctx->vocab, &enc) != PTOK_OK) {
+  if (ptok_encoder_create(ctx->vocab, &enc) != PTOK_OK ||
+      (ctx->cache_bytes_set && ptok_encoder_set_cache_bytes(enc, ctx->cache_bytes) != PTOK_OK)) {
+    ptok_encoder_free(enc);
+    enc = NULL;
     uint32_t idx = ptok_atomic_u32_fetch_add(&ctx->next_doc, 1U);
     if (idx < ctx->n_docs) {
       ctx->docs[idx].status = PTOK_ERR_OOM;
@@ -1209,6 +1216,8 @@ static PyObject *PyPulsetok_encode_batch_c(PyPulsetokObject *self, PyObject *arg
   py_batch_ctx_t ctx;
   memset(&ctx, 0, sizeof(ctx));
   ctx.vocab = self->vocab;
+  ctx.cache_bytes_set = self->cache_bytes_set;
+  ctx.cache_bytes = self->cache_bytes;
   ctx.opts = &bopts;
   ctx.ordinary_only = (bopts.special_mode == PTOK_SPECIAL_IGNORE_ALL);
   ctx.count_only = (count_only != 0);
@@ -1324,7 +1333,10 @@ static PyObject *encode_parallel_impl(PyPulsetokObject *self, PyObject *args, in
   }
   if (!self->par_enc_busy) {
     if (self->par_enc == NULL) {
-      if (ptok_encoder_create(v, &self->par_enc) != PTOK_OK) {
+      if (ptok_encoder_create(v, &self->par_enc) != PTOK_OK ||
+          (self->cache_bytes_set && ptok_encoder_set_cache_bytes(self->par_enc, self->cache_bytes) != PTOK_OK)) {
+        ptok_encoder_free(self->par_enc);
+        self->par_enc = NULL;
         leave_py_call(self);
         return PyErr_NoMemory();
       }
@@ -1444,6 +1456,39 @@ static PyObject *PyPulsetok_encode_ordinary_parallel(PyPulsetokObject *self, PyO
 
 static PyObject *PyPulsetok_encode_to_buffer_parallel(PyPulsetokObject *self, PyObject *args) {
   return encode_parallel_impl(self, args, 0);
+}
+
+static PyObject *PyPulsetok_set_cache_bytes(PyPulsetokObject *self, PyObject *arg) {
+  sync_py_encoder_after_fork(self);
+  size_t n = PyLong_AsSize_t(arg);
+  if (n == (size_t)-1 && PyErr_Occurred()) {
+    return NULL;
+  }
+  if (self->enc_busy || self->par_enc_busy) {
+    PyErr_SetString(PyExc_RuntimeError, "the encoder is in use by another thread");
+    return NULL;
+  }
+  ptok_encoder_t *encs[2] = {self->enc, self->par_enc};
+  for (size_t i = 0U; i < 2U; i++) {
+    if (encs[i] == NULL) {
+      continue;
+    }
+    ptok_status_t st = ptok_encoder_set_cache_bytes(encs[i], n);
+    if (st == PTOK_ERR_INVALID_ARG) {
+      PyErr_SetString(PyExc_ValueError, "the cache size must be at most 1 GiB (1073741824 bytes)");
+      return NULL;
+    }
+    if (st != PTOK_OK) {
+      return PyErr_NoMemory();
+    }
+  }
+  self->cache_bytes_set = 1;
+  self->cache_bytes = n;
+  Py_RETURN_NONE;
+}
+
+static PyObject *PyPulsetok_cache_bytes(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
+  return PyLong_FromSize_t(self->enc == NULL ? 0U : ptok_encoder_cache_bytes(self->enc));
 }
 
 static PyObject *PyPulsetok_clear_cache(PyPulsetokObject *self, PyObject *Py_UNUSED(ignored)) {
@@ -2044,6 +2089,8 @@ static PyMethodDef PyPulsetok_methods[] = {
   {"is_byte_level", (PyCFunction)PyPulsetok_is_byte_level, METH_NOARGS, "Return whether vocabulary uses ByteLevel byte mapping."},
   {"post_processor_info", (PyCFunction)PyPulsetok_post_processor_info, METH_NOARGS, "Return (unsupported, prefix_ids, suffix_ids) post-processor tuple."},
   {"clear_cache", (PyCFunction)PyPulsetok_clear_cache, METH_NOARGS, "Clear per-encoder piece memoization cache."},
+  {"set_cache_bytes", (PyCFunction)PyPulsetok_set_cache_bytes, METH_O, "Resize the piece cache (bytes; 0 = off) and empty it."},
+  {"cache_bytes", (PyCFunction)PyPulsetok_cache_bytes, METH_NOARGS, "Return the piece cache size in bytes (0 = off)."},
   {"decode_bytes", (PyCFunction)PyPulsetok_decode_bytes, METH_O, "Decode token IDs to exact raw bytes."},
   {"decode_text_bytes", (PyCFunction)PyPulsetok_decode_text_bytes, METH_O, "Decode token IDs including Metaspace/WordPiece/ByteFallback restoration."},
   {NULL, NULL, 0, NULL}

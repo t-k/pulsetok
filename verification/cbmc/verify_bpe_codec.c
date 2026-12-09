@@ -307,8 +307,9 @@ void proof_bpe_homogeneous_inv_fallback(void) {
   }
 }
 
-/* Harness 2d: Direct-mapped piece memoization cache (`cold miss -> warm hit -> clear_cache -> wraparound`)
-   exact functional equivalence to uncached `encode_piece_into` (1..2-byte full symbolic + 3-byte concrete) */
+/* Harness 2d: the piece cache in the encoder (`cold miss -> warm hit -> clear -> generation wraparound ->
+   a second piece in a one-record arena`) gives exactly the tokens of uncached `encode_piece_into`
+   (1..2-byte full symbolic + 2-byte concrete). */
 void proof_piece_cache_equiv(void) {
   cbmc_fixture_t fx;
   init_cbmc_fixture(&fx, PTOK_PROFILE_CL100K);
@@ -318,13 +319,21 @@ void proof_piece_cache_equiv(void) {
   size_t len = nondet_size();
   __CPROVER_assume(len >= 1U && len <= 2U);
 
-  ptok_piece_cache_slot_t stack_cache[PTOK_PIECE_CACHE_CAP];
-  memset(stack_cache, 0, sizeof(stack_cache));
+  /* One bucket and an arena with room for one record of the largest size, so a second piece overwrites the
+     first. */
+  ptok_piece_entry_t stack_entries[PTOK_PIECE_CACHE_WAYS];
+  memset(stack_entries, 0, sizeof(stack_entries));
+  uint8_t stack_arena[PTOK_PIECE_RECORD_MAX];
   ptok_encoder_t stack_enc;
   memset(&stack_enc, 0, sizeof(stack_enc));
   stack_enc.vocab = &fx.vocab;
   stack_enc.cache_gen = 1U;
-  stack_enc.piece_cache = stack_cache;
+  stack_enc.piece_cache.entries = stack_entries;
+  stack_enc.piece_cache.arena = stack_arena;
+  stack_enc.piece_cache.n_buckets = 1U;
+  stack_enc.piece_cache.arena_cap = PTOK_PIECE_RECORD_MAX;
+  stack_enc.piece_cache.lap = PTOK_PIECE_CACHE_FIRST_LAP;
+  stack_enc.piece_cache.off = 0U;
 
   uint32_t uncached_toks[3], cold_toks[3], warm_toks[3];
   size_t uncached_n = 0U, cold_n = 0U, warm_n = 0U;
@@ -337,12 +346,12 @@ void proof_piece_cache_equiv(void) {
     assert(warm_toks[i] == uncached_toks[i]);
   }
 
-  /* Verify 0xFFFFFFFFU generation wraparound wipes stale `gen == 1U` entries */
+  /* Clearing at the last generation resets it, and the piece cache starts empty again. */
   stack_enc.cache_gen = 0xFFFFFFFFU;
   ptok_encoder_clear_cache(&stack_enc);
   assert(stack_enc.cache_gen == 1U);
-  for (size_t s = 0U; s < PTOK_PIECE_CACHE_CAP; s++) {
-    assert(stack_cache[s].gen == 0U);
+  for (size_t w = 0U; w < PTOK_PIECE_CACHE_WAYS; w++) {
+    assert(!piece_entry_live(&stack_enc.piece_cache, &stack_entries[w]));
   }
   warm_n = 0U;
   assert(encode_piece_into(&fx.vocab, &stack_enc, sym, len, warm_toks, 3U, &warm_n) == PTOK_OK);
@@ -351,13 +360,106 @@ void proof_piece_cache_equiv(void) {
     assert(warm_toks[i] == uncached_toks[i]);
   }
 
-  /* Concrete 2-token BPE piece `"ac"` -> `[1 ("a"), 3 ("c")]` cache miss -> hit */
+  /* Concrete 2-token BPE piece `"ac"` -> `[1 ("a"), 3 ("c")]`: miss, then hit. Its record overwrites the
+     symbolic piece's, whose next lookup must recompute the same tokens. */
   static const uint8_t s_ac[2] = {'a', 'c'};
   cold_n = 0U;
   warm_n = 0U;
   assert(encode_piece_into(&fx.vocab, &stack_enc, s_ac, 2U, cold_toks, 3U, &cold_n) == PTOK_OK);
   assert(encode_piece_into(&fx.vocab, &stack_enc, s_ac, 2U, warm_toks, 3U, &warm_n) == PTOK_OK);
   assert(cold_n == 2U && warm_n == 2U && warm_toks[0] == 1U && warm_toks[1] == 3U);
+  warm_n = 0U;
+  assert(encode_piece_into(&fx.vocab, &stack_enc, sym, len, warm_toks, 3U, &warm_n) == PTOK_OK);
+  assert(warm_n == uncached_n);
+  for (size_t i = 0U; i < uncached_n; i++) {
+    assert(warm_toks[i] == uncached_toks[i]);
+  }
+}
+
+/* Harness 2e: the ring arena. Three keys of symbolic length 1..4 with symbolic tokens (fixed per key, as
+   in the encoder, where a piece always encodes to the same tokens). A symbolic sequence of stores and
+   clears on one bucket and a small arena of symbolic capacity, from any cursor. After every step:
+   - a hit returns exactly the tokens of that key, and only for a key stored since the last clear;
+   - the key stored last is found. */
+#define RING_KEYS 3U
+#define RING_STEPS 4U
+#define RING_ARENA_MAX (3U * PTOK_PIECE_RECORD_MAX)
+void proof_piece_cache_ring(void) {
+  uint8_t keys[RING_KEYS][PTOK_PIECE_CACHE_MAX_KEY];
+  size_t key_len[RING_KEYS];
+  uint32_t toks[RING_KEYS][PTOK_PIECE_CACHE_MAX_TOKS];
+  size_t n_toks[RING_KEYS];
+  uint32_t h[RING_KEYS];
+  for (size_t k = 0U; k < RING_KEYS; k++) {
+    for (size_t i = 0U; i < PTOK_PIECE_CACHE_MAX_KEY; i++) {
+      keys[k][i] = nondet_u8();
+    }
+    for (size_t i = 0U; i < PTOK_PIECE_CACHE_MAX_TOKS; i++) {
+      toks[k][i] = nondet_u32();
+    }
+    key_len[k] = nondet_size();
+    __CPROVER_assume(key_len[k] >= 1U && key_len[k] <= PTOK_PIECE_CACHE_MAX_KEY);
+    n_toks[k] = nondet_size();
+    __CPROVER_assume(n_toks[k] <= PTOK_PIECE_CACHE_MAX_TOKS);
+    h[k] = nondet_u32(); /* any hash, colliding or not */
+  }
+  /* Distinct keys (different bytes or lengths) may share a hash; the same key always has the same hash. */
+  for (size_t a = 0U; a < RING_KEYS; a++) {
+    for (size_t b = a + 1U; b < RING_KEYS; b++) {
+      bool same = key_len[a] == key_len[b];
+      for (size_t i = 0U; i < PTOK_PIECE_CACHE_MAX_KEY; i++) {
+        if (i < key_len[a] && keys[a][i] != keys[b][i]) {
+          same = false;
+        }
+      }
+      __CPROVER_assume(!same);
+    }
+  }
+
+  ptok_piece_entry_t entries[PTOK_PIECE_CACHE_WAYS];
+  memset(entries, 0, sizeof(entries));
+  uint8_t arena[RING_ARENA_MAX];
+  ptok_piece_cache_t pc;
+  pc.entries = entries;
+  pc.arena = arena;
+  pc.n_buckets = 1U;
+  uint32_t cap = nondet_u32();
+  __CPROVER_assume(cap >= PTOK_PIECE_RECORD_MAX && cap <= RING_ARENA_MAX && cap % 4U == 0U);
+  pc.arena_cap = cap;
+  /* Any cursor, including one about to pass the lap limit, where the index is emptied. */
+  pc.lap = nondet_u32();
+  __CPROVER_assume(pc.lap >= PTOK_PIECE_CACHE_FIRST_LAP && pc.lap <= PTOK_PIECE_CACHE_LAP_LIMIT);
+  pc.off = nondet_u32();
+  __CPROVER_assume(pc.off <= cap && pc.off % 4U == 0U);
+
+  bool stored[RING_KEYS] = {false, false, false};
+  for (size_t step = 0U; step < RING_STEPS; step++) {
+    size_t k = nondet_size();
+    __CPROVER_assume(k <= RING_KEYS); /* `RING_KEYS` = clear */
+    if (k == RING_KEYS) {
+      piece_cache_clear(&pc);
+      for (size_t j = 0U; j < RING_KEYS; j++) {
+        stored[j] = false;
+      }
+    } else {
+      piece_cache_store(&pc, h[k], keys[k], key_len[k], toks[k], n_toks[k]);
+      stored[k] = true;
+      size_t n = 0U;
+      const uint32_t *got = piece_cache_find(&pc, keys[k], key_len[k], h[k], &n);
+      assert(got != NULL);
+    }
+    for (size_t j = 0U; j < RING_KEYS; j++) {
+      size_t n = 0U;
+      const uint32_t *got = piece_cache_find(&pc, keys[j], key_len[j], h[j], &n);
+      if (got != NULL) {
+        assert(stored[j]);
+        assert(n == n_toks[j]);
+        for (size_t i = 0U; i < n; i++) {
+          assert(got[i] == toks[j][i]);
+        }
+      }
+    }
+  }
 }
 
 /* Harness 2b: Dynamic `--malloc-may-fail` OOM rollback atomicity & pointer validity across

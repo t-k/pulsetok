@@ -3,6 +3,7 @@
 #endif
 
 #include "pulsetok.h"
+#include "ptok_internal.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -306,6 +307,255 @@ static int cmd_bench(const char *ptok_path, const char *corpus_path, int iters) 
   return 0;
 }
 
+/* bt-check: checks the backtracking encoder's tables for a byte-level BPE vocabulary against independent
+   characterizations, and the encoder itself against the reference merge on arbitrary byte windows of a
+   corpus. Exits 0 when every check passes. */
+
+static uint64_t btc_rng = 0x9E3779B97F4A7C15ULL;
+static uint32_t btc_next(void) {
+  btc_rng ^= btc_rng << 13U;
+  btc_rng ^= btc_rng >> 7U;
+  btc_rng ^= btc_rng << 17U;
+  return (uint32_t)(btc_rng >> 16U);
+}
+
+static bool btc_token(const ptok_vocab_t *v, uint32_t id, const uint8_t **out_bytes, size_t *out_len) {
+  if (id > v->max_token_id) return false;
+  uint32_t off = v->id_table[id].off;
+  uint32_t len = v->id_table[id].len;
+  if (off == PTOK_RANK_NONE || len == 0U) return false;
+  *out_bytes = v->blob + off;
+  *out_len = (size_t)len;
+  return true;
+}
+
+/* Reference merge of `bytes` into `out` (cap entries); returns the token count, or SIZE_MAX on error. */
+static size_t btc_reference(const ptok_vocab_t *v, const uint8_t *bytes, size_t len, uint32_t *out, size_t cap) {
+  size_t pos = 0U;
+  if (ptok_bpe_merge_reference(v, bytes, len, out, cap, &pos) != PTOK_OK || pos > cap) return SIZE_MAX;
+  return pos;
+}
+
+/* Greedy BPE of `bytes` using only merges whose rank is below `limit`; tokens in `tok`, returns the count. */
+static size_t btc_limited_bpe(const ptok_vocab_t *v, const uint8_t *bytes, size_t len, uint32_t limit,
+                              uint32_t *tok, size_t *start) {
+  size_t n = len;
+  for (size_t i = 0U; i < len; i++) {
+    tok[i] = v->byte_to_rank[bytes[i]];
+    start[i] = i;
+  }
+  start[len] = len;
+  for (;;) {
+    size_t best = SIZE_MAX;
+    uint32_t best_rank = limit;
+    for (size_t i = 0U; i + 1U < n; i++) {
+      uint32_t r = ptok_vocab_lookup_bytes(v, bytes + start[i], start[i + 2U] - start[i]);
+      if (r < best_rank) {
+        best_rank = r;
+        best = i;
+      }
+    }
+    if (best == SIZE_MAX) return n;
+    tok[best] = best_rank;
+    for (size_t k = best + 1U; k < n; k++) {
+      tok[k] = (k + 1U < n) ? tok[k + 1U] : 0U;
+      start[k] = start[k + 1U];
+    }
+    n--;
+  }
+}
+
+static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned seed) {
+  ptok_vocab_t *v = NULL;
+  if (ptok_vocab_mmap_image_file(ptok_path, true, &v) != PTOK_OK) {
+    fprintf(stderr, "Failed to mmap %s\n", ptok_path);
+    return 1;
+  }
+  btc_rng ^= (uint64_t)seed * 0xD1B54A32D192ED03ULL;
+  const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(v);
+  if (bt == NULL) {
+    fprintf(stderr, "bt-check: no backtracking tables for %s\n", ptok_path);
+    ptok_vocab_free(v);
+    return 1;
+  }
+  FILE *f = fopen(corpus_path, "rb");
+  if (f == NULL) {
+    ptok_vocab_free(v);
+    return 1;
+  }
+  size_t corpus_cap = 1U << 22U;
+  uint8_t *corpus = (uint8_t *)malloc(corpus_cap);
+  size_t corpus_len = (corpus == NULL) ? 0U : fread(corpus, 1U, corpus_cap, f);
+  fclose(f);
+  uint32_t n_ids = v->max_token_id + 1U;
+  size_t mtb = (size_t)v->max_token_bytes;
+  size_t win_max = 600U;
+  size_t buf_cap = 2U * mtb + win_max + 8U;
+  uint8_t *usable = (uint8_t *)calloc((size_t)n_ids, 1U);
+  uint32_t *tok = (uint32_t *)malloc(buf_cap * sizeof(uint32_t));
+  uint32_t *tok2 = (uint32_t *)malloc(buf_cap * sizeof(uint32_t));
+  size_t *start = (size_t *)malloc((buf_cap + 1U) * sizeof(size_t));
+  uint8_t *cat = (uint8_t *)malloc(buf_cap);
+  ptok_encoder_t *enc = NULL;
+  if (corpus == NULL || usable == NULL || tok == NULL || tok2 == NULL || start == NULL || cat == NULL ||
+      ptok_encoder_create(v, &enc) != PTOK_OK) {
+    fprintf(stderr, "bt-check: out of memory\n");
+    return 1;
+  }
+  unsigned long failures = 0UL;
+#define BTC_FAIL(...)                       \
+  do {                                      \
+    if (failures < 20UL) {                  \
+      fprintf(stderr, "bt-check: " __VA_ARGS__); \
+      fputc('\n', stderr);                  \
+    }                                       \
+    failures++;                             \
+  } while (0)
+
+  /* 1. Usable tokens (the reference merge of a token's bytes is that token) and canonical splits (greedy BPE
+     with the merges ranked below the token stops at exactly two tokens: the state before its last merge). */
+  unsigned long n_usable = 0UL;
+  for (uint32_t id = 0U; id < n_ids; id++) {
+    const uint8_t *b = NULL;
+    size_t len = 0U;
+    if (!btc_token(v, id, &b, &len)) continue;
+    size_t n = btc_reference(v, b, len, tok, buf_cap);
+    usable[id] = (n == 1U && tok[0] == id) ? 1U : 0U;
+    n_usable += usable[id];
+    if (len < 2U) continue;
+    bool has_split = bt->split_left[id] != id || bt->split_right[id] != id;
+    if (usable[id] != (has_split ? 1U : 0U)) {
+      BTC_FAIL("token %u: usable %u but split recorded %d", id, usable[id], has_split);
+      continue;
+    }
+    if (!usable[id]) continue;
+    size_t m = btc_limited_bpe(v, b, len, id, tok, start);
+    if (m != 2U || tok[0] != bt->split_left[id] || tok[1] != bt->split_right[id]) {
+      BTC_FAIL("token %u: split (%u, %u), rank-limited BPE gives %zu tokens (%u, %u)", id, bt->split_left[id],
+               bt->split_right[id], m, tok[0], m > 1U ? tok[1] : 0U);
+    }
+  }
+
+  /* 2. Next shorter usable prefix of each usable token. */
+  for (uint32_t id = 0U; id < n_ids; id++) {
+    const uint8_t *b = NULL;
+    size_t len = 0U;
+    if (!usable[id] || !btc_token(v, id, &b, &len)) continue;
+    uint32_t want = PTOK_RANK_NONE;
+    for (size_t k = len - 1U; k >= 1U; k--) {
+      uint32_t r = ptok_vocab_lookup_bytes(v, b, k);
+      if (r != PTOK_RANK_NONE && usable[r]) {
+        want = r;
+        break;
+      }
+    }
+    if (bt->next_prefix[id] != want) BTC_FAIL("token %u: next_prefix %u, want %u", id, bt->next_prefix[id], want);
+  }
+
+  /* 3. Longest usable prefix at corpus positions (every position of the first 256 KiB). */
+  size_t lp_end = corpus_len < 262144U ? corpus_len : 262144U;
+  for (size_t i = 0U; i < lp_end; i++) {
+    size_t rem = corpus_len - i;
+    size_t kmax = rem < mtb ? rem : mtb;
+    uint32_t want = PTOK_RANK_NONE;
+    for (size_t k = kmax; k >= 1U; k--) {
+      uint32_t r = ptok_vocab_lookup_bytes(v, corpus + i, k);
+      if (r != PTOK_RANK_NONE && usable[r]) {
+        want = r;
+        break;
+      }
+    }
+    uint32_t got = ptok_bt_longest_prefix(bt, corpus + i, rem);
+    if (got != want) BTC_FAIL("longest prefix at offset %zu: %u, want %u", i, got, want);
+  }
+
+  /* 4. Pair validity: valid exactly when the reference merge of the two tokens' bytes gives that pair. Pairs:
+     adjacent tokens of corpus windows, each left token against the prefix chain of its right neighbour (the
+     pairs backtracking tries), random usable pairs, and the canonical split of a random token with its right
+     half stepped down the prefix chain (the split itself is never valid: it merges into the token). */
+  unsigned long n_pairs = 0UL, n_valid = 0UL;
+  for (int round = 0; round < 4; round++) {
+    size_t iters = (round == 2) ? 200000U : (round == 3) ? 100000U : 20000U;
+    for (size_t it = 0U; it < iters; it++) {
+      uint32_t l = 0U, r = 0U;
+      if (round == 3) {
+        uint32_t t = btc_next() % n_ids;
+        if (bt->split_left[t] == t) continue;
+        l = bt->split_left[t];
+        r = bt->split_right[t];
+        size_t hops = (size_t)btc_next() % 3U;
+        for (size_t h = 0U; h < hops && bt->next_prefix[r] != PTOK_RANK_NONE; h++) r = bt->next_prefix[r];
+      } else if (round < 2) {
+        if (corpus_len < 2U) break;
+        size_t s = (size_t)btc_next() % corpus_len;
+        size_t w = 2U + (size_t)btc_next() % 60U;
+        if (w > corpus_len - s) w = corpus_len - s;
+        size_t n = btc_reference(v, corpus + s, w, tok, buf_cap);
+        if (n == SIZE_MAX || n < 2U) continue;
+        size_t j = (size_t)btc_next() % (n - 1U);
+        l = tok[j];
+        r = tok[j + 1U];
+        if (round == 1) {
+          size_t hops = (size_t)btc_next() % 4U;
+          for (size_t h = 0U; h < hops && bt->next_prefix[r] != PTOK_RANK_NONE; h++) r = bt->next_prefix[r];
+        }
+      } else {
+        l = btc_next() % n_ids;
+        r = btc_next() % n_ids;
+      }
+      if (!usable[l] || !usable[r]) continue;
+      const uint8_t *lb = NULL, *rb = NULL;
+      size_t ll = 0U, rl = 0U;
+      if (!btc_token(v, l, &lb, &ll) || !btc_token(v, r, &rb, &rl)) continue;
+      memcpy(cat, lb, ll);
+      memcpy(cat + ll, rb, rl);
+      size_t n = btc_reference(v, cat, ll + rl, tok2, buf_cap);
+      bool want = (n == 2U && tok2[0] == l && tok2[1] == r);
+      bool got = ptok_bt_valid_pair(bt, l, r);
+      n_pairs++;
+      n_valid += want ? 1UL : 0UL;
+      if (got != want) BTC_FAIL("pair (%u, %u): valid %d, want %d", l, r, got, want);
+    }
+  }
+
+  /* 5. The encoder on random byte windows (cut anywhere, so pieces the pre-tokenizer never makes), with and
+     without an encoder, against the reference merge. */
+  unsigned long n_windows = 0UL, n_bt_used = 0UL;
+  for (size_t it = 0U; it < 20000U && corpus_len > 0U; it++) {
+    size_t s = (size_t)btc_next() % corpus_len;
+    size_t w = 1U + (size_t)btc_next() % win_max;
+    if (w > corpus_len - s) w = corpus_len - s;
+    size_t n = btc_reference(v, corpus + s, w, tok, buf_cap);
+    size_t pos = 0U;
+    bool used = false;
+    ptok_status_t st =
+      ptok_bt_encode_piece(v, (it & 1U) ? enc : NULL, corpus + s, w, tok2, buf_cap, &pos, &used);
+    n_windows++;
+    if (st != PTOK_OK) {
+      BTC_FAIL("window %zu+%zu: status %d", s, w, (int)st);
+      continue;
+    }
+    if (!used) continue;
+    n_bt_used++;
+    if (pos != n || memcmp(tok, tok2, n * sizeof(uint32_t)) != 0) {
+      BTC_FAIL("window %zu+%zu: backtracking gives %zu tokens, reference %zu", s, w, pos, n);
+    }
+  }
+#undef BTC_FAIL
+  printf("bt-check %s: %u ids, %lu usable, %lu pairs (%lu valid), %zu longest-prefix positions, %lu windows "
+         "(%lu by backtracking): %lu failures\n",
+         ptok_path, n_ids, n_usable, n_pairs, n_valid, lp_end, n_windows, n_bt_used, failures);
+  free(cat);
+  free(start);
+  free(tok2);
+  free(tok);
+  free(usable);
+  free(corpus);
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+  return (failures == 0UL && n_bt_used > 0UL && n_valid > 0UL && n_valid < n_pairs) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
   if (argc == 5 && strcmp(argv[1], "compile") == 0) {
     return cmd_compile(argv[2], argv[3], argv[4]);
@@ -319,12 +569,16 @@ int main(int argc, char **argv) {
   if (argc == 5 && strcmp(argv[1], "bench") == 0) {
     return cmd_bench(argv[2], argv[3], atoi(argv[4]));
   }
+  if (argc == 5 && strcmp(argv[1], "bt-check") == 0) {
+    return cmd_bt_check(argv[2], argv[3], (unsigned)strtoul(argv[4], NULL, 10));
+  }
   fprintf(stderr,
           "Usage:\n"
           "  %s compile <preset> <in.tiktoken> <out.ptok>\n"
           "  %s compile-hf <in.tokenizer.json> <out.ptok>\n"
           "  %s diff-batch <vocab.ptok>\n"
-          "  %s bench <vocab.ptok> <corpus_file> <iters>\n",
-          argv[0], argv[0], argv[0], argv[0]);
+          "  %s bench <vocab.ptok> <corpus_file> <iters>\n"
+          "  %s bt-check <vocab.ptok> <corpus_file> <seed>\n",
+          argv[0], argv[0], argv[0], argv[0], argv[0]);
   return 1;
 }

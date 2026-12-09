@@ -2431,6 +2431,129 @@ def verify_pickle_and_special_overlap() -> int:
     return checks
 
 
+_NONSPACE_ALPHABETS: dict[str, list[str]] = {
+    "ascii": [chr(c) for c in range(0x21, 0x7F)],
+    "cyrillic": [chr(c) for c in range(0x0410, 0x0450)],
+    "kana_kanji": [chr(c) for c in range(0x3041, 0x3097)] + [chr(c) for c in range(0x30A1, 0x30FB)]
+    + [chr(c) for c in range(0x4E00, 0x4E00 + 3000)] + list("、。「」・ー！？"),
+    "hangul": [chr(c) for c in range(0xAC00, 0xAC00 + 2000)],
+    "thai": [chr(c) for c in range(0x0E01, 0x0E3B)] + [chr(c) for c in range(0x0E40, 0x0E4F)],
+    "emoji": [chr(c) for c in range(0x1F300, 0x1F650)] + ["‍", "️"],
+}
+_NONSPACE_ALPHABETS["mixed"] = [c for k in ("ascii", "cyrillic", "kana_kanji", "hangul", "thai", "emoji")
+                                for c in _NONSPACE_ALPHABETS[k]]
+_NONSPACE_LENGTHS = {"short_3_16": (3, 16), "medium_17_64": (17, 64), "long_65_128": (65, 128),
+                     "xlong_129_4000": (129, 4000)}
+
+
+def _nonspace_text(rng: random.Random, script: str, length: str, repetition: str) -> str:
+    """Text without spaces in one PICT cell: `script` characters, UTF-8 length in the `length` range."""
+    lo, hi = _NONSPACE_LENGTHS[length]
+    target = rng.randint(lo, hi)
+    if script == "combining":
+        base = _NONSPACE_ALPHABETS["mixed"]
+
+        def draw() -> str:
+            return rng.choice(base) + "".join(chr(rng.randint(0x0300, 0x036F)) for _ in range(rng.randint(1, 3)))
+    else:
+        alphabet = _NONSPACE_ALPHABETS[script]
+
+        def draw() -> str:
+            return rng.choice(alphabet)
+    unit = ""
+    if repetition == "one_char_repeated":
+        unit = draw()
+    elif repetition == "word_repeated":
+        unit = "".join(draw() for _ in range(rng.randint(2, 6)))
+    out: list[str] = []
+    size = 0
+    while size < target:
+        c = unit if unit else draw()
+        out.append(c)
+        size += len(c.encode("utf-8"))
+    text = "".join(out)
+    while len(text.encode("utf-8")) > hi and len(text) > 1:
+        text = text[:-1]
+    return text
+
+
+def verify_nonspace_bpe(ptok_map: dict[str, tuple[tiktoken.Encoding, pathlib.Path]]) -> int:
+    """Check byte-level BPE on text without spaces (the backtracking encoder's pieces) against tiktoken.
+
+    Rows come from `verification/pict/nonspace_bpe.tsv`; each row is 24 generated texts. Each encoding also
+    encodes and counts a 300 KiB text through the long-input paths, and `ptok_cli bt-check` checks the
+    backtracking tables against brute force over a corpus made of that encoding's own tokens.
+    """
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    with (ROOT / "verification" / "pict" / "nonspace_bpe.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "nonspace_bpe.tsv is empty"
+    encs = {name: (tiktoken.get_encoding(name), pt.get_encoding(name))
+            for name in sorted({r["encoding"] for r in rows})}
+    checks = 0
+    for i, row in enumerate(rows):
+        ref, ours = encs[row["encoding"]]
+        rng = random.Random(0x5EED0000 + i)
+        texts = [_nonspace_text(rng, row["script"], row["length"], row["repetition"]) for _ in range(24)]
+        want = [ref.encode_ordinary(t) for t in texts]
+        api = row["api"]
+        if api == "encode":
+            got = [ours.encode(t) for t in texts]
+        elif api == "encode_ordinary":
+            got = [ours.encode_ordinary(t) for t in texts]
+        elif api == "encode_batch_threads":
+            got = ours.encode_ordinary_batch(texts, num_threads=4)
+        elif api == "count":
+            got_counts = [ours.count(t) for t in texts]
+            assert got_counts == [len(w) for w in want], f"count mismatch for {row}"
+            checks += len(texts)
+            continue
+        else:
+            raise AssertionError(f"unknown api {api}")
+        for t, g, w in zip(texts, got, want):
+            assert g == w, f"mismatch for {row}: {t[:40]!r} -> {g[:12]} vs tiktoken {w[:12]}"
+        checks += len(texts)
+    long_rng = random.Random(0x10AD)
+    long_text = "".join(_nonspace_text(long_rng, "kana_kanji", "xlong_129_4000", "none") + "\n"
+                        for _ in range(160))[: 300 * 1024 // 3]
+    for name, (ref, ours) in encs.items():
+        want = ref.encode_ordinary(long_text)
+        assert ours.encode_ordinary(long_text) == want, f"{name}: long no-space text differs"
+        assert ours.count_ordinary(long_text) == len(want), f"{name}: long no-space count differs"
+        checks += 2
+
+    # bt-check corpus: decoded random token runs (token-shaped bytes, including partial UTF-8) and no-space
+    # text of every script.
+    for name, (enc, ptok_path) in ptok_map.items():
+        rng = random.Random(0xB7C0 + len(name))
+        n_vocab = enc.n_vocab
+        parts: list[bytes] = []
+        for _ in range(4000):
+            run = []
+            for _ in range(rng.randint(1, 12)):
+                tid = rng.randrange(n_vocab)
+                try:
+                    run.append(enc.decode_single_token_bytes(tid))
+                except KeyError:
+                    continue
+            parts.append(b"".join(run))
+        for script in list(_NONSPACE_ALPHABETS) + ["combining"]:
+            for _ in range(30):
+                parts.append(_nonspace_text(rng, script, "xlong_129_4000", "none").encode("utf-8"))
+        corpus_path = VOCAB_DIR / f"bt_corpus_{name}.bin"
+        corpus_path.write_bytes(b"\n".join(parts))
+        res = subprocess.run([str(CLI), "bt-check", str(ptok_path), str(corpus_path), "7"],
+                             capture_output=True, text=True)
+        assert res.returncode == 0, f"bt-check failed for {name}:\n{res.stdout}{res.stderr}"
+        print(f"[diff-oracle] {res.stdout.strip()}")
+        checks += 1
+    print(f"[diff-oracle] text without spaces (PICT {len(rows)} rows x 24 texts, long text, bt-check): {checks} "
+          "checks passed (0 divergences)")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2451,6 +2574,7 @@ def main() -> int:
     total += verify_decoder_edge_configs()
     total += verify_hf_adapter_defaults()
     total += verify_pickle_and_special_overlap()
+    total += verify_nonspace_bpe(ptok_map)
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

@@ -3285,13 +3285,12 @@ static inline ptok_status_t encode_piece_into(
       *io_pos = next_wp;
       return PTOK_OK;
     }
-    /* Pieces that fit the staging slot are staged by the encoder (also when only counting); longer ones
-       are copied from the output. */
+    /* Pieces that fit the staging slot are staged by the encoder (also when only counting). Longer ones, and
+       those with more tokens than the slot holds, are copied from the output. */
     if (piece_len <= PTOK_PIECE_CACHE_MAX_KEY) {
       cache_slot = &staging;
-    } else {
-      store_from_out = true;
     }
+    store_from_out = true;
   }
 #ifndef PTOK_CBMC
   else if (opt_enc != NULL && piece_len > PTOK_PIECE_CACHE_MAX_KEY &&

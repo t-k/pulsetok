@@ -663,6 +663,132 @@ static bool piece_cache_holds(const ptok_encoder_t *enc, const uint8_t *key, siz
   return false;
 }
 
+/* The live entry of the piece cache that holds `key`, or NULL (an independent copy of the liveness rule). */
+static ptok_piece_entry_t *piece_cache_entry(ptok_encoder_t *enc, const uint8_t *key, size_t len) {
+  ptok_piece_cache_t *pc = &enc->piece_cache;
+  for (size_t i = 0U; pc->entries != NULL && i < (size_t)pc->n_buckets * PTOK_PIECE_CACHE_WAYS; i++) {
+    ptok_piece_entry_t *e = &pc->entries[i];
+    bool live = e->lap == pc->lap || (e->lap + 1U == pc->lap && pc->off <= e->off);
+    if (live && (size_t)e->key_len == len &&
+        memcmp(pc->arena + (size_t)e->off + 4U * (size_t)e->n_toks, key, len) == 0) {
+      return e;
+    }
+  }
+  return NULL;
+}
+
+/* Overwrites the tokens of a cached record with markers that no vocabulary has. */
+static void piece_cache_poison(ptok_encoder_t *enc, const ptok_piece_entry_t *e) {
+  uint8_t *rec = enc->piece_cache.arena + (size_t)e->off;
+  for (size_t i = 0U; i < (size_t)e->n_toks; i++) {
+    uint32_t marker = 0xFFFF0000U + (uint32_t)i;
+    memcpy(rec + 4U * i, &marker, 4U);
+  }
+}
+
+/* Encodes `piece` and returns whether the result is the markers of `piece_cache_poison`; otherwise it must
+   be the uncached result. */
+static bool piece_cache_serves_markers(ptok_vocab_t *v, ptok_encoder_t *enc, const uint8_t *piece, size_t len) {
+  static uint32_t got[1024];
+  static uint32_t ref[1024];
+  size_t n = 0U;
+  size_t ref_n = 0U;
+  assert(ptok_encode_ordinary_reuse(enc, piece, len, got, 1024U, &n) == PTOK_OK);
+  assert(ptok_encode_ordinary(v, piece, len, ref, 1024U, &ref_n) == PTOK_OK);
+  bool markers = n > 0U;
+  for (size_t i = 0U; i < n; i++) {
+    markers = markers && got[i] == 0xFFFF0000U + (uint32_t)i;
+  }
+  if (!markers) {
+    assert(n == ref_n && memcmp(got, ref, n * sizeof(uint32_t)) == 0);
+  }
+  return markers;
+}
+
+/* The lookup is really used, and only for the right key and a live record: a cached record whose tokens are
+   replaced by markers gives the markers back; a changed key, or a record the cursor has passed, does not.
+   Also the length limits of the two ways of storing, the replacement order in a full bucket, and the sizes
+   at the limits. */
+static void test_piece_cache_lookup_and_limits(void) {
+  ptok_vocab_t *v = build_synthetic_vocab(PTOK_PROFILE_CL100K);
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  assert(enc->piece_cache.n_buckets ==
+         PTOK_PIECE_CACHE_DEFAULT_BYTES / PTOK_PIECE_CACHE_INDEX_SHARE / (PTOK_PIECE_CACHE_WAYS * sizeof(ptok_piece_entry_t)));
+  static uint8_t piece[600];
+  memset(piece, 'q', sizeof(piece)); /* no merges: one token per byte */
+
+  /* Lengths around the staging limit (128) and the ring limit (512): up to 512 bytes are served from the
+     ring, 513 is not stored there. */
+  static const size_t lens[] = {8U, 127U, 128U, 129U, 300U, 511U, 512U, 513U}; /* 3..7: the short-piece cache */
+  for (size_t i = 0U; i < sizeof(lens) / sizeof(lens[0]); i++) {
+    size_t len = lens[i];
+    ptok_encoder_clear_cache(enc);
+    assert(!piece_cache_serves_markers(v, enc, piece, len));
+    ptok_piece_entry_t *e = piece_cache_entry(enc, piece, len);
+    assert((e != NULL) == (len <= PTOK_PIECE_RING_MAX_KEY)); /* 127, 128: more tokens than the staging slot */
+    if (e == NULL) {
+      continue;
+    }
+    assert((size_t)e->n_toks == len);
+    piece_cache_poison(enc, e);
+    assert(piece_cache_serves_markers(v, enc, piece, len));
+  }
+
+  /* A record whose key differs in one byte (another key with the same hash and length) is not used. */
+  ptok_encoder_clear_cache(enc);
+  assert(!piece_cache_serves_markers(v, enc, piece, 40U));
+  ptok_piece_entry_t *e = piece_cache_entry(enc, piece, 40U);
+  assert(e != NULL);
+  piece_cache_poison(enc, e);
+  enc->piece_cache.arena[(size_t)e->off + 4U * 40U + 39U] = 'x';
+  assert(!piece_cache_serves_markers(v, enc, piece, 40U));
+
+  /* A record of the previous lap is live while the cursor has not passed its start, and dead after. */
+  for (size_t passed = 0U; passed < 2U; passed++) {
+    ptok_encoder_clear_cache(enc);
+    assert(!piece_cache_serves_markers(v, enc, piece, 40U));
+    e = piece_cache_entry(enc, piece, 40U);
+    assert(e != NULL);
+    piece_cache_poison(enc, e);
+    enc->piece_cache.lap = e->lap + 1U;
+    enc->piece_cache.off = e->off + (passed == 0U ? 0U : 4U);
+    assert(piece_cache_serves_markers(v, enc, piece, 40U) == (passed == 0U));
+  }
+
+  /* In a full bucket (a cache of one bucket), a store replaces the oldest record and keeps the others. */
+  ptok_encoder_clear_cache(enc);
+  enc->piece_cache.n_buckets = 1U;
+  for (size_t k = 0U; k < 5U; k++) {
+    assert(!piece_cache_serves_markers(v, enc, piece, 10U + k));
+    for (size_t j = 0U; j <= k; j++) {
+      bool want = j + PTOK_PIECE_CACHE_WAYS > k;
+      assert(piece_cache_holds(enc, piece, 10U + j) == want);
+    }
+  }
+
+  /* An output buffer that the piece fills exactly is stored from; one that is too small is not. */
+  for (size_t cap = 299U; cap <= 300U; cap++) {
+    ptok_encoder_clear_cache(enc);
+    static uint32_t out[300];
+    size_t n = 0U;
+    ptok_status_t st = ptok_encode_ordinary_reuse(enc, piece, 300U, out, cap, &n);
+    assert(st == (cap == 300U ? PTOK_OK : PTOK_ERR_BUFFER_TOO_SMALL));
+    assert(piece_cache_holds(enc, piece, 300U) == (cap == 300U));
+  }
+
+  /* Sizes at the limits: just below the minimum is raised to it, the maximum is accepted. */
+  assert(ptok_encoder_set_cache_bytes(enc, PTOK_PIECE_CACHE_MIN_BYTES - 1U) == PTOK_OK);
+  assert(ptok_encoder_cache_bytes(enc) == PTOK_PIECE_CACHE_MIN_BYTES);
+  assert(ptok_encoder_set_cache_bytes(enc, PTOK_PIECE_CACHE_MAX_BYTES) == PTOK_OK);
+  assert(ptok_encoder_cache_bytes(enc) == PTOK_PIECE_CACHE_MAX_BYTES);
+  assert(ptok_encoder_set_cache_bytes(enc, 0U) == PTOK_OK);
+  assert(ptok_encoder_cache_bytes(enc) == 0U && enc->piece_cache.entries == NULL);
+
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
 /* The piece cache's size can be set (rounded up to the minimum, 0 = off, above the maximum refused with
    the old cache kept), and with any size, including one that overwrites records all the time, the
    tokens are those of the uncached encoder. */
@@ -3873,6 +3999,7 @@ int main(void) {
   test_pretok_profiles_and_simd_boundaries();
   test_bpe_small_vs_heap_and_specials();
   test_piece_cache_sizes_and_churn();
+  test_piece_cache_lookup_and_limits();
   test_small_thread_stack_safety();
   test_hf_json_v2_unigram_and_parallel();
   test_linear_backtrack_seam_parallel_and_decode_canary();

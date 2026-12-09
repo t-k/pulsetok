@@ -2956,6 +2956,19 @@ static void test_bert_chunked_path_matches_general_path(void) {
     {"\xce\xa3", 2},         /* capital sigma */
     {"\xed\x95\x9d", 3},     /* Hangul syllable next to the one above: NFD gives 9 bytes */
     {"\x80", 1},             /* continuation byte without a lead byte */
+    /* Both sides of each range of ideographs (the chunk splitter decides them from the first two bytes),
+       an overlong and a surrogate 3-byte sequence. */
+    {"\xe3\x8f\xbf", 3},     /* U+33FF: not an ideograph */
+    {"\xe3\x90\x80", 3},     /* U+3400: first of extension A */
+    {"\xe4\xb6\xbf", 3},     /* U+4DBF: last of extension A */
+    {"\xe4\xb7\x80", 3},     /* U+4DC0: hexagram, not an ideograph */
+    {"\xe9\xbf\xbf", 3},     /* U+9FFF: last of the unified ideographs */
+    {"\xea\x80\x80", 3},     /* U+A000: Yi syllable, not an ideograph */
+    {"\xef\xa3\xbf", 3},     /* U+F8FF: private use */
+    {"\xef\xab\xbf", 3},     /* U+FAFF: last compatibility ideograph */
+    {"\xef\xac\x80", 3},     /* U+FB00: ff ligature */
+    {"\xe0\x80\x80", 3},     /* overlong encoding of U+0000 */
+    {"\xed\xa0\x80", 3},     /* encoded surrogate U+D800 */
   };
   enum { N_FRAGS = (int)(sizeof(frags) / sizeof(frags[0])), MAX_TEXT = 2100, MAX_TOKS = 600, N_EXTRA = 7 };
   uint8_t text[MAX_TEXT];
@@ -3124,6 +3137,39 @@ static size_t bert_encode_str(ptok_encoder_t *enc, const uint8_t *text, size_t l
   size_t n = 0U;
   assert(ptok_encode_ordinary_reuse(enc, text, len, out, cap, &n) == PTOK_OK);
   return n;
+}
+
+/* Every 3-byte sequence (lead 0xE0..0xEF, two continuation bytes, overlong and surrogate forms included)
+   between two letters. The tokens are those of the general path either way, since the encoder of a chunk splits
+   ideographs itself; the chunk boundaries show in the cache: "a" is a chunk of its own exactly when the sequence
+   decodes to an ideograph (`ptok_is_bert_cjk_cp`), which the chunk splitter decides from its first two bytes. */
+static void test_bert_chunk_split_every_3_byte_sequence(void) {
+  const char *json = BERT_EQ_JSON(BERT_NORM("true", "true", "null", "true"));
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, strlen(json), &v) == PTOK_OK);
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  assert(enc->bert_chunk_mode == 2U);
+  size_t n_ideographs = 0U;
+  for (uint32_t code = 0U; code < 16U * 64U * 64U; code++) {
+    uint8_t text[5] = {'a', 0U, 0U, 0U, 'b'};
+    text[1] = (uint8_t)(0xE0U | (code >> 12U));
+    text[2] = (uint8_t)(0x80U | ((code >> 6U) & 0x3FU));
+    text[3] = (uint8_t)(0x80U | (code & 0x3FU));
+    uint32_t cp = 0U;
+    bool ideograph = PtokWire_utf8_decode_step(text + 1, 3U, 0U, &cp) == 3U && ptok_is_bert_cjk_cp(cp);
+    n_ideographs += ideograph ? 1U : 0U;
+    uint32_t want[16], got[16];
+    size_t want_n = 0U;
+    assert(ptok_encode_ordinary(v, text, sizeof(text), want, 16U, &want_n) == PTOK_OK);
+    ptok_encoder_clear_cache(enc);
+    size_t got_n = bert_encode_str(enc, text, sizeof(text), got, 16U);
+    assert(got_n == want_n && memcmp(got, want, want_n * sizeof(uint32_t)) == 0);
+    assert((bert_small_slot(enc, "a") != NULL) == ideograph);
+  }
+  assert(n_ideographs == 0x19C0U + 0x5200U + 0x200U); /* 3400-4DBF, 4E00-9FFF, F900-FAFF */
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
 }
 
 /* The chunk cache is invisible in the token output, so these checks look at the cache itself:
@@ -3581,6 +3627,7 @@ int main(void) {
   test_phase4_v3_wordpiece_unorm_clip_bitset();
   test_hf_json_untyped_model_inference();
   test_bert_chunked_path_matches_general_path();
+  test_bert_chunk_split_every_3_byte_sequence();
   test_bert_chunk_cache_tiers_and_reuse();
   test_prefix_rules_after_special_tokens();
   test_prefix_rules_around_added_tokens();

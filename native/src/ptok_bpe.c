@@ -4051,6 +4051,18 @@ static ptok_status_t bert_encode_chunk(
 /* End of the chunk that starts at `start`, which must not be a separator byte. The chunk runs to
    the next ASCII whitespace or punctuation byte, and with `split_cjk` an ideograph is a chunk of
    its own. `*out_ascii_alnum` tells whether the chunk is only ASCII letters and digits. */
+/* Ideographs among 3-byte UTF-8 sequences, by lead byte (low four bits) and the low six bits of the second
+   byte: bit `j` of entry `n` covers U+n000 + 64j .. + 63. Every BMP range of `ptok_is_bert_cjk_cp` starts and ends
+   on such a block (3400-4DBF, 4E00-9FFF, F900-FAFF), so the two bytes decide it exactly. */
+static const uint64_t k_bert_cjk3[16] = {
+  0U, 0U, 0U,
+  0xFFFFFFFFFFFF0000ULL, /* U+3400.. */
+  0xFF7FFFFFFFFFFFFFULL, /* ..U+4DBF, U+4E00.. (U+4DC0-4DFF are hexagrams) */
+  ~0ULL, ~0ULL, ~0ULL, ~0ULL, ~0ULL, /* ..U+9FFF */
+  0U, 0U, 0U, 0U, 0U,
+  0x00000FF000000000ULL, /* U+F900-FAFF */
+};
+
 static inline size_t bert_chunk_end(
   const uint8_t *text,
   size_t text_len,
@@ -4072,6 +4084,20 @@ static inline size_t bert_chunk_end(
     ascii_alnum = false;
     if (cls == BERT_BYTE_OTHER || !split_cjk) {
       pos++;
+      continue;
+    }
+    /* A lead byte 0xE0..0xEF and two continuation bytes: one character, never the start of another, decided by
+       the table. Its entries for the leads with overlong and surrogate forms (0xE0, 0xED) are zero, so those
+       are only stepped over, as the general path does byte by byte. */
+    if ((text[pos] & 0xF0U) == 0xE0U && text_len - pos >= 3U && (text[pos + 1U] & 0xC0U) == 0x80U &&
+        (text[pos + 2U] & 0xC0U) == 0x80U) {
+      if (((k_bert_cjk3[text[pos] & 0x0FU] >> (text[pos + 1U] & 0x3FU)) & 1U) != 0U) {
+        if (pos == start) {
+          pos += 3U;
+        }
+        break;
+      }
+      pos += 3U;
       continue;
     }
     size_t rem = text_len - pos;

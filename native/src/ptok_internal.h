@@ -374,6 +374,14 @@ struct ptok_vocab {
 #define PTOK_BT_UTF8_TABLES 1
 #endif
 #endif
+/* Pieces up to `PTOK_BT_STACK_BYTES` bytes keep the encoder's stack on the C stack. */
+#ifndef PTOK_BT_STACK_BYTES
+#ifdef PTOK_CBMC
+#define PTOK_BT_STACK_BYTES 4
+#else
+#define PTOK_BT_STACK_BYTES 256
+#endif
+#endif
 #ifndef PTOK_BT_EDGE_INIT_CAP
 #ifdef PTOK_CBMC
 #define PTOK_BT_EDGE_INIT_CAP 16U

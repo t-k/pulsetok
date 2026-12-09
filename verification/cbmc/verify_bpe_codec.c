@@ -24,7 +24,27 @@
 #ifndef PTOK_CBMC_NO_UNIGRAM
 #include "ptok_unigram.c"
 #endif
+/* Harness 25 fails the PTOK_CBMC_FAIL_ALLOC_AT-th allocation made by ptok_bpe.c (counting from 1). */
+#ifdef PTOK_CBMC_FAIL_ALLOC_AT
+#include <stdlib.h>
+static unsigned cbmc_alloc_count;
+static void *cbmc_malloc(size_t n) { return (++cbmc_alloc_count == PTOK_CBMC_FAIL_ALLOC_AT) ? NULL : malloc(n); }
+static void *cbmc_calloc(size_t c, size_t n) {
+  return (++cbmc_alloc_count == PTOK_CBMC_FAIL_ALLOC_AT) ? NULL : calloc(c, n);
+}
+static void *cbmc_realloc(void *p, size_t n) {
+  return (++cbmc_alloc_count == PTOK_CBMC_FAIL_ALLOC_AT) ? NULL : realloc(p, n);
+}
+#define malloc(n) cbmc_malloc(n)
+#define calloc(c, n) cbmc_calloc(c, n)
+#define realloc(p, n) cbmc_realloc(p, n)
+#endif
 #include "ptok_bpe.c"
+#ifdef PTOK_CBMC_FAIL_ALLOC_AT
+#undef malloc
+#undef calloc
+#undef realloc
+#endif
 
 uint8_t nondet_u8(void);
 uint32_t nondet_u32(void);
@@ -1019,4 +1039,167 @@ void proof_wordpiece_and_bert_pretok_roundtrip(void) {
   assert(n_toks == 2U && toks[0] == 1U && toks[1] == 3U);
   assert(ptok_decode_text(&v, toks, n_toks, dec, sizeof(dec), &dec_len) == PTOK_OK);
   assert(dec_len == 2U && dec[0] == 'a' && dec[1] == '.');
+}
+
+/* Harnesses 22..23: Backtracking BPE on the rank-inversion fixture of harness 19 (`"bc"` ranks below `"ab"`, and
+   `"aca"` never encodes to itself). The tables are built in the harness, so every allocation may fail; then
+   the sentinel is published once and the encoder declines every piece. */
+static const uint32_t k_bt_byte_rank[256] = {
+  ['a'] = 0U,
+  ['b'] = 1U,
+  ['c'] = 2U,
+};
+static const uint8_t k_bt_blob[10] = {'a', 'b', 'c', 'b', 'c', 'a', 'b', 'a', 'c', 'a'};
+static const ptok_id_entry_t k_bt_ids[6] = {
+  {0U, 1U}, {1U, 1U}, {2U, 1U},
+  {3U, 2U}, {5U, 2U}, {7U, 3U}
+};
+
+static void init_bt_fixture(ptok_vocab_t *v, ptok_hash_slot_t *hslots) {
+  for (uint32_t k = 0U; k < 8U; k++) {
+    hslots[k].rank = PTOK_RANK_NONE;
+    hslots[k].hash32 = 0U;
+    hslots[k].off = 0U;
+    hslots[k].len = 0U;
+  }
+  insert_fixture_mergeable(hslots, k_bt_blob, 0U, 1U, 0U);
+  insert_fixture_mergeable(hslots, k_bt_blob, 1U, 1U, 1U);
+  insert_fixture_mergeable(hslots, k_bt_blob, 2U, 1U, 2U);
+  insert_fixture_mergeable(hslots, k_bt_blob, 3U, 2U, 3U);
+  insert_fixture_mergeable(hslots, k_bt_blob, 5U, 2U, 4U);
+  insert_fixture_mergeable(hslots, k_bt_blob, 7U, 3U, 5U);
+  memset(v, 0, sizeof(*v));
+  v->profile = PTOK_PROFILE_CL100K;
+  v->model_kind = PTOK_MODEL_BPE_BYTES;
+  v->is_byte_level = true;
+  v->n_mergeable = 6U;
+  v->max_token_id = 5U;
+  v->max_token_bytes = 3U;
+  v->hash_cap = 8U;
+  v->hash_mask = 7U;
+  v->byte_to_rank = k_bt_byte_rank;
+  v->hash_slots = hslots;
+  v->id_table = k_bt_ids;
+  v->blob = k_bt_blob;
+  v->blob_len = 10U;
+}
+
+/* Harness 22: the canonical splits and prefix chain, and pair validity for every pair of usable tokens against
+   the reference merge of their concatenated bytes. */
+void proof_bt_tables_and_pairs(void) {
+  ptok_hash_slot_t hslots[8];
+  ptok_vocab_t v;
+  init_bt_fixture(&v, hslots);
+  const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(&v);
+  if (bt == NULL) {
+    assert(v.lazy_bt_tables == PTOK_BT_UNAVAILABLE);
+    assert(ptok_vocab_get_bt_tables(&v) == NULL);
+    return;
+  }
+  assert(ptok_vocab_get_bt_tables(&v) == bt);
+  assert(bt->split_left[3] == 1U && bt->split_right[3] == 2U); /* "bc" = b + c */
+  assert(bt->split_left[4] == 0U && bt->split_right[4] == 1U); /* "ab" = a + b */
+  assert(bt->split_left[5] == 5U && bt->split_right[5] == 5U); /* "aca" is not usable */
+  assert(bt->next_prefix[4] == 0U && bt->next_prefix[3] == 1U);
+  assert(bt->next_prefix[0] == PTOK_RANK_NONE);
+
+  uint32_t l = nondet_u32(), r = nondet_u32();
+  __CPROVER_assume(l <= 4U && r <= 4U);
+  uint8_t cat[4];
+  size_t ll = k_bt_ids[l].len, rl = k_bt_ids[r].len;
+  memcpy(cat, k_bt_blob + k_bt_ids[l].off, ll);
+  memcpy(cat + ll, k_bt_blob + k_bt_ids[r].off, rl);
+  uint32_t pair_ref[4];
+  size_t pn = 0U;
+  assert(bpe_merge_small_stack(&v, cat, ll + rl, pair_ref, 4U, &pn) == PTOK_OK);
+  bool want_valid = (pn == 2U && pair_ref[0] == l && pair_ref[1] == r);
+  assert(ptok_bt_valid_pair(bt, l, r) == want_valid);
+  ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
+}
+
+/* Harness 23: the encoder on every 1..2-byte piece over {a, b, c} with every output capacity 0..2 against the
+   reference merge: same count, same tokens when they fit, nothing written otherwise. */
+void proof_bt_encode_equiv(void) {
+  ptok_hash_slot_t hslots[8];
+  ptok_vocab_t v;
+  init_bt_fixture(&v, hslots);
+  uint8_t sym[2] = {nondet_u8(), nondet_u8()};
+  __CPROVER_assume((sym[0] == 'a' || sym[0] == 'b' || sym[0] == 'c') &&
+                   (sym[1] == 'a' || sym[1] == 'b' || sym[1] == 'c'));
+  size_t len = nondet_size();
+  __CPROVER_assume(len >= 1U && len <= 2U);
+  size_t cap = nondet_size();
+  __CPROVER_assume(cap <= 2U);
+  uint32_t out[2] = {0xEEU, 0xEEU};
+  size_t pos = 0U;
+  bool used = false;
+  assert(ptok_bt_encode_piece(&v, NULL, sym, len, out, cap, &pos, &used) == PTOK_OK);
+  if (v.lazy_bt_tables == PTOK_BT_UNAVAILABLE) {
+    assert(!used && pos == 0U && out[0] == 0xEEU);
+    return;
+  }
+  uint32_t ref[2];
+  size_t rn = 0U;
+  assert(bpe_merge_small_stack(&v, sym, len, ref, 2U, &rn) == PTOK_OK);
+  assert(used && pos == rn);
+  if (rn <= cap) {
+    for (size_t i = 0U; i < rn; i++) {
+      assert(out[i] == ref[i]);
+    }
+  } else {
+    assert(out[0] == 0xEEU && out[1] == 0xEEU);
+  }
+  ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
+}
+
+/* Harness 24: every 3-byte piece over {a, b, c}, concretely, against the reference merge. "abc" backtracks:
+   "ab" + "c" is invalid ("bc" ranks below "ab"), so the encoder backs up to "a" + "bc". */
+void proof_bt_encode_all3(void) {
+  ptok_hash_slot_t hslots[8];
+  ptok_vocab_t v;
+  init_bt_fixture(&v, hslots);
+  static const uint8_t k_abc[3] = {'a', 'b', 'c'};
+  for (uint32_t n = 0U; n < 27U; n++) {
+    uint8_t piece[3] = {k_abc[n / 9U], k_abc[(n / 3U) % 3U], k_abc[n % 3U]};
+    uint32_t out[3], ref[3];
+    size_t pos = 0U, rn = 0U;
+    bool used = false;
+    assert(ptok_bt_encode_piece(&v, NULL, piece, 3U, out, 3U, &pos, &used) == PTOK_OK);
+    if (v.lazy_bt_tables == PTOK_BT_UNAVAILABLE) {
+      assert(!used && pos == 0U);
+      return;
+    }
+    assert(bpe_merge_small_stack(&v, piece, 3U, ref, 3U, &rn) == PTOK_OK);
+    assert(used && pos == rn);
+    for (size_t i = 0U; i < rn; i++) {
+      assert(out[i] == ref[i]);
+    }
+    if (n == 5U) { /* "abc" */
+      assert(rn == 2U && out[0] == 0U && out[1] == 3U);
+    }
+  }
+  ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
+}
+
+/* Harness 25: the k-th allocation of the table build fails (run once per k, `-DPTOK_CBMC_FAIL_ALLOC_AT=k`). The
+   build then frees what it allocated (no leak, checked by `--memory-leak-check`), publishes the sentinel once,
+   and is never retried; past the last allocation the tables are complete. */
+void proof_bt_build_oom(void) {
+  ptok_hash_slot_t hslots[8];
+  ptok_vocab_t v;
+  init_bt_fixture(&v, hslots);
+  const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(&v);
+#ifdef PTOK_CBMC_FAIL_ALLOC_AT
+  /* The build fails exactly when it reached the failing allocation. */
+  assert((cbmc_alloc_count >= PTOK_CBMC_FAIL_ALLOC_AT) == (bt == NULL));
+#endif
+  if (bt == NULL) {
+    assert(v.lazy_bt_tables == PTOK_BT_UNAVAILABLE);
+    assert(ptok_vocab_get_bt_tables(&v) == NULL);
+    return;
+  }
+  assert(ptok_vocab_get_bt_tables(&v) == bt);
+  assert(bt->n_nodes == 6U); /* root, a, b, c, ab, bc */
+  assert(bt->split_left[3] == 1U && bt->split_right[3] == 2U);
+  ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
 }

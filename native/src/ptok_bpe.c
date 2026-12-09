@@ -1429,7 +1429,13 @@ void ptok_bt_tables_free(ptok_bt_tables_t *bt) {
 }
 
 static inline uint32_t bt_mix32(uint64_t k) {
+#ifdef PTOK_CBMC
+  /* Any function of the key places entries correctly (the build and the lookups share it); CBMC gets one without
+     a 64-bit multiplier, which made the encoder harness intractable. */
+  return (uint32_t)(k ^ (k >> 32U) ^ (k >> 8U));
+#else
   return (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> 32U);
+#endif
 }
 
 static uint32_t bt_canon_get(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
@@ -1984,7 +1990,7 @@ ptok_status_t ptok_bt_encode_piece(
   }
 
   /* `stack` holds the chosen tokens; `dead[p]` marks a position from which the rest cannot be encoded. */
-  enum { BT_STACK_BYTES = 256 };
+  enum { BT_STACK_BYTES = PTOK_BT_STACK_BYTES };
   uint32_t stack_buf[BT_STACK_BYTES];
   uint8_t dead_buf[BT_STACK_BYTES];
   uint32_t *stack = stack_buf;
@@ -2058,7 +2064,11 @@ ptok_status_t ptok_bt_encode_piece(
       st = PTOK_ERR_BUFFER_TOO_SMALL;
     } else {
       if (next_wp <= out_cap && out_tokens != NULL) {
-        memcpy(out_tokens + wp, stack, depth * sizeof(uint32_t));
+        /* A loop rather than memcpy: CBMC 6.11's memcpy model dropped this symbolic-length copy into a uint32_t
+           array (the harness saw the buffer unchanged); clang emits memcpy for the loop anyway. */
+        for (size_t i = 0U; i < depth; i++) {
+          out_tokens[wp + i] = stack[i];
+        }
       }
       *io_pos = next_wp;
       *out_used = true;

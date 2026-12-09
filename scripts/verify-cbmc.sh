@@ -108,6 +108,8 @@ run_one_harness() {
   use_heavy_solver=$3
   extra_cpp=$4
   cbmc_args=$5
+  # Runs of one harness under different -D flags need their own name for the cache and the log.
+  label=${6:-$fn}
 
   solver_flags=""
   eff_solver="builtin-minisat2"
@@ -129,12 +131,12 @@ run_one_harness() {
     } | sha256_stdin
   )
   short_dig=$(printf '%.12s' "$digest")
-  stamp="${CACHE_DIR}/${fn}_${digest}.ok"
-  logf="${SCRATCH}/${idx}_${fn}.log"
-  rcf="${SCRATCH}/${idx}_${fn}.rc"
+  stamp="${CACHE_DIR}/${label}_${digest}.ok"
+  logf="${SCRATCH}/${idx}_${label}.log"
+  rcf="${SCRATCH}/${idx}_${label}.rc"
 
   if [ "$no_cache" = "0" ] && [ -f "$stamp" ]; then
-    printf '[cbmc %02d] %-48s CACHED (%s)\n' "$idx" "$fn" "$short_dig" >"$logf"
+    printf '[cbmc %02d] %-48s CACHED (%s)\n' "$idx" "$label" "$short_dig" >"$logf"
     echo 0 >"$rcf"
     return 0
   fi
@@ -146,15 +148,15 @@ run_one_harness() {
     t1=$(date +%s)
     dt=$((t1 - t0))
     summary=$(grep -E '^\*\* [0-9]+ of [0-9]+ failed' "${logf}.raw" | tail -n 1 || true)
-    rm -f "${CACHE_DIR}/${fn}_"*.ok
+    rm -f "${CACHE_DIR}/${label}_"*.ok
     printf '%s\n' "$summary" >"$stamp"
-    printf '[cbmc %02d] %-48s OK (%ss, %s) %s\n' "$idx" "$fn" "$dt" "$eff_solver" "$summary" >"$logf"
+    printf '[cbmc %02d] %-48s OK (%ss, %s) %s\n' "$idx" "$label" "$dt" "$eff_solver" "$summary" >"$logf"
     rm -f "${logf}.raw"
     echo 0 >"$rcf"
   else
     rc=$?
     {
-      printf '[cbmc %02d] %-48s FAILED (exit=%d)\n' "$idx" "$fn" "$rc"
+      printf '[cbmc %02d] %-48s FAILED (exit=%d)\n' "$idx" "$label" "$rc"
       cat "${logf}.raw"
     } >"$logf"
     rm -f "${logf}.raw"
@@ -181,11 +183,12 @@ schedule_harness() {
   heavy=$2
   extra_cpp=$3
   cbmc_args=$4
+  label=${5:-$fn}
   HARNESS_COUNT=$((HARNESS_COUNT + 1))
   while [ "$ACTIVE" -ge "$JOBS" ]; do
     wait_oldest_pid
   done
-  run_one_harness "$HARNESS_COUNT" "$fn" "$heavy" "$extra_cpp" "$cbmc_args" &
+  run_one_harness "$HARNESS_COUNT" "$fn" "$heavy" "$extra_cpp" "$cbmc_args" "$label" &
   PIDS="${PIDS:+$PIDS }$!"
   ACTIVE=$((ACTIVE + 1))
 }
@@ -268,6 +271,22 @@ schedule_harness "proof_bpe_linear_backtrack_concrete3" 0 \
 schedule_harness "proof_wordpiece_and_bert_pretok_roundtrip" 0 \
   "-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_ONLY_NON_BPE_BYTES=1" \
   "--unwindset proof_wordpiece_and_bert_pretok_roundtrip.0:9,insert_fixture_mergeable.0:2,hash_table_lookup_slot_prehashed.0:4,ptok_hash_bytes32.0:6,slice_eq_fast.0:6,pretok_bert.0:4,pretok_bert.1:4,encode_pretok_loop.0:4,encode_pretok_loop.1:4,ptok_wordpiece_encode_piece.0:4,ptok_wordpiece_encode_piece.1:3,ptok_wordpiece_encode_piece.2:3,ptok_wordpiece_encode_piece.3:3,ptok_wordpiece_encode_piece.4:3,ptok_wordpiece_encode_piece.5:3,ptok_decode_text.0:3,ptok_decode_text.1:6,ptok_decode_text.2:4,ptok_decode_text.3:6,ptok_decode_text.4:7,ptok_decode_text.5:3,apply_wp_cleanup_in_place.0:7,apply_wp_cleanup_in_place.1:7,apply_wp_cleanup_in_place.2:7,apply_wp_cleanup_in_place.3:7 --unwind 3"
+
+# 22..25: Backtracking BPE: tables and pair validity, the encoder (1..2 bytes symbolic, all 3-byte pieces), and
+# a failed allocation at each point of the table build (10 allocations; k = 11 builds completely). Allocation
+# failure everywhere makes the whole build symbolic and out of reach, so 22..24 turn it off and 25 fails one
+# allocation per run.
+UW_BT="bt_build_tables.0:257,bt_build_tables.3:17,bt_build_tables.1:7,bt_build_tables.5:7,bt_build_tables.8:7,bt_build_tables.10:7,init_bt_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_bt_valid_pair.0:4,bt_canon_get.0:4,bt_edge_get.0:5,bt_edge_get.1:5"
+schedule_harness "proof_bt_tables_and_pairs" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
+  "--no-malloc-may-fail --unwindset $UW_BT --unwind 5"
+schedule_harness "proof_bt_encode_equiv" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
+  "--no-malloc-may-fail --unwindset $UW_BT,ptok_bt_encode_piece.0:4,ptok_bt_encode_piece.1:6,ptok_bt_encode_piece.2:3,ptok_bt_longest_prefix.0:3 --unwind 5"
+schedule_harness "proof_bt_encode_all3" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
+  "--no-malloc-may-fail --unwindset $UW_BT,ptok_bt_encode_piece.0:4,ptok_bt_encode_piece.1:8,ptok_bt_encode_piece.2:4,ptok_bt_longest_prefix.0:4,proof_bt_encode_all3.0:28,proof_bt_encode_all3.1:28 --unwind 5"
+for k in 1 2 3 4 5 6 7 8 9 10 11; do
+  schedule_harness "proof_bt_build_oom" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U -DPTOK_CBMC_FAIL_ALLOC_AT=$k" \
+    "--no-malloc-may-fail --unwindset $UW_BT --unwind 5" "proof_bt_build_oom_fail$k"
+done
 
 while [ "$ACTIVE" -gt 0 ]; do
   wait_oldest_pid

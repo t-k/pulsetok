@@ -3172,6 +3172,66 @@ static void test_bert_chunk_split_every_3_byte_sequence(void) {
   ptok_vocab_free(v);
 }
 
+/* The WordPiece table by code point: for each BMP character, as the start of a word and after the "##" prefix,
+   the token that is exactly that character (or none), and whether a longer entry starts with it. Both are
+   recomputed here from the vocabulary: the token by the hash lookup the matcher would make, the flag by scanning
+   every entry. */
+static void test_bert_wordpiece_char_table(void) {
+  const char *json = BERT_EQ_JSON(BERT_NORM("true", "true", "null", "true"));
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, strlen(json), &v) == PTOK_OK);
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  uint32_t out[8];
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, 8U) == 1U);
+  assert(enc->bert_wp_cp == NULL); /* built on the first word with a non-ASCII byte */
+  const uint8_t ka[3] = {0xE3U, 0x81U, 0x8BU};
+  assert(bert_encode_str(enc, ka, 3U, out, 8U) == 1U && out[0] == 46U);
+  assert(enc->bert_wp_cp != NULL);
+  size_t n_single = 0U, n_longer = 0U;
+  for (uint32_t cp = 0U; cp < 0x10000U; cp++) {
+    if (cp >= 0xD800U && cp <= 0xDFFFU) {
+      continue;
+    }
+    uint8_t key[2 + 3] = {'#', '#'};
+    size_t clen = cp < 0x80U ? 1U : cp < 0x800U ? 2U : 3U;
+    uint8_t *c = key + 2;
+    if (clen == 1U) {
+      c[0] = (uint8_t)cp;
+    } else if (clen == 2U) {
+      c[0] = (uint8_t)(0xC0U | (cp >> 6U));
+      c[1] = (uint8_t)(0x80U | (cp & 0x3FU));
+    } else {
+      c[0] = (uint8_t)(0xE0U | (cp >> 12U));
+      c[1] = (uint8_t)(0x80U | ((cp >> 6U) & 0x3FU));
+      c[2] = (uint8_t)(0x80U | (cp & 0x3FU));
+    }
+    for (int cont = 0; cont < 2; cont++) {
+      const uint8_t *k = cont ? key : c;
+      size_t klen = cont ? clen + 2U : clen;
+      uint32_t single = ptok_vocab_lookup_surface_prehashed(v, k, klen, ptok_hash_bytes32(k, klen));
+      bool longer = false;
+      for (uint32_t i = 0U; i < v->hash_cap; i++) {
+        const ptok_hash_slot_t *slot = &v->hash_slots[i];
+        if (slot->rank != PTOK_RANK_NONE && (size_t)slot->len > klen && memcmp(v->blob + slot->off, k, klen) == 0) {
+          longer = true;
+        }
+      }
+      uint32_t want = (longer ? PTOK_BERT_WP_LONGER : 0U) | (single == PTOK_RANK_NONE ? 0U : single + 1U);
+      uint32_t got = cont ? enc->bert_wp_cp->cont[cp] : enc->bert_wp_cp->init[cp];
+      assert(got == want);
+      n_single += single != PTOK_RANK_NONE ? 1U : 0U;
+      n_longer += longer ? 1U : 0U;
+    }
+  }
+  /* The fixture has single characters in both forms, and longer entries after "ka" and "omega". */
+  assert(n_single >= 30U && n_longer >= 5U);
+  assert((enc->bert_wp_cp->init[0x304BU] & PTOK_BERT_WP_LONGER) != 0U && (enc->bert_wp_cp->init[0x304BU] & ~PTOK_BERT_WP_LONGER) == 47U);
+  assert(enc->bert_wp_cp->init[0x306AU] == 51U && enc->bert_wp_cp->cont[0x306AU] == 50U);
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
 /* An ideograph is a chunk of one token, kept in a table by code point. The checks look at the table: an entry
    is written on first use, read back afterwards (a marker planted in it comes out), and ignored after a cache
    clear, including the one that wraps the generation counter around. */
@@ -3679,6 +3739,7 @@ int main(void) {
   test_bert_chunked_path_matches_general_path();
   test_bert_chunk_split_every_3_byte_sequence();
   test_bert_ideograph_table();
+  test_bert_wordpiece_char_table();
   test_bert_chunk_cache_tiers_and_reuse();
   test_prefix_rules_after_special_tokens();
   test_prefix_rules_around_added_tokens();

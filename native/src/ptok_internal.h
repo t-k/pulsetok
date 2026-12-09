@@ -545,6 +545,15 @@ typedef struct ptok_bert_wp_tables {
   uint8_t max2_cont[65536];
 } ptok_bert_wp_tables_t;
 
+/* WordPiece by BMP code point, at the start of a word (`init`) and after the continuation prefix (`cont`): the
+   entry that is exactly the character, plus one (0 if none), with `PTOK_BERT_WP_LONGER` set when a longer entry
+   starts with the character. Without that bit the greedy match at the character is decided by the entry. */
+#define PTOK_BERT_WP_LONGER 0x80000000U
+typedef struct ptok_bert_wp_cp {
+  uint32_t init[65536];
+  uint32_t cont[65536];
+} ptok_bert_wp_cp_t;
+
 /* Per-code-point result of the BERT normalizer for U+0000..U+FFFF, filled in on first use.
    `kind` is one of `PTOK_BERT_CP_*`; `bytes`/`len` hold the normalized UTF-8 of a WORD or PUNCT
    code point (at most 4 bytes). Kept out of the encoder struct, which some paths place on the stack. */
@@ -677,6 +686,7 @@ struct ptok_encoder {
   uint8_t bert_chunk_mode; /* 0 = off, 1 = split at ASCII boundaries, 2 = also at CJK ideographs */
   bool bert_lowercase;
   ptok_bert_wp_tables_t *bert_wp; /* built on the first cache miss */
+  ptok_bert_wp_cp_t *bert_wp_cp; /* built on the first word with a non-ASCII byte */
   ptok_bert_cp_memo_t *bert_cp; /* built on the first non-ASCII chunk miss */
   ptok_bert_ideo_slot_t *bert_ideo; /* `PTOK_BERT_IDEO_SLOTS` entries, allocated on the first ideograph */
   int64_t owner_pid;

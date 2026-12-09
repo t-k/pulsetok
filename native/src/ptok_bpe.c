@@ -293,6 +293,75 @@ static ptok_bert_wp_tables_t *bert_build_wordpiece_tables(const ptok_vocab_t *vo
   return tab;
 }
 
+/* The code point when `bytes` is the shortest UTF-8 form of one BMP scalar value, else `PTOK_RANK_NONE`. */
+static inline uint32_t bert_bmp_char(const uint8_t *bytes, size_t len) {
+  if (len == 1U && bytes[0] < 0x80U) {
+    return bytes[0];
+  }
+  if (len == 2U && bytes[0] >= 0xC2U && bytes[0] <= 0xDFU && (bytes[1] & 0xC0U) == 0x80U) {
+    return (((uint32_t)bytes[0] & 0x1FU) << 6U) | ((uint32_t)bytes[1] & 0x3FU);
+  }
+  if (len == 3U && (bytes[0] & 0xF0U) == 0xE0U && (bytes[1] & 0xC0U) == 0x80U && (bytes[2] & 0xC0U) == 0x80U) {
+    uint32_t cp = (((uint32_t)bytes[0] & 0x0FU) << 12U) | (((uint32_t)bytes[1] & 0x3FU) << 6U) |
+                  ((uint32_t)bytes[2] & 0x3FU);
+    if (cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU)) {
+      return cp;
+    }
+  }
+  return PTOK_RANK_NONE;
+}
+
+/* Record one vocabulary entry `s` (the part after the continuation prefix for `cont`) in the table by code point. */
+static void bert_wp_cp_add(const ptok_vocab_t *vocab, uint32_t *tab, const uint8_t *s, size_t len,
+                           const uint8_t *full, size_t full_len) {
+  size_t first = 1U;
+  while (first < len && (s[first] & 0xC0U) == 0x80U) {
+    first++;
+  }
+  uint32_t cp = bert_bmp_char(s, first > 3U ? 4U : first);
+  if (cp == PTOK_RANK_NONE) {
+    return;
+  }
+  if (first < len) {
+    tab[cp] |= PTOK_BERT_WP_LONGER;
+    return;
+  }
+  /* The entry is the character itself: take the token the hash lookup gives, as the matcher would. */
+  uint32_t id = ptok_vocab_lookup_surface_prehashed(vocab, full, full_len, ptok_hash_bytes32(full, full_len));
+  if (id != PTOK_RANK_NONE) {
+    tab[cp] = (tab[cp] & PTOK_BERT_WP_LONGER) | (id + 1U);
+  }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#endif
+static ptok_bert_wp_cp_t *bert_build_wp_cp(const ptok_vocab_t *vocab) {
+  if (vocab->max_token_id >= PTOK_BERT_WP_LONGER - 1U) {
+    return NULL;
+  }
+  ptok_bert_wp_cp_t *tab = (ptok_bert_wp_cp_t *)calloc(1U, sizeof(*tab));
+  if (tab == NULL) {
+    return NULL;
+  }
+  size_t pfx_len = (size_t)vocab->cont_prefix_len;
+  for (uint32_t i = 0U; vocab->hash_slots != NULL && i < vocab->hash_cap; i++) {
+    const ptok_hash_slot_t *slot = &vocab->hash_slots[i];
+    if (slot->rank == PTOK_RANK_NONE || slot->len == 0U) {
+      continue;
+    }
+    const uint8_t *tok = vocab->blob + slot->off;
+    size_t len = (size_t)slot->len;
+    bert_wp_cp_add(vocab, tab->init, tok, len, tok, len);
+    if (pfx_len == 0U) {
+      bert_wp_cp_add(vocab, tab->cont, tok, len, tok, len);
+    } else if (len > pfx_len && memcmp(tok, vocab->cont_prefix, pfx_len) == 0) {
+      bert_wp_cp_add(vocab, tab->cont, tok + pfx_len, len - pfx_len, tok, len);
+    }
+  }
+  return tab;
+}
+
 static bool bert_normalizer_lowercases(const ptok_vocab_t *vocab) {
   for (size_t s = 0U; s < PTOK_MAX_NORM_STEPS && vocab->norm_steps[s] != PTOK_NORM_OP_NONE; s++) {
     if (vocab->norm_steps[s] == PTOK_NORM_OP_LOWERCASE) {
@@ -461,6 +530,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
   free(enc->bert_wide_cache);
   free(enc->bert_ideo);
   free(enc->bert_wp);
+  free(enc->bert_wp_cp);
   free(enc->bert_cp);
 #endif
   for (size_t s = 0U; s < PTOK_LARGE_CACHE_SLOTS; s++) {
@@ -3699,6 +3769,10 @@ static ptok_status_t bert_wordpiece_utf8_word(
     }
   }
   const ptok_bert_wp_tables_t *tab = enc->bert_wp;
+  if (enc->bert_wp_cp == NULL) {
+    enc->bert_wp_cp = bert_build_wp_cp(vocab); /* stays NULL if it cannot be built: every position probes */
+  }
+  const ptok_bert_wp_cp_t *by_cp = enc->bert_wp_cp;
   uint32_t sub_toks[BERT_FUSED_MAX_CHUNK * 4U];
   uint8_t key[PTOK_MAX_AFFIX_BYTES + BERT_FUSED_MAX_CHUNK * 4U];
   memcpy(key, vocab->cont_prefix, pfx_len);
@@ -3710,6 +3784,21 @@ static ptok_status_t bert_wordpiece_utf8_word(
     size_t first_len = 1U;
     while (first_len < rem && (word[cur + first_len] & 0xC0U) == 0x80U) {
       first_len++;
+    }
+    if (by_cp != NULL && word[cur] >= 0x80U) {
+      /* ASCII characters keep the probing below, which their small tables make cheap. No longer entry starts
+         with this character: the greedy match here is the entry that is the character,
+         and without one no entry matches here, so the word is unknown. */
+      uint32_t cp = bert_bmp_char(word + cur, first_len > 3U ? 4U : first_len);
+      uint32_t e = cp == PTOK_RANK_NONE ? PTOK_BERT_WP_LONGER : (cur > 0U ? by_cp->cont[cp] : by_cp->init[cp]);
+      if ((e & PTOK_BERT_WP_LONGER) == 0U) {
+        if (e == 0U) {
+          return bert_emit_tokens(&unk, 1U, out_tokens, out_cap, io_pos);
+        }
+        sub_toks[n_sub++] = e - 1U;
+        cur += first_len;
+        continue;
+      }
     }
     size_t max_len = rem;
     if (rem >= 2U) {

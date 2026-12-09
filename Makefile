@@ -41,7 +41,7 @@ build/test_main: $(LIB_SRCS) $(LIB_HEADERS) test/test_main.c
 
 build/ptok_cli: $(LIB_SRCS) $(LIB_HEADERS) tools/ptok_cli.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) $(LIB_SRCS) tools/ptok_cli.c $(LDFLAGS_PLAT) -o build/ptok_cli
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DPTOK_CLI_BT_CHECK $(LIB_SRCS) tools/ptok_cli.c $(LDFLAGS_PLAT) -o build/ptok_cli
 
 $(SHLIB_TARGET): $(LIB_SRCS) $(LIB_HEADERS)
 	@mkdir -p build

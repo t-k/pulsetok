@@ -135,6 +135,7 @@ def verify_release_trees(version: str, pypi_dir: pathlib.Path, github_dir: pathl
         "native/include/pulsetok.h",
         "tools/pulsetok_pyext.c",
         "tools/ptok_cli.c",
+        "tools/bt_flags_check.h",
         "test/test_main.c",
     ):
         _require_nonempty(sdist_members, sdist_prefix + req, sdist_name)
@@ -292,6 +293,7 @@ def _run_self_test() -> None:
                     "native/include/pulsetok.h",
                     "tools/pulsetok_pyext.c",
                     "tools/ptok_cli.c",
+                    "tools/bt_flags_check.h",
                     "test/test_main.c",
                 )
             ],

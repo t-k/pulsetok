@@ -3,8 +3,13 @@
 #endif
 
 #include "pulsetok.h"
+/* bt-check reads the encoder's internal tables, so it is compiled only where the internal headers are on the
+   include path (the Makefile and CMake builds define PTOK_CLI_BT_CHECK). The CLI built against the
+   amalgamation, which has the public header only, leaves it out. */
+#ifdef PTOK_CLI_BT_CHECK
 #include "ptok_internal.h"
 #include "bt_flags_check.h"
+#endif
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -308,6 +313,7 @@ static int cmd_bench(const char *ptok_path, const char *corpus_path, int iters) 
   return 0;
 }
 
+#ifdef PTOK_CLI_BT_CHECK
 /* bt-check: checks the backtracking encoder's tables for a byte-level BPE vocabulary against independent
    characterizations, and the encoder itself against the reference merge on arbitrary byte windows of a
    corpus. Exits 0 when every check passes. */
@@ -584,6 +590,7 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
   ptok_vocab_free(v);
   return (failures == 0UL && n_bt_used > 0UL && n_valid > 0UL && n_valid < n_pairs) ? 0 : 1;
 }
+#endif /* PTOK_CLI_BT_CHECK */
 
 int main(int argc, char **argv) {
   if (argc == 5 && strcmp(argv[1], "compile") == 0) {
@@ -598,16 +605,20 @@ int main(int argc, char **argv) {
   if (argc == 5 && strcmp(argv[1], "bench") == 0) {
     return cmd_bench(argv[2], argv[3], atoi(argv[4]));
   }
+#ifdef PTOK_CLI_BT_CHECK
   if (argc == 5 && strcmp(argv[1], "bt-check") == 0) {
     return cmd_bt_check(argv[2], argv[3], (unsigned)strtoul(argv[4], NULL, 10));
   }
+#endif
   fprintf(stderr,
           "Usage:\n"
           "  %s compile <preset> <in.tiktoken> <out.ptok>\n"
           "  %s compile-hf <in.tokenizer.json> <out.ptok>\n"
           "  %s diff-batch <vocab.ptok>\n"
-          "  %s bench <vocab.ptok> <corpus_file> <iters>\n"
-          "  %s bt-check <vocab.ptok> <corpus_file> <seed>\n",
-          argv[0], argv[0], argv[0], argv[0], argv[0]);
+          "  %s bench <vocab.ptok> <corpus_file> <iters>\n",
+          argv[0], argv[0], argv[0], argv[0]);
+#ifdef PTOK_CLI_BT_CHECK
+  fprintf(stderr, "  %s bt-check <vocab.ptok> <corpus_file> <seed>\n", argv[0]);
+#endif
   return 1;
 }

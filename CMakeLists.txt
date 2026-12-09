@@ -89,6 +89,9 @@ if(PULSETOK_BUILD_CLI)
     C_STANDARD_REQUIRED ON
     C_EXTENSIONS OFF
   )
+  # The bt-check command reads the encoder's internal tables.
+  target_include_directories(ptok_cli PRIVATE ${PULSETOK_INCLUDE_DIRS})
+  target_compile_definitions(ptok_cli PRIVATE PTOK_CLI_BT_CHECK)
   target_link_libraries(ptok_cli PRIVATE pulsetok_static)
 endif()
 

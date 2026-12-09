@@ -174,6 +174,20 @@ bool ptok_metaspace_expanded_len(
 #include "ptok_ucat_table.h"
 #include <string.h>
 
+/* The category predicates of `ptok_utf8_ucat.c`, inlined here (they are in another translation unit, so
+   each character paid two calls). Same definitions; CBMC builds keep calling the verified ones. */
+#ifdef PTOK_CBMC
+#define pretok_is_letter(cat) ptok_ucat_is_letter(cat)
+#define pretok_is_word_o200k(cat) ptok_ucat_is_word_o200k(cat)
+#define pretok_is_ws(cat) ptok_ucat_is_ws(cat)
+#define pretok_is_non_ws_l_n(cat) ptok_ucat_is_non_ws_l_n(cat)
+#else
+static inline bool pretok_is_letter(uint8_t cat) { return cat >= 1U && cat <= 3U; }
+static inline bool pretok_is_word_o200k(uint8_t cat) { return cat >= 1U && cat <= 4U; }
+static inline bool pretok_is_ws(uint8_t cat) { return cat == 6U || cat == 7U; }
+static inline bool pretok_is_non_ws_l_n(uint8_t cat) { return cat == 0U || cat == 4U; }
+#endif
+
 static inline uint8_t pretok_cat_step(
   const uint8_t *text, size_t len, size_t pos, uint32_t *cp, uint8_t *cat
 ) {
@@ -186,6 +200,28 @@ static inline uint8_t pretok_cat_step(
   return ptok_utf8_cat_step(text, len, pos, cp, cat);
 }
 
+
+/* `pretok_cat_step` for the loops that scan runs of letters, where kana and CJK are common: the 3-byte path
+   of `ptok_utf8_cat_step` (the same lead bytes and checks) is inlined here only, so that the other call
+   sites stay small. */
+static inline uint8_t pretok_cat_step_cjk(
+  const uint8_t *text, size_t len, size_t pos, uint32_t *cp, uint8_t *cat
+) {
+#ifndef PTOK_CBMC
+  uint8_t lead = text[pos];
+  if (len - pos >= 3U && ((lead >= 0xE1U && lead <= 0xECU) || lead >= 0xEEU) && lead <= 0xEFU) {
+    uint8_t b1 = text[pos + 1U];
+    uint8_t b2 = text[pos + 2U];
+    if (((b1 & 0xC0U) == 0x80U) && ((b2 & 0xC0U) == 0x80U)) {
+      uint32_t cp3 = (((uint32_t)lead & 0x0FU) << 12U) | (((uint32_t)b1 & 0x3FU) << 6U) | ((uint32_t)b2 & 0x3FU);
+      *cp = cp3;
+      *cat = ptok_ucat_stage2[((uint32_t)ptok_ucat_stage1[cp3 >> 8U] << 8U) | (cp3 & 0xFFU)];
+      return 3U;
+    }
+  }
+#endif
+  return pretok_cat_step(text, len, pos, cp, cat);
+}
 
 #if defined(PTOK_SIMD_BACKEND_NEON) && !defined(PTOK_CBMC)
 static inline size_t ascii_lower_run8(const uint8_t *text, uint64_t fold_mask) {
@@ -232,8 +268,8 @@ static inline size_t skip_letters_fast(const uint8_t *text, size_t len, size_t c
     } else {
       uint32_t cp = 0U;
       uint8_t cat = 0U;
-      uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-      if (st == 0U || !ptok_ucat_is_letter(cat)) {
+      uint8_t st = pretok_cat_step_cjk(text, len, cur, &cp, &cat);
+      if (st == 0U || !pretok_is_letter(cat)) {
         break;
       }
       cur += (size_t)st;
@@ -332,7 +368,7 @@ static inline size_t scan_ws_tail(
       uint32_t cp = 0U;
       uint8_t cat = 0U;
       uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-      if (st == 0U || !ptok_ucat_is_ws(cat)) {
+      if (st == 0U || !pretok_is_ws(cat)) {
         break;
       }
       prev_cp_pos = cur;
@@ -350,14 +386,14 @@ static size_t pretok_r50k(const uint8_t *text, size_t len, size_t pos, uint8_t s
   }
 
   bool lead_space = (st0 == 1U && text[pos] == 0x20U);
-  if (ptok_ucat_is_letter(cat0)) {
+  if (pretok_is_letter(cat0)) {
     return skip_letters_fast(text, len, pos + (size_t)st0) - pos;
   }
   if (lead_space && pos + 1U < len) {
     uint32_t cp1 = 0U;
     uint8_t cat1 = 0U;
     uint8_t st1 = pretok_cat_step(text, len, pos + 1U, &cp1, &cat1);
-    if (st1 > 0U && ptok_ucat_is_letter(cat1)) {
+    if (st1 > 0U && pretok_is_letter(cat1)) {
       return skip_letters_fast(text, len, pos + 1U + (size_t)st1) - pos;
     }
     if (st1 > 0U && cat1 == PTOK_UCAT_N) {
@@ -373,13 +409,13 @@ static size_t pretok_r50k(const uint8_t *text, size_t len, size_t pos, uint8_t s
       }
       return cur - pos;
     }
-    if (st1 > 0U && ptok_ucat_is_non_ws_l_n(cat1)) {
+    if (st1 > 0U && pretok_is_non_ws_l_n(cat1)) {
       size_t cur = pos + 1U + (size_t)st1;
       while (cur < len) {
         uint32_t cp = 0U;
         uint8_t cat = 0U;
         uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-        if (st == 0U || !ptok_ucat_is_non_ws_l_n(cat)) {
+        if (st == 0U || !pretok_is_non_ws_l_n(cat)) {
           break;
         }
         cur += (size_t)st;
@@ -402,13 +438,13 @@ static size_t pretok_r50k(const uint8_t *text, size_t len, size_t pos, uint8_t s
     return cur - pos;
   }
 
-  if (ptok_ucat_is_non_ws_l_n(cat0)) {
+  if (pretok_is_non_ws_l_n(cat0)) {
     size_t cur = pos + (size_t)st0;
     while (cur < len) {
       uint32_t cp = 0U;
       uint8_t cat = 0U;
       uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-      if (st == 0U || !ptok_ucat_is_non_ws_l_n(cat)) {
+      if (st == 0U || !pretok_is_non_ws_l_n(cat)) {
         break;
       }
       cur += (size_t)st;
@@ -446,7 +482,7 @@ static size_t pretok_cl100k_impl(
     return c_len;
   }
 
-  if (ptok_ucat_is_letter(cat0)) {
+  if (pretok_is_letter(cat0)) {
     return skip_letters_fast(text, len, pos + (size_t)st0) - pos;
   }
 
@@ -455,7 +491,7 @@ static size_t pretok_cl100k_impl(
     uint32_t cp1 = 0U;
     uint8_t cat1 = 0U;
     uint8_t st1 = pretok_cat_step(text, len, pos + (size_t)st0, &cp1, &cat1);
-    if (st1 > 0U && ptok_ucat_is_letter(cat1)) {
+    if (st1 > 0U && pretok_is_letter(cat1)) {
       return skip_letters_fast(text, len, pos + (size_t)st0 + (size_t)st1) - pos;
     }
   }
@@ -484,13 +520,13 @@ static size_t pretok_cl100k_impl(
     if (pstart == pos) {
       cat_p = cat0;
     }
-    if (st_p > 0U && ptok_ucat_is_non_ws_l_n(cat_p)) {
+    if (st_p > 0U && pretok_is_non_ws_l_n(cat_p)) {
       size_t cur = pstart + (size_t)st_p;
       while (cur < len) {
         uint32_t cp = 0U;
         uint8_t cat = 0U;
         uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-        if (st == 0U || !ptok_ucat_is_non_ws_l_n(cat)) {
+        if (st == 0U || !pretok_is_non_ws_l_n(cat)) {
           break;
         }
         cur += (size_t)st;
@@ -531,7 +567,7 @@ static size_t pretok_o200k(const uint8_t *text, size_t len, size_t pos, uint8_t 
   uint8_t w_st0 = st0;
   uint8_t w_cat0 = cat0;
 
-  if (ptok_ucat_is_word_o200k(cat0)) {
+  if (pretok_is_word_o200k(cat0)) {
     has_word = true;
   } else {
     bool is_crlf0 = (st0 == 1U && (text[pos] == 10U || text[pos] == 13U));
@@ -539,7 +575,7 @@ static size_t pretok_o200k(const uint8_t *text, size_t len, size_t pos, uint8_t 
       uint32_t cp1 = 0U;
       uint8_t cat1 = 0U;
       uint8_t st1 = pretok_cat_step(text, len, pos + (size_t)st0, &cp1, &cat1);
-      if (st1 > 0U && ptok_ucat_is_word_o200k(cat1)) {
+      if (st1 > 0U && pretok_is_word_o200k(cat1)) {
         has_word = true;
         wstart = pos + (size_t)st0;
         w_st0 = st1;
@@ -559,7 +595,7 @@ static size_t pretok_o200k(const uint8_t *text, size_t len, size_t pos, uint8_t 
     while (cur < len) {
       if (!have_cur) {
         uint32_t cp = 0U;
-        cur_st = pretok_cat_step(text, len, cur, &cp, &cur_cat);
+        cur_st = pretok_cat_step_cjk(text, len, cur, &cp, &cur_cat);
         if (cur_st == 0U) {
           break;
         }
@@ -623,13 +659,13 @@ static size_t pretok_o200k(const uint8_t *text, size_t len, size_t pos, uint8_t 
     if (pstart == pos) {
       cat_p = cat0;
     }
-    if (st_p > 0U && ptok_ucat_is_non_ws_l_n(cat_p)) {
+    if (st_p > 0U && pretok_is_non_ws_l_n(cat_p)) {
       size_t cur = pstart + (size_t)st_p;
       while (cur < len) {
         uint32_t cp = 0U;
         uint8_t cat = 0U;
         uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-        if (st == 0U || !ptok_ucat_is_non_ws_l_n(cat)) {
+        if (st == 0U || !pretok_is_non_ws_l_n(cat)) {
           break;
         }
         cur += (size_t)st;
@@ -663,7 +699,7 @@ static size_t pretok_qwen2(const uint8_t *text, size_t len, size_t pos, uint8_t 
     return c_len;
   }
 
-  if (ptok_ucat_is_letter(cat0)) {
+  if (pretok_is_letter(cat0)) {
     return skip_letters_fast(text, len, pos + (size_t)st0) - pos;
   }
 
@@ -672,7 +708,7 @@ static size_t pretok_qwen2(const uint8_t *text, size_t len, size_t pos, uint8_t 
     uint32_t cp1 = 0U;
     uint8_t cat1 = 0U;
     uint8_t st1 = pretok_cat_step(text, len, pos + (size_t)st0, &cp1, &cat1);
-    if (st1 > 0U && ptok_ucat_is_letter(cat1)) {
+    if (st1 > 0U && pretok_is_letter(cat1)) {
       return skip_letters_fast(text, len, pos + (size_t)st0 + (size_t)st1) - pos;
     }
   }
@@ -690,13 +726,13 @@ static size_t pretok_qwen2(const uint8_t *text, size_t len, size_t pos, uint8_t 
     if (pstart == pos) {
       cat_p = cat0;
     }
-    if (st_p > 0U && ptok_ucat_is_non_ws_l_n(cat_p)) {
+    if (st_p > 0U && pretok_is_non_ws_l_n(cat_p)) {
       size_t cur = pstart + (size_t)st_p;
       while (cur < len) {
         uint32_t cp = 0U;
         uint8_t cat = 0U;
         uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-        if (st == 0U || !ptok_ucat_is_non_ws_l_n(cat)) {
+        if (st == 0U || !pretok_is_non_ws_l_n(cat)) {
           break;
         }
         cur += (size_t)st;
@@ -846,7 +882,7 @@ static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t s
   if (c_len > 0U) {
     return c_len;
   }
-  if (ptok_ucat_is_letter(cat0)) {
+  if (pretok_is_letter(cat0)) {
     return skip_letters_fast(text, len, pos + (size_t)st0) - pos;
   }
   if (cat0 == PTOK_UCAT_N) {
@@ -857,7 +893,7 @@ static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t s
     uint32_t cp = 0U;
     uint8_t cat = 0U;
     uint8_t st = pretok_cat_step(text, len, cur, &cp, &cat);
-    if (st == 0U || ptok_is_rust_ws_cp(cp) || ptok_ucat_is_letter(cat) || cat == PTOK_UCAT_N) {
+    if (st == 0U || ptok_is_rust_ws_cp(cp) || pretok_is_letter(cat) || cat == PTOK_UCAT_N) {
       break;
     }
     cur += (size_t)st;

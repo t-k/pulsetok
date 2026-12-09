@@ -1884,15 +1884,17 @@ static void test_bt_tables_are_built_lazily(void) {
 }
 
 #if !defined(_WIN32)
+#include <stdatomic.h>
+
 typedef struct {
   ptok_vocab_t *v;
-  volatile int *go;
+  atomic_int *go;
   const ptok_bt_tables_t *got;
 } bt_race_arg_t;
 
 static void *bt_race_worker(void *p) {
   bt_race_arg_t *a = (bt_race_arg_t *)p;
-  while (*a->go == 0) {
+  while (atomic_load_explicit(a->go, memory_order_acquire) == 0) {
     sched_yield();
   }
   a->got = ptok_vocab_get_bt_tables(a->v);
@@ -1903,7 +1905,7 @@ static void *bt_race_worker(void *p) {
 static void test_bt_tables_concurrent_first_build(void) {
   for (int round = 0; round < 20; round++) {
     ptok_vocab_t *v = build_bt_fixture_vocab();
-    volatile int go = 0;
+    atomic_int go = 0;
     pthread_t th[8];
     bt_race_arg_t args[8];
     for (int i = 0; i < 8; i++) {
@@ -1912,7 +1914,7 @@ static void test_bt_tables_concurrent_first_build(void) {
       args[i].got = NULL;
       assert(pthread_create(&th[i], NULL, bt_race_worker, &args[i]) == 0);
     }
-    go = 1;
+    atomic_store_explicit(&go, 1, memory_order_release);
     for (int i = 0; i < 8; i++) {
       assert(pthread_join(th[i], NULL) == 0);
     }

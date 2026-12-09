@@ -47,10 +47,12 @@ $(SHLIB_TARGET): $(LIB_SRCS) $(LIB_HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(SHLIB_FLAGS) $(CPPFLAGS) $(LIB_SRCS) $(LDFLAGS_PLAT) -o $(SHLIB_TARGET)
 
-# The same tests with a four-slot BERT chunk cache, so that every lookup shares its set with other chunks.
+# The same tests with a four-slot BERT chunk cache, so that every lookup shares its set with other chunks, a
+# four-slot pair-validity memo, and the backtracking tables as CBMC builds them: no UTF-8 tables, and a 16-slot
+# first edge table that the fixture vocabulary outgrows.
 build/test_main_small_cache: $(LIB_SRCS) $(LIB_HEADERS) test/test_main.c
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DPTOK_BERT_CHUNK_CACHE_CAP=4U -DPTOK_BERT_WIDE_CACHE_CAP=2U -DPTOK_BT_MEMO_BITS=2U \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DPTOK_BERT_CHUNK_CACHE_CAP=4U -DPTOK_BERT_WIDE_CACHE_CAP=2U -DPTOK_BT_MEMO_BITS=2U -DPTOK_BT_UTF8_TABLES=0 -DPTOK_BT_EDGE_INIT_CAP=16U \
 	  $(LIB_SRCS) test/test_main.c $(LDFLAGS_PLAT) -o build/test_main_small_cache
 
 # Backtracking tables refused by their node limit: every piece takes the merge paths.

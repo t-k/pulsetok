@@ -364,6 +364,23 @@ struct ptok_vocab {
 #ifndef PTOK_BT_MEMO_BITS
 #define PTOK_BT_MEMO_BITS 18U
 #endif
+/* The 3-byte UTF-8 table (65536 entries) and the character edges only speed up UTF-8 text; CBMC turns them off,
+   since its fixtures have no UTF-8 lead bytes and building the table is out of its reach. The first edge table
+   has `PTOK_BT_EDGE_INIT_CAP` slots. */
+#ifndef PTOK_BT_UTF8_TABLES
+#ifdef PTOK_CBMC
+#define PTOK_BT_UTF8_TABLES 0
+#else
+#define PTOK_BT_UTF8_TABLES 1
+#endif
+#endif
+#ifndef PTOK_BT_EDGE_INIT_CAP
+#ifdef PTOK_CBMC
+#define PTOK_BT_EDGE_INIT_CAP 16U
+#else
+#define PTOK_BT_EDGE_INIT_CAP 1024U
+#endif
+#endif
 typedef struct ptok_bt_pair_slot {
   uint32_t left;
   uint32_t right;

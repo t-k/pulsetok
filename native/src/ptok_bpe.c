@@ -1527,6 +1527,7 @@ bool ptok_bt_valid_pair(const ptok_bt_tables_t *bt, uint32_t left, uint32_t righ
   }
 }
 
+#if PTOK_BT_UTF8_TABLES
 static inline bool bt_is_utf8_3(const uint8_t *p) {
   return (p[0] & 0xF0U) == 0xE0U && (p[1] & 0xC0U) == 0x80U && (p[2] & 0xC0U) == 0x80U;
 }
@@ -1556,10 +1557,13 @@ static inline const ptok_bt_char_edge_t *bt_char_get(const ptok_bt_tables_t *bt,
   }
 }
 
+#endif
+
 uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes, size_t len) {
   size_t i = 0U;
   uint32_t node = 0U;
   uint32_t best = PTOK_RANK_NONE;
+#if PTOK_BT_UTF8_TABLES
   if (len >= 3U && bt_is_utf8_3(bytes)) {
     uint32_t idx = bt_utf8_3_idx(bytes);
     best = bt->utf8_3_best[idx];
@@ -1569,7 +1573,9 @@ uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes
     }
     i = 3U;
   }
+#endif
   while (i < len) {
+#if PTOK_BT_UTF8_TABLES
     /* A whole 3-byte character in one lookup when the trie has its full path; otherwise one byte at a time. */
     if (len - i >= 3U && bt_is_utf8_3(bytes + i)) {
       const ptok_bt_char_edge_t *ce = bt_char_get(bt, node, bt_utf8_3_idx(bytes + i));
@@ -1582,6 +1588,7 @@ uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes
         continue;
       }
     }
+#endif
     node = bt_edge_get(bt, node, bytes[i]);
     if (node == 0U) {
       break;
@@ -1669,13 +1676,18 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
   bt->split_left = (uint32_t *)malloc((size_t)n_ids * sizeof(uint32_t));
   bt->split_right = (uint32_t *)malloc((size_t)n_ids * sizeof(uint32_t));
   bt->next_prefix = (uint32_t *)malloc((size_t)n_ids * sizeof(uint32_t));
+#if PTOK_BT_UTF8_TABLES
   bt->utf8_3_node = (uint32_t *)calloc(65536U, sizeof(uint32_t));
   bt->utf8_3_best = (uint32_t *)malloc(65536U * sizeof(uint32_t));
+  bool utf8_ok = bt->utf8_3_node != NULL && bt->utf8_3_best != NULL;
+#else
+  bool utf8_ok = true;
+#endif
   uint8_t *usable = (uint8_t *)calloc((size_t)n_ids, 1U);
   uint32_t *tok = (uint32_t *)malloc(mtb * sizeof(uint32_t));
   uint32_t *rk = (uint32_t *)malloc(mtb * sizeof(uint32_t));
-  bool ok = bt->split_left != NULL && bt->split_right != NULL && bt->next_prefix != NULL &&
-            bt->utf8_3_node != NULL && bt->utf8_3_best != NULL && usable != NULL && tok != NULL && rk != NULL;
+  bool ok = bt->split_left != NULL && bt->split_right != NULL && bt->next_prefix != NULL && utf8_ok &&
+            usable != NULL && tok != NULL && rk != NULL;
 
   /* 1. Usable tokens and canonical splits. */
   uint32_t n_split = 0U;
@@ -1732,11 +1744,11 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
   }
 
   /* 3. Byte trie of usable tokens. The edge table doubles when it passes half full. */
-  uint32_t node_cap = 1024U;
+  uint32_t node_cap = PTOK_BT_EDGE_INIT_CAP;
   if (ok) {
     bt->node_tok = (uint32_t *)malloc((size_t)node_cap * sizeof(uint32_t));
-    bt->edge_mask = 1023U;
-    bt->edges = (ptok_bt_edge_t *)calloc(1024U, sizeof(ptok_bt_edge_t));
+    bt->edge_mask = PTOK_BT_EDGE_INIT_CAP - 1U;
+    bt->edges = (ptok_bt_edge_t *)calloc(PTOK_BT_EDGE_INIT_CAP, sizeof(ptok_bt_edge_t));
     ok = bt->node_tok != NULL && bt->edges != NULL;
     if (ok) {
       bt->n_nodes = 1U;
@@ -1813,6 +1825,7 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
       }
     }
   }
+#if PTOK_BT_UTF8_TABLES
   for (uint32_t b0 = 0xE0U; ok && b0 <= 0xEFU; b0++) {
     for (uint32_t b1 = 0x80U; b1 <= 0xBFU; b1++) {
       for (uint32_t b2 = 0x80U; b2 <= 0xBFU; b2++) {
@@ -1894,6 +1907,7 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
       bt->char_mask = cap - 1U;
     }
   }
+#endif
 
   free(usable);
   free(tok);

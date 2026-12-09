@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+This release adds a setting for the size of the piece cache and makes short Japanese texts, source code, and parallel encoding faster. Token IDs are unchanged.
+
 ### Added
 
 - `Encoding.set_cache_bytes(n_bytes)` and `Encoding.cache_bytes` set and read the size of an encoder's piece cache; `Tokenizer` has the same two. In C, `ptok_encoder_set_cache_bytes` and `ptok_encoder_cache_bytes`. The default is 4 MiB; 0 turns the cache off, sizes below 4 KiB are raised to 4 KiB, and sizes above 1 GiB are refused. The workers of parallel and batch calls use the same size. `get_encoding` returns a shared `Encoding`, so a size set on it applies to all its users.

@@ -223,7 +223,8 @@ static inline uint8_t pretok_cat_step_cjk(
   return pretok_cat_step(text, len, pos, cp, cat);
 }
 
-#if defined(PTOK_SIMD_BACKEND_NEON) && !defined(PTOK_CBMC)
+#if (defined(PTOK_SIMD_BACKEND_NEON) || defined(PTOK_SIMD_BACKEND_SSE2)) && !defined(PTOK_CBMC)
+#define PTOK_ASCII_RUN8 1
 static inline size_t ascii_lower_run8(const uint8_t *text, uint64_t fold_mask) {
   const uint64_t high_bits = 0x8080808080808080ULL;
   uint64_t word;
@@ -902,18 +903,231 @@ static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t s
 }
 
 #ifndef PTOK_CBMC
-size_t ptok_pretok_next_cl100k_bytes(const uint8_t *text, size_t len, size_t pos) {
+/* ASCII-only scanners for the cl100k and o200k entry points. Code and English text are mostly ASCII, and
+   their pieces are short: the general scanners spent 80 to 130 instructions on each. Each function here
+   returns 0 when a byte at or above 0x80 could change the piece; the entry point then runs the general
+   scanner from the same position, so a non-ASCII byte never changes the result. */
+
+/* The end of the run of ASCII letters (folded with `fold`: 0x20 for both cases, 0 for lowercase only) that
+   starts at `cur`, or `len + 1` when the run stops at a byte at or above 0x80. */
+static inline size_t ascii_letters_end(const uint8_t *text, size_t len, size_t cur, uint8_t fold) {
+#ifdef PTOK_ASCII_RUN8
+  const uint64_t fold_mask = (uint64_t)fold * 0x0101010101010101ULL;
+  while (len - cur >= 8U) {
+    size_t run = ascii_lower_run8(text + cur, fold_mask);
+    cur += run;
+    if (run < 8U) {
+      return text[cur] >= 0x80U ? len + 1U : cur;
+    }
+  }
+#endif
+  while (cur < len) {
+    uint8_t b = text[cur];
+    if ((uint8_t)((b | fold) - 97U) >= 26U) {
+      return b >= 0x80U ? len + 1U : cur;
+    }
+    cur++;
+  }
+  return cur;
+}
+
+/* The end of the run of ASCII uppercase letters that starts at `cur`, or `len + 1` as above. */
+static inline size_t ascii_upper_end(const uint8_t *text, size_t len, size_t cur) {
+  while (cur < len) {
+    uint8_t b = text[cur];
+    if ((uint8_t)(b - 65U) >= 26U) {
+      return b >= 0x80U ? len + 1U : cur;
+    }
+    cur++;
+  }
+  return cur;
+}
+
+/* At most three ASCII digits from `pos` (the first is a digit), or 0 when a byte at or above 0x80 follows
+   within the three: it may be a digit. */
+static inline size_t ascii_digits_piece(const uint8_t *text, size_t len, size_t pos) {
+  size_t cur = pos + 1U;
+  while (cur < len && cur - pos < 3U) {
+    uint8_t b = text[cur];
+    if (b >= 0x80U) {
+      return 0U;
+    }
+    if (ptok_ascii_ucat[b] != PTOK_UCAT_N) {
+      break;
+    }
+    cur++;
+  }
+  return cur - pos;
+}
+
+/* The end of the run of ASCII symbols (neither whitespace, letter nor digit) that starts at `cur`, or 0
+   when the run reaches a byte at or above 0x80. */
+static inline size_t ascii_symbols_end(const uint8_t *text, size_t len, size_t cur) {
+  while (cur < len) {
+    uint8_t b = text[cur];
+    if (b >= 0x80U) {
+      return 0U;
+    }
+    if (!pretok_is_non_ws_l_n(ptok_ascii_ucat[b])) {
+      break;
+    }
+    cur++;
+  }
+  return cur;
+}
+
+/* A whitespace piece of ASCII bytes from `pos`, resolved like `scan_ws_tail`: the run has `end - pos`
+   characters, the last starts at `end - 1`, and the last CR or LF ends at `last_crlf_end`. Returns 0 when
+   the run reaches a byte at or above 0x80, which may be whitespace too. */
+static inline size_t ascii_ws_piece(const uint8_t *text, size_t len, size_t pos, bool eof_before_crlf) {
+  size_t cur = pos;
+  size_t last_crlf_end = 0U;
+  while (cur < len) {
+    uint8_t b = text[cur];
+    if (b >= 0x80U) {
+      return 0U;
+    }
+    if (!pretok_is_ws(ptok_ascii_ucat[b])) {
+      break;
+    }
+    cur++;
+    if (b == 10U || b == 13U) {
+      last_crlf_end = cur;
+    }
+  }
+  return ptok_ws_resolve_tail(pos, cur, len, cur - pos, cur - 1U, last_crlf_end, eof_before_crlf);
+}
+
+/* `pretok_cl100k_impl` with `eof_before_crlf`, for a piece that starts with an ASCII byte. */
+static inline size_t pretok_cl100k_ascii(const uint8_t *text, size_t len, size_t pos) {
+  uint8_t b0 = text[pos];
+  uint8_t c0 = ptok_ascii_ucat[b0];
+  size_t end;
+  if (pretok_is_letter(c0)) {
+    end = ascii_letters_end(text, len, pos + 1U, 0x20U);
+    return end > len ? 0U : end - pos;
+  }
+  if (b0 == 39U) {
+    size_t c_len = ptok_match_contraction(text, len, pos, true);
+    if (c_len > 0U) {
+      return c_len;
+    }
+  }
+  if (c0 == PTOK_UCAT_N) {
+    return ascii_digits_piece(text, len, pos);
+  }
+  if (pos + 1U < len) {
+    uint8_t b1 = text[pos + 1U];
+    if (b1 >= 0x80U) {
+      return 0U;
+    }
+    /* `[^\r\n\p{L}\p{N}]?\p{L}+` */
+    if (b0 != 10U && b0 != 13U && pretok_is_letter(ptok_ascii_ucat[b1])) {
+      end = ascii_letters_end(text, len, pos + 2U, 0x20U);
+      return end > len ? 0U : end - pos;
+    }
+  }
+  /* ` ?[^\s\p{L}\p{N}]+[\r\n]*` */
+  size_t pstart = b0 == 0x20U ? pos + 1U : pos;
+  if (pstart < len && pretok_is_non_ws_l_n(ptok_ascii_ucat[text[pstart]])) {
+    end = ascii_symbols_end(text, len, pstart + 1U);
+    return end == 0U ? 0U : ptok_scan_crlf_run(text, len, end) - pos;
+  }
+  return ascii_ws_piece(text, len, pos, true);
+}
+
+/* `pretok_o200k` for a piece that starts with an ASCII byte. */
+static inline size_t pretok_o200k_ascii(const uint8_t *text, size_t len, size_t pos) {
+  uint8_t b0 = text[pos];
+  uint8_t c0 = ptok_ascii_ucat[b0];
+  size_t word = len;
+  if (pretok_is_letter(c0)) {
+    word = pos;
+  } else if (c0 != PTOK_UCAT_N && b0 != 10U && b0 != 13U && pos + 1U < len) {
+    uint8_t b1 = text[pos + 1U];
+    if (b1 >= 0x80U) {
+      return 0U;
+    }
+    if (pretok_is_letter(ptok_ascii_ucat[b1])) {
+      word = pos + 1U;
+    }
+  }
+  if (word < len) {
+    /* ASCII has no Lt, Lm, Lo or M, so both word branches end after the uppercase run and the lowercase
+       run that follows it. */
+    size_t end = ascii_upper_end(text, len, word);
+    if (end <= len) {
+      end = ascii_letters_end(text, len, end, 0U);
+    }
+    if (end > len) {
+      return 0U;
+    }
+    if (end < len) {
+      end += ptok_match_contraction(text, len, end, true);
+    }
+    return end - pos;
+  }
+  if (c0 == PTOK_UCAT_N) {
+    return ascii_digits_piece(text, len, pos);
+  }
+  /* ` ?[^\s\p{L}\p{N}]+[\r\n/]*` */
+  size_t pstart = b0 == 0x20U ? pos + 1U : pos;
+  if (pstart < len) {
+    uint8_t bp = text[pstart];
+    if (bp >= 0x80U) {
+      return 0U;
+    }
+    if (pretok_is_non_ws_l_n(ptok_ascii_ucat[bp])) {
+      size_t end = ascii_symbols_end(text, len, pstart + 1U);
+      return end == 0U ? 0U : ptok_scan_crlf_or_slash_run(text, len, end) - pos;
+    }
+  }
+  return ascii_ws_piece(text, len, pos, false);
+}
+
+/* The general scanners, kept out of line so that the ASCII path of the entry points stays small. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static size_t pretok_next_cl100k_general(const uint8_t *text, size_t len, size_t pos) {
   uint32_t cp = 0U;
   uint8_t cat = 0U;
   uint8_t step = pretok_cat_step(text, len, pos, &cp, &cat);
   return step == 0U ? 1U : pretok_cl100k_impl(text, len, pos, step, cat, true);
 }
 
-size_t ptok_pretok_next_o200k_bytes(const uint8_t *text, size_t len, size_t pos) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static size_t pretok_next_o200k_general(const uint8_t *text, size_t len, size_t pos) {
   uint32_t cp = 0U;
   uint8_t cat = 0U;
   uint8_t step = pretok_cat_step(text, len, pos, &cp, &cat);
   return step == 0U ? 1U : pretok_o200k(text, len, pos, step, cat);
+}
+
+size_t ptok_pretok_next_cl100k_bytes(const uint8_t *text, size_t len, size_t pos) {
+  if (text[pos] < 0x80U) {
+    size_t n = pretok_cl100k_ascii(text, len, pos);
+    if (n != 0U) {
+      return n;
+    }
+  }
+  return pretok_next_cl100k_general(text, len, pos);
+}
+
+size_t ptok_pretok_next_o200k_bytes(const uint8_t *text, size_t len, size_t pos) {
+  if (text[pos] < 0x80U) {
+    size_t n = pretok_o200k_ascii(text, len, pos);
+    if (n != 0U) {
+      return n;
+    }
+  }
+  return pretok_next_o200k_general(text, len, pos);
 }
 #endif
 

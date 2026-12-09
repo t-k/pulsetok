@@ -4043,14 +4043,166 @@ static void test_decoder_null_bytelevel_pairing_and_empty_prefix(void) {
   ptok_vocab_free(v_wp);
 }
 
+#ifndef PTOK_CBMC
+/* Symbols for the ASCII pre-tokenizer checks: every ASCII class, and non-ASCII characters of each category
+   that can continue or end an ASCII run (Ll, Lu, Lt, Lm, Lo, M, Nd, Sc, NBSP, NEL, U+3000, long s, and
+   ill-formed bytes). */
+static const char *const pretok_symbols[] = {
+  "a", "s", "t", "l", "e", "Z", "S", "0", "9", " ", "\t", "\n", "\r", "'", "(", "/", "\v",
+  "\xC3\xA9", "\xC3\x89", "\xC7\x85", "\xCA\xB0", "\xE4\xB8\xAD", "\xCC\x81", "\xD9\xA3", "\xE2\x82\xAC",
+  "\xC2\xA0", "\xC2\x85", "\xE3\x80\x80", "\xC5\xBF", "\xFF", "\x80",
+};
+#define PRETOK_N_SYMBOLS (sizeof(pretok_symbols) / sizeof(pretok_symbols[0]))
+#define PRETOK_N_ASCII_SYMBOLS 17U
+
+static void check_ascii_pretok_at_every_position(const uint8_t *text, size_t len) {
+  for (size_t pos = 0U; pos < len; pos++) {
+    size_t cl = ptok_pretok_next_piece(PTOK_PROFILE_CL100K, text, len, pos, NULL);
+    size_t o2 = ptok_pretok_next_piece(PTOK_PROFILE_O200K, text, len, pos, NULL);
+    if (ptok_pretok_next_cl100k_bytes(text, len, pos) != cl || ptok_pretok_next_o200k_bytes(text, len, pos) != o2) {
+      fprintf(stderr, "ascii pretok mismatch at %zu of len %zu:", pos, len);
+      for (size_t i = 0U; i < len; i++) fprintf(stderr, " %02X", text[i]);
+      fprintf(stderr, "\n");
+      assert(0);
+    }
+  }
+}
+
+/* Every string of `depth` symbols drawn from the first `n_symbols`. */
+static void check_ascii_pretok_strings(size_t n_symbols, size_t depth) {
+  size_t idx[8] = {0U};
+  uint8_t buf[64];
+  for (;;) {
+    size_t len = 0U;
+    for (size_t d = 0U; d < depth; d++) {
+      const char *sym = pretok_symbols[idx[d]];
+      size_t sl = strlen(sym);
+      memcpy(buf + len, sym, sl);
+      len += sl;
+    }
+    check_ascii_pretok_at_every_position(buf, len);
+    size_t d = 0U;
+    while (d < depth && ++idx[d] == n_symbols) {
+      idx[d++] = 0U;
+    }
+    if (d == depth) {
+      return;
+    }
+  }
+}
+
+static void test_ascii_pretok_exhaustive(void) {
+  for (size_t depth = 1U; depth <= 4U; depth++) {
+    check_ascii_pretok_strings(PRETOK_N_SYMBOLS, depth);
+  }
+  check_ascii_pretok_strings(PRETOK_N_ASCII_SYMBOLS, 5U);
+
+  /* Letter runs of every length around the 8-byte word scan, ended by each symbol or by the input end. */
+  const char *const run_letters[] = {"a", "Z", "aZ", "Za"};
+  for (size_t kind = 0U; kind < 4U; kind++) {
+    for (size_t run = 1U; run <= 20U; run++) {
+      for (size_t end = 0U; end <= PRETOK_N_SYMBOLS; end++) {
+        for (size_t lead = 0U; lead < 3U; lead++) {
+          uint8_t buf[64];
+          size_t len = 0U;
+          if (lead == 1U) buf[len++] = ' ';
+          if (lead == 2U) buf[len++] = '(';
+          for (size_t i = 0U; i < run; i++) {
+            buf[len++] = (uint8_t)run_letters[kind][i % strlen(run_letters[kind])];
+          }
+          if (end < PRETOK_N_SYMBOLS) {
+            size_t sl = strlen(pretok_symbols[end]);
+            memcpy(buf + len, pretok_symbols[end], sl);
+            len += sl;
+          }
+          check_ascii_pretok_at_every_position(buf, len);
+        }
+      }
+    }
+  }
+
+  /* Long random strings, weighted towards ASCII so that runs get long. */
+  uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  for (size_t trial = 0U; trial < 20000U; trial++) {
+    uint8_t buf[256];
+    size_t len = 0U;
+    while (len < 200U) {
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      uint32_t r = (uint32_t)(rng >> 33U);
+      size_t sym = (r % 8U) != 0U ? (size_t)((r >> 3U) % PRETOK_N_ASCII_SYMBOLS) : (size_t)((r >> 3U) % PRETOK_N_SYMBOLS);
+      const char *ss = pretok_symbols[sym];
+      size_t sl = strlen(ss);
+      memcpy(buf + len, ss, sl);
+      len += sl;
+    }
+    check_ascii_pretok_at_every_position(buf, len);
+  }
+}
+#endif
+
+#ifndef PTOK_CBMC
+/* The parallel encoder runs at most one worker per online CPU (and at most 16); the output does not change. */
+static void test_parallel_worker_cap(void) {
+  ptok_vocab_t *v = build_synthetic_vocab(PTOK_PROFILE_CL100K);
+  const char line[] = "Alpha beta gamma 123, delta(x) { return x; }\n";
+  size_t line_len = sizeof(line) - 1U;
+  size_t text_len = line_len * 8000U;
+  uint8_t *text = (uint8_t *)malloc(text_len);
+  uint32_t *ref = (uint32_t *)malloc((text_len + 64U) * sizeof(uint32_t));
+  uint32_t *got = (uint32_t *)malloc((text_len + 64U) * sizeof(uint32_t));
+  assert(text != NULL && ref != NULL && got != NULL);
+  for (size_t i = 0U; i < text_len; i++) {
+    text[i] = (uint8_t)line[i % line_len];
+  }
+  /* A changed byte in each line keeps the input from being periodic. */
+  for (size_t l = 0U; l < 8000U; l++) {
+    text[l * line_len + 14U] = (uint8_t)('0' + (l * 7U) % 10U);
+    text[l * line_len + 15U] = (uint8_t)('0' + l % 10U);
+  }
+  size_t ref_n = 0U;
+  assert(ptok_encode_ordinary(v, text, text_len, ref, text_len + 64U, &ref_n) == PTOK_OK);
+  const struct { size_t cpus, requested, workers; } cases[] = {
+    {3U, 8U, 2U}, {1U, 8U, 0U}, {16U, 4U, 3U}, {5U, 0U, 4U}, {16U, 1U, 0U}, {20U, 20U, 15U}, {8U, 8U, 7U},
+  };
+  for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); c++) {
+    ptok_test_online_cpus = cases[c].cpus;
+    ptok_encoder_t *enc = NULL;
+    assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+    size_t n = 0U;
+    assert(ptok_encode_ordinary_parallel_reuse(enc, text, text_len, cases[c].requested, got, text_len + 64U, &n) ==
+           PTOK_OK);
+    assert(n == ref_n && memcmp(got, ref, ref_n * sizeof(uint32_t)) == 0);
+    assert(ptok_test_pool_workers(enc) == cases[c].workers);
+    assert(ptok_encode_ordinary_parallel(v, text, text_len, cases[c].requested, got, text_len + 64U, &n) == PTOK_OK);
+    assert(n == ref_n && memcmp(got, ref, ref_n * sizeof(uint32_t)) == 0);
+    ptok_encoder_free(enc);
+  }
+  ptok_test_online_cpus = 16U;
+  free(text);
+  free(ref);
+  free(got);
+  ptok_vocab_free(v);
+}
+#endif
+
 int main(void) {
+#ifndef PTOK_CBMC
+  /* The tests below expect the worker counts they request, on any machine. */
+  ptok_test_online_cpus = 16U;
+#endif
   test_ucat_and_utf8_boundaries();
   test_vocab_files_presets_and_corruption();
   test_vocab_and_gap_invariants();
   test_pretok_profiles_and_simd_boundaries();
+#ifndef PTOK_CBMC
+  test_ascii_pretok_exhaustive();
+#endif
   test_bpe_small_vs_heap_and_specials();
   test_piece_cache_sizes_and_churn();
   test_piece_cache_lookup_and_limits();
+#ifndef PTOK_CBMC
+  test_parallel_worker_cap();
+#endif
   test_small_thread_stack_safety();
   test_hf_json_v2_unigram_and_parallel();
   test_linear_backtrack_seam_parallel_and_decode_canary();

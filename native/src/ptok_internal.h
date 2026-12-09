@@ -765,6 +765,10 @@ uint8_t ptok_utf8_cat_step(const uint8_t *buf, size_t len, size_t pos, uint32_t 
 #ifndef PTOK_CBMC
 size_t ptok_pretok_next_cl100k_bytes(const uint8_t *text, size_t len, size_t pos);
 size_t ptok_pretok_next_o200k_bytes(const uint8_t *text, size_t len, size_t pos);
+/* Tests only: when nonzero, the CPU count that caps the workers of the parallel encoder. */
+extern size_t ptok_test_online_cpus;
+/* Tests only: the number of worker threads the encoder's pool has spawned (0 without a pool). */
+size_t ptok_test_pool_workers(const ptok_encoder_t *enc);
 #endif
 
 /* Vocabulary & pair-merge lookup helpers */

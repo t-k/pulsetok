@@ -4906,6 +4906,8 @@ static size_t find_safe_parallel_split(
 }
 
 #ifndef PTOK_CBMC
+size_t ptok_test_online_cpus = 0U;
+
 #define PTOK_MAX_PAR_WORKERS 16U
 #define PTOK_MAX_CACHED_PAR_CHUNK (1024U * 1024U)
 
@@ -5336,6 +5338,10 @@ static void pool_clear_or_abandon_on_fork(ptok_encoder_t *enc) {
       ptok_encoder_clear_cache(pool->slots[s].enc);
     }
   }
+}
+
+size_t ptok_test_pool_workers(const ptok_encoder_t *enc) {
+  return enc->pool == NULL ? 0U : enc->pool->n_spawned;
 }
 
 static void pool_destroy(ptok_thread_pool_t *pool) {
@@ -5859,8 +5865,12 @@ static ptok_status_t encode_ordinary_parallel_core(
       prof == PTOK_PROFILE_METASPACE_NOSPLIT || prof == PTOK_PROFILE_RAW ||
       vocab_blocks_parallel_split(vocab)) {
     n_threads = 1U;
-  } else if (n_threads == 0U) {
-    n_threads = ptok_online_cpus();
+  } else {
+    /* More workers than CPUs only time-slice the same cores, and each extra chunk starts with a cold cache. */
+    size_t cpus = ptok_test_online_cpus != 0U ? ptok_test_online_cpus : ptok_online_cpus();
+    if (n_threads == 0U || (cpus >= 1U && n_threads > cpus)) {
+      n_threads = cpus;
+    }
   }
   if (n_threads > PTOK_MAX_PAR_WORKERS) {
     n_threads = PTOK_MAX_PAR_WORKERS;

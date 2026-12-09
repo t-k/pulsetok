@@ -223,8 +223,7 @@ static inline uint8_t pretok_cat_step_cjk(
   return pretok_cat_step(text, len, pos, cp, cat);
 }
 
-#if (defined(PTOK_SIMD_BACKEND_NEON) || defined(PTOK_SIMD_BACKEND_SSE2)) && !defined(PTOK_CBMC)
-#define PTOK_ASCII_RUN8 1
+#if defined(PTOK_SIMD_BACKEND_NEON) && !defined(PTOK_CBMC)
 static inline size_t ascii_lower_run8(const uint8_t *text, uint64_t fold_mask) {
   const uint64_t high_bits = 0x8080808080808080ULL;
   uint64_t word;
@@ -911,7 +910,8 @@ static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t s
 /* The end of the run of ASCII letters (folded with `fold`: 0x20 for both cases, 0 for lowercase only) that
    starts at `cur`, or `len + 1` when the run stops at a byte at or above 0x80. */
 static inline size_t ascii_letters_end(const uint8_t *text, size_t len, size_t cur, uint8_t fold) {
-#ifdef PTOK_ASCII_RUN8
+#ifndef PTOK_CBMC
+#ifdef PTOK_SIMD_BACKEND_NEON
   const uint64_t fold_mask = (uint64_t)fold * 0x0101010101010101ULL;
   while (len - cur >= 8U) {
     size_t run = ascii_lower_run8(text + cur, fold_mask);
@@ -920,6 +920,16 @@ static inline size_t ascii_letters_end(const uint8_t *text, size_t len, size_t c
       return text[cur] >= 0x80U ? len + 1U : cur;
     }
   }
+#elif defined(PTOK_SIMD_BACKEND_SSE2)
+  /* The 16-byte scans of `skip_letters_fast` and `skip_lower_o200k_fast`. */
+  while (len - cur >= 16U) {
+    uint32_t run = fold != 0U ? ptok_simd_ascii_alpha_run16(text + cur) : ptok_simd_ascii_lower_run16(text + cur);
+    cur += (size_t)run;
+    if (run < 16U) {
+      return text[cur] >= 0x80U ? len + 1U : cur;
+    }
+  }
+#endif
 #endif
   while (cur < len) {
     uint8_t b = text[cur];

@@ -4177,6 +4177,22 @@ static void test_parallel_worker_cap(void) {
     assert(n == ref_n && memcmp(got, ref, ref_n * sizeof(uint32_t)) == 0);
     ptok_encoder_free(enc);
   }
+  /* One long piece (letters without spaces) keeps the requested count: its parts get cheaper as they get
+     shorter, so it is split eight ways even on two CPUs. */
+  uint64_t rng = 0x243F6A8885A308D3ULL;
+  for (size_t i = 0U; i < text_len; i++) {
+    rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+    text[i] = (uint8_t)('a' + (rng >> 33U) % 26U);
+  }
+  assert(ptok_encode_ordinary(v, text, text_len, ref, text_len + 64U, &ref_n) == PTOK_OK);
+  ptok_test_online_cpus = 2U;
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  size_t n = 0U;
+  assert(ptok_encode_ordinary_parallel_reuse(enc, text, text_len, 8U, got, text_len + 64U, &n) == PTOK_OK);
+  assert(n == ref_n && memcmp(got, ref, ref_n * sizeof(uint32_t)) == 0);
+  assert(ptok_test_pool_workers(enc) == 7U);
+  ptok_encoder_free(enc);
   ptok_test_online_cpus = 16U;
   free(text);
   free(ref);

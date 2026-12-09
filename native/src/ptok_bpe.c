@@ -5865,12 +5865,8 @@ static ptok_status_t encode_ordinary_parallel_core(
       prof == PTOK_PROFILE_METASPACE_NOSPLIT || prof == PTOK_PROFILE_RAW ||
       vocab_blocks_parallel_split(vocab)) {
     n_threads = 1U;
-  } else {
-    /* More workers than CPUs only time-slice the same cores, and each extra chunk starts with a cold cache. */
-    size_t cpus = ptok_test_online_cpus != 0U ? ptok_test_online_cpus : ptok_online_cpus();
-    if (n_threads == 0U || (cpus >= 1U && n_threads > cpus)) {
-      n_threads = cpus;
-    }
+  } else if (n_threads == 0U) {
+    n_threads = ptok_online_cpus();
   }
   if (n_threads > PTOK_MAX_PAR_WORKERS) {
     n_threads = PTOK_MAX_PAR_WORKERS;
@@ -5887,6 +5883,11 @@ static ptok_status_t encode_ordinary_parallel_core(
     ptok_encoder_free(enc);
     return st;
   }
+
+  /* Chunks of lines: more workers than CPUs only time-slice the same cores, and each extra chunk starts with a
+     cold cache. A single long piece keeps the requested count: its parts get cheaper as they get shorter. */
+  size_t cpus = ptok_test_online_cpus != 0U ? ptok_test_online_cpus : ptok_online_cpus();
+  size_t chunk_threads = cpus >= 1U && n_threads > cpus ? cpus : n_threads;
 
   if (text_len <= PTOK_LARGE_CACHE_MAX_KEY) {
     size_t wp = 0U;
@@ -5909,9 +5910,9 @@ static ptok_status_t encode_ordinary_parallel_core(
       try_periodic_spans(vocab, opt_enc, text, text_len, out_tokens, out_cap, out_len, &periodic_status)) {
     return periodic_status;
   }
-  size_t n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, false, allow_alternative, bounds);
+  size_t n_chunks = find_parallel_chunks(prof, text, text_len, chunk_threads, false, allow_alternative, bounds);
   if (n_chunks == 1U && allow_alternative) {
-    n_chunks = find_parallel_chunks(prof, text, text_len, n_threads, true, false, bounds);
+    n_chunks = find_parallel_chunks(prof, text, text_len, chunk_threads, true, false, bounds);
   }
 
   if (n_chunks <= 1U) {

@@ -762,9 +762,11 @@ struct ptok_encoder {
 /* Fast inline UTF-8 + Unicode category step (ASCII 1-byte fast path + Pulse RFC 3629 fallback) */
 uint8_t ptok_ucat_lookup_scalar(uint32_t cp);
 uint8_t ptok_utf8_cat_step(const uint8_t *buf, size_t len, size_t pos, uint32_t *out_cp, uint8_t *out_cat);
-#ifndef PTOK_CBMC
+#if !defined(PTOK_CBMC) || defined(PTOK_CBMC_ASCII_PRETOK)
 size_t ptok_pretok_next_cl100k_bytes(const uint8_t *text, size_t len, size_t pos);
 size_t ptok_pretok_next_o200k_bytes(const uint8_t *text, size_t len, size_t pos);
+#endif
+#ifndef PTOK_CBMC
 /* Tests only: when nonzero, the CPU count that caps the workers of the parallel encoder. */
 extern size_t ptok_test_online_cpus;
 /* Tests only: the number of worker threads the encoder's pool has spawned (0 without a pool). */

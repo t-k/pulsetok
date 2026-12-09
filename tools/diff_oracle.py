@@ -2673,6 +2673,40 @@ def verify_piece_cache_sizes(ptok_map: dict[str, tuple[tiktoken.Encoding, pathli
     return checks
 
 
+def verify_ascii_pretok(ptok_map: dict[str, tuple[tiktoken.Encoding, pathlib.Path]]) -> int:
+    """The ASCII paths of the cl100k and o200k pre-tokenizers give the tokens of tiktoken (rows of
+    `verification/pict/ascii_pretok.tsv`), alone, inside a line of code, and repeated."""
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    leads = {"none": "", "space": " ", "tab": "\t", "paren": "(", "apostrophe": "'", "newline": "\n"}
+    units = {"lower": "abcdefghij", "upper": "ABCDEFGHIJ", "camel": "aBcDeF", "digits": "0123456789",
+             "symbols": "=+-*/<>!?;", "spaces": " ", "crlf": "\r\n"}
+    terminators = {"eof": "", "ascii_space": " ", "ascii_symbol": ";", "ascii_letter": "x", "ascii_digit": "7",
+                   "crlf": "\r\n", "contraction": "'ll", "nonascii_lower": "é", "nonascii_upper": "É",
+                   "nonascii_mark": "́", "nonascii_digit": "٣", "nonascii_symbol": "€",
+                   "nbsp": " ", "ideographic_space": "　", "invalid_byte": "\udcff"}
+    with (ROOT / "verification" / "pict" / "ascii_pretok.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    assert rows, "ascii_pretok.tsv is empty"
+    checks = 0
+    for row in rows:
+        ref = ptok_map[row["encoding"]][0]
+        ours = pt.get_encoding(row["encoding"])
+        unit = units[row["run_kind"]]
+        run = (unit * 20)[: int(row["run_len"])]
+        core = leads[row["lead"]] + run + terminators[row["terminator"]]
+        for text in (core, "x = " + core + " y\n", (core + "\n") * 40):
+            # A lone surrogate stands in for an invalid byte: both libraries replace it before encoding (the C
+            # tests and the CBMC harness cover raw invalid bytes).
+            got = ours.encode_ordinary(text)
+            want = ref.encode_ordinary(text)
+            assert got == want, f"ascii pretok row {row}: {text!r} -> {got} != {want}"
+            checks += 1
+    print(f"  ASCII pre-tokenizer PICT rows: {checks} checks match tiktoken")
+    return checks
+
+
 def main() -> int:
     ptok_map = ensure_vocab_images()
     total = 0
@@ -2695,6 +2729,7 @@ def main() -> int:
     total += verify_pickle_and_special_overlap()
     total += verify_nonspace_bpe(ptok_map)
     total += verify_piece_cache_sizes(ptok_map)
+    total += verify_ascii_pretok(ptok_map)
     print(f"[diff-oracle] ALL {total} checks (tiktoken + HF BPE/Unigram/WordPiece/Normalizers + drop-in package) + gap checks passed (0 divergences).")
     return 0
 

@@ -1,0 +1,6 @@
+# The ASCII paths of the cl100k and o200k pre-tokenizers, compared with tiktoken 0.14.0
+encoding: cl100k_base, o200k_base
+lead: none, space, tab, paren, apostrophe, newline
+run_kind: lower, upper, camel, digits, symbols, spaces, crlf
+run_len: 1, 2, 7, 8, 9, 17
+terminator: eof, ascii_space, ascii_symbol, ascii_letter, ascii_digit, crlf, contraction, nonascii_lower, nonascii_upper, nonascii_mark, nonascii_digit, nonascii_symbol, nbsp, ideographic_space, invalid_byte

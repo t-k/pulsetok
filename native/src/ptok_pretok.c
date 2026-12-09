@@ -902,7 +902,7 @@ static size_t pretok_clip(const uint8_t *text, size_t len, size_t pos, uint8_t s
   return cur - pos;
 }
 
-#ifndef PTOK_CBMC
+#if !defined(PTOK_CBMC) || defined(PTOK_CBMC_ASCII_PRETOK)
 /* ASCII-only scanners for the cl100k and o200k entry points. Code and English text are mostly ASCII, and
    their pieces are short: the general scanners spent 80 to 130 instructions on each. Each function here
    returns 0 when a byte at or above 0x80 could change the piece; the entry point then runs the general

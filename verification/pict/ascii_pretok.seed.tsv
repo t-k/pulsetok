@@ -1,0 +1,15 @@
+encoding	lead	run_kind	run_len	terminator
+cl100k_base	space	lower	7	ascii_space
+o200k_base	space	lower	7	ascii_space
+cl100k_base	paren	lower	2	ascii_symbol
+o200k_base	none	camel	9	ascii_symbol
+cl100k_base	newline	spaces	8	ascii_letter
+o200k_base	newline	spaces	8	ascii_letter
+cl100k_base	space	lower	8	nonascii_lower
+o200k_base	space	upper	9	nonascii_lower
+cl100k_base	none	spaces	2	nbsp
+o200k_base	none	spaces	17	ideographic_space
+cl100k_base	none	digits	2	nonascii_digit
+o200k_base	none	symbols	7	nonascii_symbol
+cl100k_base	apostrophe	lower	1	eof
+o200k_base	none	upper	8	contraction

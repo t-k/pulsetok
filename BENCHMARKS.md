@@ -172,34 +172,34 @@ In 0.3.0, `pulsetok` was the slowest engine except `tiktoken` on Japanese text w
 
 ## 7. GitHub-hosted runners (MiB/s)
 
-The section 6 inputs and method, measured by the Benchmark workflow ([run 48326625713](https://github.com/t-k/pulsetok/actions/runs/48326625713), with the variable-length piece cache and the ASCII pre-tokenizer paths that followed 0.3.1) on a macOS arm64 runner and a Linux x86-64 runner. A ratio is `pulsetok` divided by the fastest other engine; bold marks rows where `pulsetok` is faster. Runners are slower and noisier than the M5 Max of sections 1 to 6, so compare ratios rather than absolute numbers across sections. Between two runs of the same code, rows moved by up to 20%; `bert-base-uncased` on English documentation as one document was 1.20× in the previous run and 1.00× in this one on Linux, where tokie went from 103.9 to 123.4 MiB/s.
+The section 6 inputs and method, measured by the Benchmark workflow ([run 48333711762](https://github.com/t-k/pulsetok/actions/runs/48333711762), with the variable-length piece cache and the ASCII pre-tokenizer paths that followed 0.3.1) on a macOS arm64 runner and a Linux x86-64 runner. A ratio is `pulsetok` divided by the fastest other engine; bold marks rows where `pulsetok` is faster. Runners are slower and noisier than the M5 Max of sections 1 to 6, so compare ratios rather than absolute numbers across sections. Between two runs of the same code, rows moved by up to 20%; On Linux, `bert-base-uncased` on English documentation as one document was 1.20×, 1.00× and 1.19× in three runs ([48294331101](https://github.com/t-k/pulsetok/actions/runs/48294331101), [48326625713](https://github.com/t-k/pulsetok/actions/runs/48326625713), and this one), as tokie measured 103.9, 123.4 and 102.6 MiB/s.
 
 | Tokenizer | Input | macOS: fastest other | macOS: `pulsetok` | macOS: ratio | Linux: fastest other | Linux: `pulsetok` | Linux: ratio |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cl100k_base` | Japanese novel as one document | 47.8 (Quicktok) | **62.6** | 1.31× | 43.9 (Quicktok) | **65.0** | 1.48× |
-| `cl100k_base` | Japanese novel as short texts | 90.1 (splintr-rs) | **174.0** | 1.93× | 88.3 (splintr-rs) | **149.8** | 1.70× |
-| `cl100k_base` | English documentation as one document | 80.4 (Quicktok) | **121.6** | 1.51× | 77.5 (Quicktok) | **174.8** | 2.26× |
-| `cl100k_base` | English documentation as short texts | 82.2 (splintr-rs) | **133.6** | 1.62× | 85.5 (splintr-rs) | **105.8** | 1.24× |
-| `cl100k_base` | Source code as one document | 76.2 (Quicktok) | **155.1** | 2.04× | 92.2 (Quicktok) | **223.6** | 2.43× |
-| `cl100k_base` | Source code as short texts | 86.4 (splintr-rs) | **155.6** | 1.80× | 92.5 (splintr-rs) | **127.8** | 1.38× |
-| `o200k_base` | Japanese novel as one document | 39.2 (Quicktok) | **58.4** | 1.49× | 42.6 (Quicktok) | **68.2** | 1.60× |
-| `o200k_base` | Japanese novel as short texts | 97.5 (splintr-rs) | **215.8** | 2.21× | 114.2 (splintr-rs) | **252.0** | 2.21× |
-| `o200k_base` | English documentation as one document | 70.6 (Quicktok) | **111.4** | 1.58× | 70.3 (Quicktok) | **164.6** | 2.34× |
-| `o200k_base` | English documentation as short texts | 71.8 (splintr-rs) | **122.2** | 1.70× | 77.8 (splintr-rs) | **98.8** | 1.27× |
-| `o200k_base` | Source code as one document | 89.0 (Quicktok) | **248.7** | 2.79× | 84.2 (Quicktok) | **227.3** | 2.70× |
-| `o200k_base` | Source code as short texts | 88.8 (splintr-rs) | **145.8** | 1.64× | 85.7 (splintr-rs) | **117.5** | 1.37× |
-| `bert-base-uncased` | Japanese novel as one document | 57.9 (tokie) | **70.7** | 1.22× | 53.3 (tokie) | **95.4** | 1.79× |
-| `bert-base-uncased` | Japanese novel as short texts | 54.7 (tokie) | **98.6** | 1.80× | 59.3 (tokie) | **114.7** | 1.93× |
-| `bert-base-uncased` | English documentation as one document | 91.3 (tokie) | **118.2** | 1.29× | 123.4 (tokie) | 123.2 | 1.00× |
-| `bert-base-uncased` | English documentation as short texts | 63.0 (tokie) | **100.4** | 1.59× | 69.1 (tokie) | **89.4** | 1.29× |
-| `bert-base-uncased` | Source code as one document | 75.9 (tokie) | **124.9** | 1.65× | 110.5 (tokie) | **146.4** | 1.32× |
-| `bert-base-uncased` | Source code as short texts | 66.8 (tokie) | **117.2** | 1.75× | 67.3 (tokie) | **109.0** | 1.62× |
+| `cl100k_base` | Japanese novel as one document | 48.7 (Quicktok) | **62.5** | 1.28× | 38.2 (Quicktok) | **58.1** | 1.52× |
+| `cl100k_base` | Japanese novel as short texts | 77.8 (splintr-rs) | **154.6** | 1.99× | 68.8 (splintr-rs) | **156.7** | 2.28× |
+| `cl100k_base` | English documentation as one document | 72.4 (Quicktok) | **102.4** | 1.41× | 81.7 (Quicktok) | **187.2** | 2.29× |
+| `cl100k_base` | English documentation as short texts | 72.9 (splintr-rs) | **129.6** | 1.78× | 78.9 (splintr-rs) | **90.3** | 1.15× |
+| `cl100k_base` | Source code as one document | 84.2 (Quicktok) | **133.1** | 1.58× | 87.2 (Quicktok) | **242.4** | 2.78× |
+| `cl100k_base` | Source code as short texts | 76.9 (Quicktok) | **157.1** | 2.04× | 86.8 (splintr-rs) | **112.0** | 1.29× |
+| `o200k_base` | Japanese novel as one document | 38.6 (Quicktok) | **57.4** | 1.49× | 32.8 (Quicktok) | **52.8** | 1.61× |
+| `o200k_base` | Japanese novel as short texts | 94.1 (splintr-rs) | **197.4** | 2.10× | 72.5 (splintr-rs) | **257.0** | 3.54× |
+| `o200k_base` | English documentation as one document | 63.4 (Quicktok) | **106.9** | 1.69× | 77.7 (Quicktok) | **175.4** | 2.26× |
+| `o200k_base` | English documentation as short texts | 58.5 (splintr-rs) | **101.4** | 1.73× | 72.0 (splintr-rs) | **87.8** | 1.22× |
+| `o200k_base` | Source code as one document | 61.4 (Quicktok) | **129.2** | 2.10× | 86.6 (Quicktok) | **248.9** | 2.87× |
+| `o200k_base` | Source code as short texts | 71.8 (splintr-rs) | **114.9** | 1.60× | 78.3 (splintr-rs) | **108.7** | 1.39× |
+| `bert-base-uncased` | Japanese novel as one document | 51.0 (tokie) | **55.0** | 1.08× | 44.2 (tokie) | **89.3** | 2.02× |
+| `bert-base-uncased` | Japanese novel as short texts | 54.4 (tokie) | **76.5** | 1.41× | 53.3 (tokie) | **106.3** | 2.00× |
+| `bert-base-uncased` | English documentation as one document | 91.7 (tokie) | **118.8** | 1.30× | 102.6 (tokie) | **121.7** | 1.19× |
+| `bert-base-uncased` | English documentation as short texts | 65.5 (tokie) | **101.1** | 1.54× | 55.3 (tokie) | **69.5** | 1.26× |
+| `bert-base-uncased` | Source code as one document | 92.3 (tokie) | **130.3** | 1.41× | 94.1 (tokie) | **152.4** | 1.62× |
+| `bert-base-uncased` | Source code as short texts | 67.9 (tokie) | **129.1** | 1.90× | 57.2 (tokie) | **89.9** | 1.57× |
 
-On the same runners, `tiktoken` encoded these documents at 11.9 to 21.4 MiB/s, Hugging Face `tokenizers` encoded `bert-base-uncased` at 1.3 to 3.2 MiB/s, and chat prompts encoded at 68.8 to 75.6 MiB/s for Qwen2.5 (`tokenizers`: 2.7 to 4.0) and 24.3 to 25.9 MiB/s for TinyLlama (`tokenizers`: 3.6 to 4.4).
+On the same runners, `tiktoken` encoded these documents at 7.3 to 20.1 MiB/s, Hugging Face `tokenizers` encoded `bert-base-uncased` at 1.1 to 3.0 MiB/s, and chat prompts encoded at 59.9 to 64.5 MiB/s for Qwen2.5 (`tokenizers`: 2.3 to 3.6) and 22.2 to 24.3 MiB/s for TinyLlama (`tokenizers`: 3.3 to 3.9).
 
 In 0.3.1, splintr-rs was as fast as `pulsetok` on Japanese short texts with `cl100k_base` and faster with `o200k_base`: it keeps every piece it has seen, while `pulsetok` kept a fixed cache of 4,096 pieces per encoder. The piece cache now keeps variable-length records, 4 MiB per encoder by default, which hold every piece of the novel, and pieces of up to 512 bytes. Whole documents are also faster than in 0.3.1, since a document repeats many of its pieces.
 
-With eight requested threads and the caches cleared before every call, `pulsetok` C encoded the section 3 source code (1 MiB, not repeated within a call) at 244 MiB/s for `cl100k_base` and 170 MiB/s for `o200k_base` on the macOS runner (3 CPUs), and at 323 and 327 MiB/s on the Linux runner (4 vCPUs). In 0.3.1 it was 171 and 190 MiB/s on macOS and 216 and 224 MiB/s on Linux. Parallel encoding now splits text into at most as many chunks of lines as there are CPUs, and a source-code piece that starts with an ASCII byte is found without the general Unicode scanner. Gigatoken's parallel encoder, with its smallest cache budget, ran at 395 to 415 MiB/s on the same input, but it keeps its cache across calls, so it is not measured under the same conditions.
+With eight requested threads and the caches cleared before every call, `pulsetok` C encoded the section 3 source code (1 MiB, not repeated within a call) on the macOS runner (3 CPUs) at 244 and 155 MiB/s for `cl100k_base` and 170 and 310 MiB/s for `o200k_base` in two runs ([48326625713](https://github.com/t-k/pulsetok/actions/runs/48326625713) and [48333711762](https://github.com/t-k/pulsetok/actions/runs/48333711762)), and on the Linux runner (4 vCPUs) at 323 and 375 MiB/s for `cl100k_base` and 327 and 287 MiB/s for `o200k_base`. In 0.3.1 it was 171 and 190 MiB/s on macOS and 216 and 224 MiB/s on Linux. Parallel encoding now splits text into at most as many chunks of lines as there are CPUs, and a source-code piece that starts with an ASCII byte is found without the general Unicode scanner. Gigatoken's parallel encoder, with its smallest cache budget, ran at 289 to 415 MiB/s on the same input, but it keeps its cache across calls, so it is not measured under the same conditions. With so few cores, these eight-thread results move by up to a factor of two between runs.
 
 ## Reproducing
 

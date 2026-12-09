@@ -492,7 +492,7 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
      adjacent tokens of corpus windows, each left token against the prefix chain of its right neighbour (the
      pairs backtracking tries), random usable pairs, and the canonical split of a random token with its right
      half stepped down the prefix chain (the split itself is never valid: it merges into the token). */
-  unsigned long n_pairs = 0UL, n_valid = 0UL;
+  unsigned long n_pairs = 0UL, n_valid = 0UL, n_absent = 0UL, n_filter_fp = 0UL;
   for (int round = 0; round < 4; round++) {
     size_t iters = (round == 2) ? 200000U : (round == 3) ? 100000U : 20000U;
     for (size_t it = 0U; it < iters; it++) {
@@ -534,7 +534,17 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
       n_pairs++;
       n_valid += want ? 1UL : 0UL;
       if (got != want) BTC_FAIL("pair (%u, %u): valid %d, want %d", l, r, got, want);
+      if (ptok_bt_canonical_merge(bt, l, r) == PTOK_RANK_NONE) {
+        n_absent++;
+        n_filter_fp += ptok_bt_canon_filter_may_contain(bt, l, r) ? 1UL : 0UL;
+      }
     }
+  }
+
+  /* 4b. The pair-table filter keeps its point: it passes few of the pairs that are not canonical splits (about 2%
+     at 10 bits a pair; a filter too small for the vocabulary passes most). */
+  if (n_absent >= 1000UL && n_filter_fp * 10UL > n_absent) {
+    BTC_FAIL("pair filter passes %lu of %lu pairs that are not canonical splits", n_filter_fp, n_absent);
   }
 
   /* 5. The encoder on random byte windows (cut anywhere, so pieces the pre-tokenizer never makes), with and
@@ -561,9 +571,9 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
     }
   }
 #undef BTC_FAIL
-  printf("bt-check %s: %u ids, %lu usable, %lu pairs (%lu valid), %zu longest-prefix positions, %lu windows "
-         "(%lu by backtracking): %lu failures\n",
-         ptok_path, n_ids, n_usable, n_pairs, n_valid, lp_end, n_windows, n_bt_used, failures);
+  printf("bt-check %s: %u ids, %lu usable, %lu pairs (%lu valid, filter passes %lu of %lu absent), %zu "
+         "longest-prefix positions, %lu windows (%lu by backtracking): %lu failures\n",
+         ptok_path, n_ids, n_usable, n_pairs, n_valid, n_filter_fp, n_absent, lp_end, n_windows, n_bt_used, failures);
   free(cat);
   free(start);
   free(tok2);

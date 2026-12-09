@@ -1460,10 +1460,18 @@ static inline uint64_t bt_canon_filter_bits(uint64_t h) {
   return (1ULL << (h & 63U)) | (1ULL << ((h >> 6U) & 63U)) | (1ULL << ((h >> 12U) & 63U));
 }
 
-static uint32_t bt_canon_get(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+static inline bool bt_canon_filter_has(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
   uint64_t fh = bt_canon_filter_hash(((uint64_t)left << 32U) | (uint64_t)right);
   uint64_t bits = bt_canon_filter_bits(fh);
-  if ((bt->canon_filter[(uint32_t)(fh >> 32U) & bt->canon_filter_mask] & bits) != bits) {
+  return (bt->canon_filter[(uint32_t)(fh >> 32U) & bt->canon_filter_mask] & bits) == bits;
+}
+
+bool ptok_bt_canon_filter_may_contain(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+  return bt_canon_filter_has(bt, left, right);
+}
+
+static uint32_t bt_canon_get(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right) {
+  if (!bt_canon_filter_has(bt, left, right)) {
     return PTOK_RANK_NONE;
   }
   uint32_t h = bt_mix32(((uint64_t)left << 32U) | (uint64_t)right) & bt->canon_mask;
@@ -1926,7 +1934,7 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
       uint32_t parent = (key - 1U) >> 8U;
       uint32_t b0 = (key - 1U) & 0xFFU;
       uint32_t n1 = bt->edges[k].child;
-      if (pass == 1 && bt->node_tok[n1] != PTOK_RANK_NONE) {
+      if (bt->node_tok[n1] != PTOK_RANK_NONE) {
         flags[parent] |= PTOK_BT_FLAG_PARTIAL;
       }
       for (uint32_t b1 = 0x80U; b1 <= 0xBFU; b1++) {
@@ -1934,7 +1942,7 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
         if (n2 == 0U) {
           continue;
         }
-        if (pass == 1 && bt->node_tok[n2] != PTOK_RANK_NONE) {
+        if (bt->node_tok[n2] != PTOK_RANK_NONE) {
           flags[parent] |= PTOK_BT_FLAG_PARTIAL;
         }
         for (uint32_t b2 = 0x80U; b2 <= 0xBFU; b2++) {

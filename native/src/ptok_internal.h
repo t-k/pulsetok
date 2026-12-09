@@ -724,6 +724,8 @@ void ptok_bt_tables_free(ptok_bt_tables_t *bt);
 bool ptok_bt_valid_pair(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
 uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes, size_t len);
 /* The token whose canonical split is (left, right), or `PTOK_RANK_NONE`. */
+/* False when the pair-table filter rules (left, right) out; true for every canonical split. */
+bool ptok_bt_canon_filter_may_contain(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
 uint32_t ptok_bt_canonical_merge(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
 /* The trie child of a node value along one byte (a node value with flags, 0 if none). */
 uint32_t ptok_bt_child(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte);

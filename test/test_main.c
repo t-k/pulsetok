@@ -1696,6 +1696,7 @@ static ptok_vocab_t *build_bt_fixture_vocab(void) {
     {{0x80U, 0xE3U, 0x81U}, 3U, 267U},                      /* dab = d + ab */
     {{0x82U, 0x82U, 0x82U, 0x82U}, 4U, 268U},               /* cccc = cc + cc */
     {{(uint8_t)'x', 0xE3U}, 2U, 269U},                      /* xa */
+    {{0xFFU, 0xE3U}, 2U, 270U},                             /* byte 0xFF, then a: the walk flags of the last root child */
   };
   char *buf = (char *)malloc(32768U);
   assert(buf != NULL);
@@ -1787,6 +1788,9 @@ static void test_bt_tables_and_encoder_match_reference(void) {
     {{0xE3U, 0xE3U, 0xE3U, 0xE3U}, 4U, 260U},
     {{(uint8_t)'x', 0xE3U}, 2U, 269U},
     {{0x82U}, 1U, 0x82U},
+    /* Bytes past the end that would complete a character are not read. */
+    {{0xE3U, 0x81U, 0x82U}, 2U, 257U},
+    {{0xE3U, 0x81U, 0x82U, 0xE3U, 0x81U, 0x82U}, 5U, 258U},
   };
   for (size_t i = 0U; i < sizeof(longest) / sizeof(longest[0]); i++) {
     assert(ptok_bt_longest_prefix(bt, longest[i].s, longest[i].n) == longest[i].want);

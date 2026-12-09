@@ -1466,6 +1466,7 @@ static inline uint32_t bt_edge_home(uint32_t key, uint32_t edge_mask) {
 }
 
 static inline uint32_t bt_edge_get(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte) {
+  node &= PTOK_BT_NODE_MASK;
   if (node == 0U) {
     return bt->root_child[byte];
   }
@@ -1484,6 +1485,10 @@ static inline uint32_t bt_edge_get(const ptok_bt_tables_t *bt, uint32_t node, ui
     }
     b = (b + PTOK_BT_EDGE_BUCKET) & bt->edge_mask;
   }
+}
+
+uint32_t ptok_bt_child(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte) {
+  return bt_edge_get(bt, node, byte);
 }
 
 static void bt_edge_put(ptok_bt_edge_t *edges, uint32_t edge_mask, uint32_t key, uint32_t child) {
@@ -1585,16 +1590,24 @@ uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes
 #endif
   while (i < len) {
 #if PTOK_BT_UTF8_TABLES
-    /* A whole 3-byte character in one lookup when the trie has its full path; otherwise one byte at a time. */
+    /* A whole 3-byte character in one lookup when the trie has its full path; otherwise one byte at a time. The
+       node's filter rules out most characters without a lookup. Without the character edge, the bytes of the
+       character can only reach a token ending inside it, and with no such token below the node the walk ends. */
     if (len - i >= 3U && bt_is_utf8_3(bytes + i)) {
-      const ptok_bt_char_edge_t *ce = bt_char_get(bt, node, bt_utf8_3_idx(bytes + i));
-      if (ce != NULL) {
-        if (ce->best != PTOK_RANK_NONE) {
-          best = ce->best;
+      uint32_t idx = bt_utf8_3_idx(bytes + i);
+      if ((node & ptok_bt_char_filter_bit(idx)) != 0U) {
+        const ptok_bt_char_edge_t *ce = bt_char_get(bt, node & PTOK_BT_NODE_MASK, idx);
+        if (ce != NULL) {
+          if (ce->best != PTOK_RANK_NONE) {
+            best = ce->best;
+          }
+          node = ce->child;
+          i += 3U;
+          continue;
         }
-        node = ce->child;
-        i += 3U;
-        continue;
+      }
+      if ((node & PTOK_BT_FLAG_PARTIAL) == 0U) {
+        break;
       }
     }
 #endif
@@ -1602,8 +1615,9 @@ uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes
     if (node == 0U) {
       break;
     }
-    if (bt->node_tok[node] != PTOK_RANK_NONE) {
-      best = bt->node_tok[node];
+    uint32_t t = bt->node_tok[node & PTOK_BT_NODE_MASK];
+    if (t != PTOK_RANK_NONE) {
+      best = t;
     }
     i++;
   }
@@ -1859,7 +1873,12 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
   }
 
   /* 5. Character edges: every non-root node with a full 3-byte UTF-8 path below it. Counted first, then placed
-     at load factor <= 1/2. */
+     at load factor <= 1/2. The second pass also collects each node's walk flags. */
+  uint32_t *flags = NULL;
+  if (ok) {
+    flags = (uint32_t *)calloc(bt->n_nodes, sizeof(uint32_t));
+    ok = flags != NULL;
+  }
   for (int pass = 0; ok && pass < 2; pass++) {
     uint32_t count = 0U;
     for (uint32_t k = 0U; k <= bt->edge_mask; k++) {
@@ -1870,10 +1889,16 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
       uint32_t parent = (key - 1U) >> 8U;
       uint32_t b0 = (key - 1U) & 0xFFU;
       uint32_t n1 = bt->edges[k].child;
+      if (pass == 1 && bt->node_tok[n1] != PTOK_RANK_NONE) {
+        flags[parent] |= PTOK_BT_FLAG_PARTIAL;
+      }
       for (uint32_t b1 = 0x80U; b1 <= 0xBFU; b1++) {
         uint32_t n2 = bt_edge_get(bt, n1, (uint8_t)b1);
         if (n2 == 0U) {
           continue;
+        }
+        if (pass == 1 && bt->node_tok[n2] != PTOK_RANK_NONE) {
+          flags[parent] |= PTOK_BT_FLAG_PARTIAL;
         }
         for (uint32_t b2 = 0x80U; b2 <= 0xBFU; b2++) {
           uint32_t n3 = bt_edge_get(bt, n2, (uint8_t)b2);
@@ -1898,6 +1923,7 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
               }
               b = (b + 2U) & bt->char_mask;
             }
+            flags[parent] |= ptok_bt_char_filter_bit(idx);
             bt->char_edges[b].node_plus1 = parent + 1U;
             bt->char_edges[b].idx = idx;
             bt->char_edges[b].child = n3;
@@ -1916,6 +1942,27 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
       bt->char_mask = cap - 1U;
     }
   }
+
+  /* 6. Every stored node value carries the flags of its node. */
+  if (ok) {
+    for (uint32_t b = 0U; b < 256U; b++) {
+      bt->root_child[b] |= flags[bt->root_child[b]];
+    }
+    for (uint32_t k = 0U; k <= bt->edge_mask; k++) {
+      if (bt->edges[k].key != 0U) {
+        bt->edges[k].child |= flags[bt->edges[k].child];
+      }
+    }
+    for (uint32_t idx = 0U; idx < 65536U; idx++) {
+      bt->utf8_3_node[idx] |= flags[bt->utf8_3_node[idx]];
+    }
+    for (uint32_t k = 0U; k <= bt->char_mask; k++) {
+      if (bt->char_edges[k].node_plus1 != 0U) {
+        bt->char_edges[k].child |= flags[bt->char_edges[k].child];
+      }
+    }
+  }
+  free(flags);
 #endif
 
   free(usable);

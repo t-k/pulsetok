@@ -389,6 +389,23 @@ struct ptok_vocab {
 #define PTOK_BT_EDGE_INIT_CAP 1024U
 #endif
 #endif
+/* Node values stored in the trie (`root_child`, edge children, `utf8_3_node`, character-edge children) carry the
+   node in their low `PTOK_BT_NODE_BITS` bits and, with the UTF-8 tables, walk flags of that node above:
+   - bits 23..30, a filter of the 3-byte UTF-8 characters with a full path below the node (one bit per character,
+     chosen by `ptok_bt_char_filter_bit`); a clear bit means no character edge for that character;
+   - bit 31 (`PTOK_BT_FLAG_PARTIAL`), set when a token ends one or two bytes below the node, inside a 3-byte
+     character (a lead byte, then a continuation byte).
+   A walk at a node whose next input is a 3-byte character with no character edge can only find such a token
+   below it, so with the bit clear the walk ends without touching the edge tables. */
+#define PTOK_BT_NODE_BITS 23U
+#define PTOK_BT_NODE_MASK ((1U << PTOK_BT_NODE_BITS) - 1U)
+#define PTOK_BT_FLAG_PARTIAL 0x80000000U
+#if PTOK_BT_MAX_NODES > (1U << 23)
+#error "PTOK_BT_MAX_NODES must fit in PTOK_BT_NODE_BITS"
+#endif
+static inline uint32_t ptok_bt_char_filter_bit(uint32_t idx) {
+  return 1U << (PTOK_BT_NODE_BITS + ((idx * 0x9E3779B1U) >> 29U));
+}
 typedef struct ptok_bt_pair_slot {
   uint32_t left;
   uint32_t right;
@@ -701,6 +718,8 @@ const ptok_bt_tables_t *ptok_vocab_get_bt_tables(const ptok_vocab_t *vocab);
 void ptok_bt_tables_free(ptok_bt_tables_t *bt);
 bool ptok_bt_valid_pair(const ptok_bt_tables_t *bt, uint32_t left, uint32_t right);
 uint32_t ptok_bt_longest_prefix(const ptok_bt_tables_t *bt, const uint8_t *bytes, size_t len);
+/* The trie child of a node value along one byte (a node value with flags, 0 if none). */
+uint32_t ptok_bt_child(const ptok_bt_tables_t *bt, uint32_t node, uint8_t byte);
 ptok_status_t ptok_bt_encode_piece(
   const ptok_vocab_t *vocab,
   ptok_encoder_t *opt_enc,

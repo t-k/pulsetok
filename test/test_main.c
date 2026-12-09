@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "ptok_internal.h"
+#include "../tools/bt_flags_check.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
@@ -1778,6 +1779,23 @@ static void test_bt_tables_and_encoder_match_reference(void) {
   for (size_t i = 0U; i < sizeof(longest) / sizeof(longest[0]); i++) {
     assert(ptok_bt_longest_prefix(bt, longest[i].s, longest[i].n) == longest[i].want);
   }
+  /* The walk flags in the node values match the vocabulary. In this fixture: "abc" has the character "abc" below
+     it, and "a", "c", "bc", "d", and "x" each end a token one byte later with the lead byte "a". */
+  char flag_msg[160];
+  assert(bt_flags_check(v, bt, flag_msg, sizeof(flag_msg)) == 0U);
+#if PTOK_BT_UTF8_TABLES
+  {
+    static const uint8_t abc[3] = {0xE3U, 0x81U, 0x82U};
+    uint32_t n_abc = 0U;
+    for (int k = 0; k < 3; k++) {
+      n_abc = ptok_bt_child(bt, n_abc, abc[k]);
+    }
+    assert((n_abc & ~PTOK_BT_NODE_MASK) == ptok_bt_char_filter_bit(0x3042U)); /* U+3042 is E3 81 82 */
+    assert((ptok_bt_child(bt, 0U, 0xE3U) & PTOK_BT_FLAG_PARTIAL) != 0U);
+    assert((ptok_bt_child(bt, 0U, 0x82U) & PTOK_BT_FLAG_PARTIAL) != 0U);
+    assert((ptok_bt_child(bt, 0U, 0x81U) & ~PTOK_BT_NODE_MASK) == 0U); /* "b": only "bc" below it */
+  }
+#endif
 
   /* Pair validity equals "the two tokens' bytes encode back to exactly these two tokens", for every pair. */
   for (uint32_t l = 0U; l <= v->max_token_id; l++) {

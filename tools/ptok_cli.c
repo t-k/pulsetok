@@ -4,6 +4,7 @@
 
 #include "pulsetok.h"
 #include "ptok_internal.h"
+#include "bt_flags_check.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -442,6 +443,13 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
     for (uint32_t b = 0U; b < 256U; b++) edges += (bt->root_child[b] != 0U) ? 1U : 0U;
     for (uint32_t k = 0U; k <= bt->edge_mask; k++) edges += (bt->edges[k].key != 0U) ? 1U : 0U;
     if (edges + 1U != bt->n_nodes) BTC_FAIL("%u edges for %u nodes", edges, bt->n_nodes);
+  }
+
+  /* 1c. The walk flags in the node values match the vocabulary. */
+  {
+    char msg[200];
+    size_t bad = bt_flags_check(v, bt, msg, sizeof(msg));
+    if (bad != 0U) BTC_FAIL("%zu node values with wrong walk flags; first: %s", bad, msg);
   }
 
   /* 2. Next shorter usable prefix of each usable token. */

@@ -79,19 +79,22 @@ void proof_pretok_r50k(void) { check_pretok_profile(PTOK_PROFILE_R50K); }
 /* The ASCII paths of the cl100k and o200k entry points return what the general scanner returns, for every
    byte string of up to PTOK_CBMC_ASCII_LEN bytes and every position. */
 #ifndef PTOK_CBMC_ASCII_LEN
-#define PTOK_CBMC_ASCII_LEN 4U
+#define PTOK_CBMC_ASCII_LEN 6U
 #endif
 static void check_ascii_pretok(bool o200k) {
+  uint8_t buf[PTOK_CBMC_ASCII_LEN];
+  for (size_t i = 0U; i < PTOK_CBMC_ASCII_LEN; i++) {
+    buf[i] = nondet_u8();
+  }
   size_t len = nondet_size();
   __CPROVER_assume(len >= 1U && len <= PTOK_CBMC_ASCII_LEN);
-  uint8_t *text = (uint8_t *)malloc(len);
-  __CPROVER_assume(text != NULL);
+  /* The input ends at the end of the array, so a read past the input is out of bounds. */
+  const uint8_t *text = buf + (PTOK_CBMC_ASCII_LEN - len);
   size_t pos = nondet_size();
   __CPROVER_assume(pos < len);
   size_t general = ptok_pretok_next_piece(o200k ? PTOK_PROFILE_O200K : PTOK_PROFILE_CL100K, text, len, pos, NULL);
   size_t fast = o200k ? ptok_pretok_next_o200k_bytes(text, len, pos) : ptok_pretok_next_cl100k_bytes(text, len, pos);
   assert(fast == general);
-  free(text);
 }
 void proof_ascii_pretok_cl100k(void) { check_ascii_pretok(false); }
 void proof_ascii_pretok_o200k(void) { check_ascii_pretok(true); }

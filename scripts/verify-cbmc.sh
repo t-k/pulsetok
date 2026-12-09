@@ -216,10 +216,10 @@ for fn in proof_pretok_r50k proof_pretok_cl100k proof_pretok_o200k proof_pretok_
   schedule_harness "$fn" 0 "$BPE_BYTES_ONLY" "--unwind 6"
 done
 
-# 5b: The ASCII paths of the cl100k and o200k entry points match the general scanner on every input of up to 4 bytes
+# 5b: The ASCII paths of the cl100k and o200k entry points match the general scanner on every input of up to 6 bytes
 for fn in proof_ascii_pretok_cl100k proof_ascii_pretok_o200k; do
   schedule_harness "$fn" 0 "$BPE_BYTES_ONLY -DPTOK_CBMC_ASCII_PRETOK=1" \
-    "--unwind 6"
+    "--unwind 8"
 done
 
 # 6: Symbolic 0..4-byte stack vs lazy-heap BPE equivalence & round-trip

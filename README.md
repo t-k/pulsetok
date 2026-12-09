@@ -37,6 +37,8 @@ counts = enc.count_batch(["doc 1", "doc 2"], num_threads=8)
 
 The first use of an encoding downloads its `.tiktoken` file, checks its SHA-256, and caches it. `TIKTOKEN_CACHE_DIR` and `DATA_GYM_CACHE_DIR` work as they do in `tiktoken`.
 
+Each encoder caches the tokens of the pieces it has encoded, in 4 MiB by default. `enc.set_cache_bytes(64 << 20)` sets the size and `enc.set_cache_bytes(0)` turns the cache off. `get_encoding` and `encoding_for_model` return a shared `Encoding`, so a size set on it applies to all its users.
+
 ### Load a Hugging Face tokenizer
 
 ```python
@@ -173,7 +175,7 @@ int main(void) {
 cc -std=c11 -O2 example.c pulsetok.c -o example
 ```
 
-`pulsetok.h` also declares loaders for `.tiktoken` files, precompiled `.ptok` images that load with `mmap`, special-token policies, and multi-thread encoding.
+`pulsetok.h` also declares loaders for `.tiktoken` files, precompiled `.ptok` images that load with `mmap`, special-token policies, multi-thread encoding, and reusable encoders whose piece cache size `ptok_encoder_set_cache_bytes` sets.
 
 ## Verification
 

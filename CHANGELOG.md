@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `Encoding.set_cache_bytes(n_bytes)` and `Encoding.cache_bytes` set and read the size of an encoder's piece cache; `Tokenizer` has the same two. In C, `ptok_encoder_set_cache_bytes` and `ptok_encoder_cache_bytes`. The default is 4 MiB; 0 turns the cache off, sizes below 4 KiB are raised to 4 KiB, and sizes above 1 GiB are refused. The workers of parallel and batch calls use the same size. `get_encoding` returns a shared `Encoding`, so a size set on it applies to all its users.
+
+### Changed
+
+- The piece cache keeps the tokens of each piece as a variable-length record in a ring, with a third of its bytes for a 4-way index, instead of 4,096 fixed slots of 396 bytes (1.5 MiB). It also holds pieces of up to 512 bytes instead of 128. With the default 4 MiB, one encoder keeps every piece of the benchmark's Japanese novel (about 17,700 pieces), so short texts that repeat its phrases are encoded from the cache: in C, `cl100k_base` and `o200k_base` take about a quarter of the cycles of 0.3.1 on the novel split into short texts. Each encoder uses up to 4 MiB for the cache, allocated when the encoder is created; memory pages are touched only as the cache fills.
+- The OpenAI pre-tokenizers check Unicode categories inline, and decode 3-byte UTF-8 characters inline in their letter loops. On the Japanese novel this saves about 10% of instructions.
+
 ## [0.3.1] - 2026-12-09
 
 This release makes Japanese and other text without spaces much faster. Token IDs are unchanged.

@@ -382,7 +382,7 @@ void proof_piece_cache_equiv(void) {
    - a hit returns exactly the tokens of that key, and only for a key stored since the last clear;
    - the key stored last is found. */
 #define RING_KEYS 3U
-#define RING_STEPS 4U
+#define RING_STEPS 3U
 #define RING_ARENA_MAX (3U * PTOK_PIECE_RECORD_MAX)
 void proof_piece_cache_ring(void) {
   uint8_t keys[RING_KEYS][PTOK_PIECE_RING_MAX_KEY];

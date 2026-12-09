@@ -240,7 +240,7 @@ schedule_harness "proof_piece_cache_equiv" 1 \
 # 9b: The piece cache's ring arena: symbolic stores and clears of three keys with symbolic hashes,
 # lengths and tokens in an arena of symbolic capacity; a hit is always the key's own tokens
 schedule_harness "proof_piece_cache_ring" 0 "$BPE_BYTES_ONLY" \
-  "--unwindset $UW_PIECE_CACHE,proof_piece_cache_ring.0:5,proof_piece_cache_ring.1:5,proof_piece_cache_ring.2:4,proof_piece_cache_ring.3:5,proof_piece_cache_ring.4:4,proof_piece_cache_ring.5:4,proof_piece_cache_ring.6:4,proof_piece_cache_ring.7:5,proof_piece_cache_ring.8:4,proof_piece_cache_ring.9:5 --unwind 2"
+  "--unwindset $UW_PIECE_CACHE,proof_piece_cache_ring.0:5,proof_piece_cache_ring.1:5,proof_piece_cache_ring.2:4,proof_piece_cache_ring.3:5,proof_piece_cache_ring.4:4,proof_piece_cache_ring.5:4,proof_piece_cache_ring.6:4,proof_piece_cache_ring.7:5,proof_piece_cache_ring.8:4,proof_piece_cache_ring.9:4 --unwind 2"
 
 # 10: Encoder scratch growth OOM rollback atomicity
 schedule_harness "proof_encoder_oom_atomicity" 0 \

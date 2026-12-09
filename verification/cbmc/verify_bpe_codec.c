@@ -385,29 +385,29 @@ void proof_piece_cache_equiv(void) {
 #define RING_STEPS 4U
 #define RING_ARENA_MAX (3U * PTOK_PIECE_RECORD_MAX)
 void proof_piece_cache_ring(void) {
-  uint8_t keys[RING_KEYS][PTOK_PIECE_CACHE_MAX_KEY];
+  uint8_t keys[RING_KEYS][PTOK_PIECE_RING_MAX_KEY];
   size_t key_len[RING_KEYS];
-  uint32_t toks[RING_KEYS][PTOK_PIECE_CACHE_MAX_TOKS];
+  uint32_t toks[RING_KEYS][PTOK_PIECE_RING_MAX_TOKS];
   size_t n_toks[RING_KEYS];
   uint32_t h[RING_KEYS];
   for (size_t k = 0U; k < RING_KEYS; k++) {
-    for (size_t i = 0U; i < PTOK_PIECE_CACHE_MAX_KEY; i++) {
+    for (size_t i = 0U; i < PTOK_PIECE_RING_MAX_KEY; i++) {
       keys[k][i] = nondet_u8();
     }
-    for (size_t i = 0U; i < PTOK_PIECE_CACHE_MAX_TOKS; i++) {
+    for (size_t i = 0U; i < PTOK_PIECE_RING_MAX_TOKS; i++) {
       toks[k][i] = nondet_u32();
     }
     key_len[k] = nondet_size();
-    __CPROVER_assume(key_len[k] >= 1U && key_len[k] <= PTOK_PIECE_CACHE_MAX_KEY);
+    __CPROVER_assume(key_len[k] >= 1U && key_len[k] <= PTOK_PIECE_RING_MAX_KEY);
     n_toks[k] = nondet_size();
-    __CPROVER_assume(n_toks[k] <= PTOK_PIECE_CACHE_MAX_TOKS);
+    __CPROVER_assume(n_toks[k] <= PTOK_PIECE_RING_MAX_TOKS);
     h[k] = nondet_u32(); /* any hash, colliding or not */
   }
   /* Distinct keys (different bytes or lengths) may share a hash; the same key always has the same hash. */
   for (size_t a = 0U; a < RING_KEYS; a++) {
     for (size_t b = a + 1U; b < RING_KEYS; b++) {
       bool same = key_len[a] == key_len[b];
-      for (size_t i = 0U; i < PTOK_PIECE_CACHE_MAX_KEY; i++) {
+      for (size_t i = 0U; i < PTOK_PIECE_RING_MAX_KEY; i++) {
         if (i < key_len[a] && keys[a][i] != keys[b][i]) {
           same = false;
         }

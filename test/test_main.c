@@ -679,25 +679,27 @@ static void test_piece_cache_sizes_and_churn(void) {
   assert(ptok_encoder_cache_bytes(enc) == PTOK_PIECE_CACHE_MIN_BYTES);
   assert(enc->piece_cache.arena_cap >= PTOK_PIECE_RECORD_MAX && enc->piece_cache.arena_cap % 4U == 0U);
 
-  /* Pieces of 3..130 letters from a small alphabet, many distinct and some repeated, so that a 4 KiB
-     cache wraps its arena many times and replaces entries in full buckets. */
+  /* Pieces of 3..602 letters from a small alphabet, many distinct and some repeated, so that a 4 KiB
+     cache wraps its arena many times and replaces entries in full buckets. Pieces of up to 128 bytes are
+     staged by the encoder, those of 129..512 bytes are copied from the output, and longer ones go to the
+     large-piece cache. */
   static const size_t sizes[] = {0U, 1U, 4096U, 6000U, 65536U, PTOK_PIECE_CACHE_DEFAULT_BYTES};
   uint32_t seed = 12345U;
-  uint8_t text[4096];
+  static uint8_t text[16384];
   size_t text_len = 0U;
-  while (text_len + 132U < sizeof(text)) {
+  while (text_len + 604U < sizeof(text)) {
     seed = seed * 1103515245U + 12345U;
-    size_t n = 3U + (size_t)((seed >> 8U) % 128U);
+    size_t n = 3U + (size_t)((seed >> 8U) % 600U);
     for (size_t i = 0U; i < n; i++) {
       seed = seed * 1103515245U + 12345U;
       text[text_len++] = (uint8_t)("abcde"[(seed >> 16U) % 5U]);
     }
     text[text_len++] = ' ';
   }
-  static uint32_t want[4096];
-  static uint32_t got[4096];
+  static uint32_t want[16384];
+  static uint32_t got[16384];
   size_t want_n = 0U;
-  assert(ptok_encode_ordinary(v, text, text_len, want, 4096U, &want_n) == PTOK_OK);
+  assert(ptok_encode_ordinary(v, text, text_len, want, 16384U, &want_n) == PTOK_OK);
   for (size_t si = 0U; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
     assert(ptok_encoder_set_cache_bytes(enc, sizes[si]) == PTOK_OK);
     assert((ptok_encoder_cache_bytes(enc) == 0U) == (sizes[si] == 0U));
@@ -705,17 +707,21 @@ static void test_piece_cache_sizes_and_churn(void) {
     for (size_t round = 0U; round < 3U; round++) {
       /* Whole text, then each piece alone (hits after the first round), then a clear. */
       size_t got_n = 0U;
-      assert(ptok_encode_ordinary_reuse(enc, text, text_len, got, 4096U, &got_n) == PTOK_OK);
+      assert(ptok_encode_ordinary_reuse(enc, text, text_len, got, 16384U, &got_n) == PTOK_OK);
       assert(got_n == want_n && memcmp(got, want, want_n * sizeof(uint32_t)) == 0);
       size_t start = 0U;
       for (size_t i = 0U; i <= text_len; i++) {
         if (i == text_len || text[i] == ' ') {
-          uint32_t one[160];
-          uint32_t ref[160];
+          uint32_t one[640];
+          uint32_t ref[640];
           size_t one_n = 0U;
           size_t ref_n = 0U;
-          assert(ptok_encode_ordinary(v, text + start, i - start, ref, 160U, &ref_n) == PTOK_OK);
-          assert(ptok_encode_ordinary_reuse(enc, text + start, i - start, one, 160U, &one_n) == PTOK_OK);
+          assert(ptok_encode_ordinary(v, text + start, i - start, ref, 640U, &ref_n) == PTOK_OK);
+          assert(ptok_encode_ordinary_reuse(enc, text + start, i - start, one, 640U, &one_n) == PTOK_OK);
+          /* Counting only (no output) also gives the same count, from the cache or not. */
+          size_t count_n = 0U;
+          assert(ptok_encode_ordinary_reuse(enc, text + start, i - start, NULL, 0U, &count_n) ==
+                   (ref_n == 0U ? PTOK_OK : PTOK_ERR_BUFFER_TOO_SMALL) && count_n == ref_n);
           assert(one_n == ref_n && memcmp(one, ref, ref_n * sizeof(uint32_t)) == 0);
           start = i + 1U;
         }
@@ -733,17 +739,52 @@ static void test_piece_cache_sizes_and_churn(void) {
         last_len++;
       }
       size_t n = 0U;
-      assert(ptok_encode_ordinary_reuse(enc, last, last_len, got, 4096U, &n) == PTOK_OK);
-      assert(last_len >= 3U && (last_len > PTOK_PIECE_CACHE_MAX_KEY || piece_cache_holds(enc, last, last_len)));
+      assert(ptok_encode_ordinary_reuse(enc, last, last_len, got, 16384U, &n) == PTOK_OK);
+      assert(last_len >= 3U && (last_len > PTOK_PIECE_RING_MAX_KEY || piece_cache_holds(enc, last, last_len)));
       ptok_encoder_clear_cache(enc);
       assert(!piece_cache_holds(enc, last, last_len));
     }
   }
 
+  /* Near the lap limit: a clear, and a store that starts a new lap, both empty the index and restart the
+     lap count; records written before are not accepted afterwards. */
+  assert(ptok_encoder_set_cache_bytes(enc, 4096U) == PTOK_OK);
+  static const uint8_t piece9[] = "abcdeabcd";
+  for (size_t mode = 0U; mode < 2U; mode++) {
+    ptok_piece_cache_t *pc = &enc->piece_cache;
+    pc->lap = mode == 0U ? PTOK_PIECE_CACHE_LAP_LIMIT - 1U : PTOK_PIECE_CACHE_LAP_LIMIT;
+    pc->off = 0U;
+    size_t n = 0U;
+    assert(ptok_encode_ordinary_reuse(enc, piece9, 9U, got, 64U, &n) == PTOK_OK);
+    assert(piece_cache_holds(enc, piece9, 9U));
+    if (mode == 0U) {
+      ptok_encoder_clear_cache(enc); /* `lap + 2` would pass the limit */
+    } else {
+      pc->off = pc->arena_cap; /* full: the next store starts lap `limit + 1` */
+      uint8_t other[9];
+      memcpy(other, piece9, 9U);
+      other[0] = 'e';
+      assert(ptok_encode_ordinary_reuse(enc, other, 9U, got, 64U, &n) == PTOK_OK);
+      assert(piece_cache_holds(enc, other, 9U));
+    }
+    assert(pc->lap == PTOK_PIECE_CACHE_FIRST_LAP);
+    assert(!piece_cache_holds(enc, piece9, 9U));
+    size_t live = 0U;
+    for (size_t i = 0U; i < (size_t)pc->n_buckets * PTOK_PIECE_CACHE_WAYS; i++) {
+      live += pc->entries[i].lap != 0U;
+    }
+    assert(live == (mode == 0U ? 0U : 1U));
+    uint32_t ref[64];
+    size_t ref_n = 0U;
+    assert(ptok_encode_ordinary(v, piece9, 9U, ref, 64U, &ref_n) == PTOK_OK);
+    assert(ptok_encode_ordinary_reuse(enc, piece9, 9U, got, 64U, &n) == PTOK_OK);
+    assert(n == ref_n && memcmp(got, ref, n * sizeof(uint32_t)) == 0);
+  }
+
   /* The workers of the parallel encoder take the size, and their output matches. */
   assert(ptok_encoder_set_cache_bytes(enc, 4096U) == PTOK_OK);
   size_t par_n = 0U;
-  assert(ptok_encode_ordinary_parallel_reuse(enc, text, text_len, 4U, got, 4096U, &par_n) == PTOK_OK);
+  assert(ptok_encode_ordinary_parallel_reuse(enc, text, text_len, 4U, got, 16384U, &par_n) == PTOK_OK);
   assert(par_n == want_n && memcmp(got, want, want_n * sizeof(uint32_t)) == 0);
   ptok_encoder_free(enc);
   ptok_vocab_free(v);

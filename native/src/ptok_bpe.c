@@ -422,6 +422,11 @@ static inline size_t piece_record_bytes(size_t key_len, size_t n_toks) {
   return 4U * n_toks + ((key_len + 3U) & ~(size_t)3U);
 }
 
+/* Whether pieces of this length go to the ring cache rather than the large-piece cache. */
+static inline bool piece_in_ring(const ptok_encoder_t *enc, size_t piece_len) {
+  return enc->piece_cache.entries != NULL && piece_len <= PTOK_PIECE_RING_MAX_KEY;
+}
+
 static inline bool piece_entry_live(const ptok_piece_cache_t *pc, const ptok_piece_entry_t *e) {
   return e->lap == pc->lap || (e->lap + 1U == pc->lap && pc->off <= e->off);
 }
@@ -479,7 +484,7 @@ static inline const uint32_t *piece_cache_find(
 static void piece_cache_store(
   ptok_piece_cache_t *pc, uint32_t h32, const uint8_t *key, size_t key_len, const uint32_t *toks, size_t n_toks
 ) {
-  if (pc->entries == NULL || key_len > PTOK_PIECE_CACHE_MAX_KEY || n_toks > PTOK_PIECE_CACHE_MAX_TOKS) {
+  if (pc->entries == NULL || key_len > PTOK_PIECE_RING_MAX_KEY || n_toks > PTOK_PIECE_RING_MAX_TOKS) {
     return;
   }
   size_t rec_len = piece_record_bytes(key_len, n_toks);
@@ -532,7 +537,8 @@ static void piece_cache_release(ptok_piece_cache_t *pc) {
   memset(pc, 0, sizeof(*pc));
 }
 
-/* Sizes a cache to about `bytes` (an eighth for the index, the rest for the arena); 0 turns it off.
+/* Sizes a cache to about `bytes` (`1 / PTOK_PIECE_CACHE_INDEX_SHARE` for the index, the rest for the arena);
+   0 turns it off.
    `*out_bytes` is the size allocated. */
 static ptok_status_t piece_cache_alloc(ptok_piece_cache_t *pc, size_t bytes, size_t *out_bytes) {
   memset(pc, 0, sizeof(*pc));
@@ -544,7 +550,7 @@ static ptok_status_t piece_cache_alloc(ptok_piece_cache_t *pc, size_t bytes, siz
     bytes = PTOK_PIECE_CACHE_MIN_BYTES;
   }
   size_t bucket_bytes = PTOK_PIECE_CACHE_WAYS * sizeof(ptok_piece_entry_t);
-  size_t n_buckets = bytes / 8U / bucket_bytes;
+  size_t n_buckets = bytes / PTOK_PIECE_CACHE_INDEX_SHARE / bucket_bytes;
   if (n_buckets == 0U) {
     n_buckets = 1U;
   }
@@ -2477,7 +2483,8 @@ static bool large_cache_lookup(
   ptok_status_t *out_status,
   bool whole_input_only
 ) {
-  if (enc == NULL || piece_len <= PTOK_PIECE_CACHE_MAX_KEY || piece_len > PTOK_LARGE_CACHE_MAX_KEY) {
+  if (enc == NULL || piece_len <= PTOK_PIECE_CACHE_MAX_KEY || piece_len > PTOK_LARGE_CACHE_MAX_KEY ||
+      (!whole_input_only && piece_in_ring(enc, piece_len))) {
     return false;
   }
   uint32_t cgen = enc->cache_gen;
@@ -2516,7 +2523,8 @@ static void large_cache_store(
   bool whole_input
 ) {
   if (enc == NULL || out_tokens == NULL || end_wp > out_cap || end_wp < start_wp ||
-      piece_len <= PTOK_PIECE_CACHE_MAX_KEY || piece_len > PTOK_LARGE_CACHE_MAX_KEY) {
+      piece_len <= PTOK_PIECE_CACHE_MAX_KEY || piece_len > PTOK_LARGE_CACHE_MAX_KEY ||
+      (!whole_input && piece_in_ring(enc, piece_len))) {
     return;
   }
   size_t nt = end_wp - start_wp;
@@ -3255,9 +3263,10 @@ static inline ptok_status_t encode_piece_into(
   ptok_piece_cache_slot_t staging;
   staging.gen = 0U;
   ptok_piece_cache_slot_t *cache_slot = NULL;
+  bool store_from_out = false;
   uint32_t h32 = 0U;
   bool have_h32 = false;
-  if (opt_enc != NULL && opt_enc->piece_cache.entries != NULL && piece_len <= PTOK_PIECE_CACHE_MAX_KEY) {
+  if (opt_enc != NULL && piece_in_ring(opt_enc, piece_len)) {
     h32 = ptok_hash_bytes32(piece, piece_len);
     have_h32 = true;
     size_t nt = 0U;
@@ -3276,7 +3285,13 @@ static inline ptok_status_t encode_piece_into(
       *io_pos = next_wp;
       return PTOK_OK;
     }
-    cache_slot = &staging;
+    /* Pieces that fit the staging slot are staged by the encoder (also when only counting); longer ones
+       are copied from the output. */
+    if (piece_len <= PTOK_PIECE_CACHE_MAX_KEY) {
+      cache_slot = &staging;
+    } else {
+      store_from_out = true;
+    }
   }
 #ifndef PTOK_CBMC
   else if (opt_enc != NULL && piece_len > PTOK_PIECE_CACHE_MAX_KEY &&
@@ -3288,10 +3303,15 @@ static inline ptok_status_t encode_piece_into(
   }
 #endif
 
+  size_t start_wp = *io_pos;
   ptok_status_t st = encode_piece_compute(
     vocab, opt_enc, piece, piece_len, out_tokens, out_cap, io_pos, cache_slot, 1U, h32, have_h32);
-  if (st == PTOK_OK && cache_slot != NULL && staging.gen == 1U) {
-    piece_cache_store(&opt_enc->piece_cache, h32, piece, piece_len, staging.toks, (size_t)staging.n_toks);
+  if (st == PTOK_OK) {
+    if (cache_slot != NULL && staging.gen == 1U) {
+      piece_cache_store(&opt_enc->piece_cache, h32, piece, piece_len, staging.toks, (size_t)staging.n_toks);
+    } else if (store_from_out && out_tokens != NULL && *io_pos <= out_cap) {
+      piece_cache_store(&opt_enc->piece_cache, h32, piece, piece_len, out_tokens + start_wp, *io_pos - start_wp);
+    }
   }
   return st;
 }

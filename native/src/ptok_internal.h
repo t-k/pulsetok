@@ -474,8 +474,10 @@ typedef struct ptok_heap_node {
 #define PTOK_PIECE_CACHE_MAX_TOKS 64U
 #endif
 
-/* The piece cache: pieces of at most `PTOK_PIECE_CACHE_MAX_KEY` bytes that encode to at most
-   `PTOK_PIECE_CACHE_MAX_TOKS` tokens, kept as variable-length records in a ring arena.
+/* The piece cache: pieces of at most `PTOK_PIECE_RING_MAX_KEY` bytes that encode to at most
+   `PTOK_PIECE_RING_MAX_TOKS` tokens, kept as variable-length records in a ring arena. (Longer pieces
+   use the large-piece cache, and so do pieces of more than `PTOK_PIECE_CACHE_MAX_KEY` bytes when the
+   ring is off.)
 
    A record is the tokens (4 bytes each) followed by the key bytes padded to 4. Records are appended at
    the write cursor `(lap, off)`: the arena is written lap after lap, and a record never crosses the end
@@ -488,8 +490,15 @@ typedef struct ptok_heap_node {
    The index is a table of 4-way buckets of entries pointing at records. An all-zero entry is never valid
    because the cursor starts in lap 2. */
 #define PTOK_PIECE_CACHE_WAYS 4U
+#ifdef PTOK_CBMC
+#define PTOK_PIECE_RING_MAX_KEY PTOK_PIECE_CACHE_MAX_KEY
+#define PTOK_PIECE_RING_MAX_TOKS PTOK_PIECE_CACHE_MAX_TOKS
+#else
+#define PTOK_PIECE_RING_MAX_KEY 512U
+#define PTOK_PIECE_RING_MAX_TOKS 512U
+#endif
 #define PTOK_PIECE_RECORD_MAX \
-  (4U * PTOK_PIECE_CACHE_MAX_TOKS + ((PTOK_PIECE_CACHE_MAX_KEY + 3U) & ~3U))
+  (4U * PTOK_PIECE_RING_MAX_TOKS + ((PTOK_PIECE_RING_MAX_KEY + 3U) & ~3U))
 #ifdef PTOK_CBMC
 #ifndef PTOK_PIECE_CACHE_DEFAULT_BYTES
 #define PTOK_PIECE_CACHE_DEFAULT_BYTES 128U
@@ -500,6 +509,9 @@ typedef struct ptok_heap_node {
 #define PTOK_PIECE_CACHE_MIN_BYTES ((size_t)4096U)
 #endif
 #define PTOK_PIECE_CACHE_MAX_BYTES ((size_t)1U << 30U)
+#ifndef PTOK_PIECE_CACHE_INDEX_SHARE /* the index gets `1 / share` of the bytes */
+#define PTOK_PIECE_CACHE_INDEX_SHARE 3U
+#endif
 #ifndef PTOK_PIECE_CACHE_LAP_LIMIT /* tests lower it to reach the wrap */
 #define PTOK_PIECE_CACHE_LAP_LIMIT 0xFFFFFFF0U
 #endif

@@ -3172,6 +3172,56 @@ static void test_bert_chunk_split_every_3_byte_sequence(void) {
   ptok_vocab_free(v);
 }
 
+/* An ideograph is a chunk of one token, kept in a table by code point. The checks look at the table: an entry
+   is written on first use, read back afterwards (a marker planted in it comes out), and ignored after a cache
+   clear, including the one that wraps the generation counter around. */
+static void test_bert_ideograph_table(void) {
+  const char *json = BERT_EQ_JSON(BERT_NORM("true", "true", "null", "true"));
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, strlen(json), &v) == PTOK_OK);
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  assert(enc->bert_chunk_mode == 2U);
+  enum { CAP = 16, MARK = 7 };
+  uint32_t out[CAP];
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, CAP) == 1U);
+  assert(enc->bert_ideo == NULL); /* allocated on the first ideograph */
+
+  const uint8_t zhong_wen[6] = {0xE4U, 0xB8U, 0xADU, 0xE6U, 0x96U, 0x87U}; /* U+4E2D U+6587 */
+  assert(bert_encode_str(enc, zhong_wen, 6U, out, CAP) == 2U && out[0] == 15U && out[1] == 16U);
+  assert(enc->bert_ideo != NULL);
+  assert(enc->bert_ideo[0x4E2DU].gen == enc->cache_gen && enc->bert_ideo[0x4E2DU].tok == 15U);
+  assert(enc->bert_ideo[0x6587U].gen == enc->cache_gen && enc->bert_ideo[0x6587U].tok == 16U);
+  enc->bert_ideo[0x4E2DU].tok = MARK;
+  const uint8_t a_zhong_b[5] = {'a', 0xE4U, 0xB8U, 0xADU, 'b'};
+  assert(bert_encode_str(enc, a_zhong_b, 5U, out, CAP) == 3U && out[0] == 1U && out[1] == MARK && out[2] == 2U);
+  assert(bert_encode_str(enc, a_zhong_b, 5U, out, 3U) == 3U && out[1] == MARK); /* exact buffer */
+
+  /* A compatibility ideograph normalizes to another one; an ideograph outside the vocabulary is [UNK]. */
+  const uint8_t f900[3] = {0xEFU, 0xA4U, 0x80U};
+  assert(bert_encode_str(enc, f900, 3U, out, CAP) == 1U && out[0] == 31U);
+  assert(enc->bert_ideo[0xF900U].gen == enc->cache_gen && enc->bert_ideo[0xF900U].tok == 31U);
+  const uint8_t yi[3] = {0xE4U, 0xB8U, 0x80U}; /* U+4E00 */
+  assert(bert_encode_str(enc, yi, 3U, out, CAP) == 1U && out[0] == 0U);
+  assert(enc->bert_ideo[0x4E00U].gen == enc->cache_gen && enc->bert_ideo[0x4E00U].tok == 0U);
+
+  /* A clear makes the entries stale. */
+  ptok_encoder_clear_cache(enc);
+  assert(bert_encode_str(enc, zhong_wen, 3U, out, CAP) == 1U && out[0] == 15U);
+  assert(enc->bert_ideo[0x4E2DU].tok == 15U);
+
+  /* The clear that wraps the generation around resets the table, so an entry of the new first generation
+     planted before it is not read. */
+  enc->cache_gen = 0xFFFFFFFFU;
+  enc->bert_ideo[0x4E2DU].gen = 1U;
+  enc->bert_ideo[0x4E2DU].tok = MARK;
+  ptok_encoder_clear_cache(enc);
+  assert(enc->cache_gen == 1U);
+  assert(bert_encode_str(enc, zhong_wen, 3U, out, CAP) == 1U && out[0] == 15U);
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
 /* The chunk cache is invisible in the token output, so these checks look at the cache itself:
    which tier an entry lands in, and that a later call really reads the stored tokens (a stored
    token is overwritten with a marker value, which must then come back). */
@@ -3628,6 +3678,7 @@ int main(void) {
   test_hf_json_untyped_model_inference();
   test_bert_chunked_path_matches_general_path();
   test_bert_chunk_split_every_3_byte_sequence();
+  test_bert_ideograph_table();
   test_bert_chunk_cache_tiers_and_reuse();
   test_prefix_rules_after_special_tokens();
   test_prefix_rules_around_added_tokens();

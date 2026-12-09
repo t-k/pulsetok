@@ -523,6 +523,12 @@ typedef struct ptok_bert_chunk_slot {
   uint32_t toks[PTOK_BERT_CHUNK_MAX_TOKS];
 } ptok_bert_chunk_slot_t;
 #define PTOK_BERT_CHUNK_IN_WIDE 255U
+/* Token of a 3-byte ideograph, indexed by its code point, valid when `gen` is the encoder's `cache_gen`. */
+typedef struct ptok_bert_ideo_slot {
+  uint32_t gen;
+  uint32_t tok;
+} ptok_bert_ideo_slot_t;
+#define PTOK_BERT_IDEO_SLOTS 65536U
 
 #ifndef PTOK_BERT_WIDE_CACHE_CAP /* a power of two */
 #define PTOK_BERT_WIDE_CACHE_CAP 4096U
@@ -672,6 +678,7 @@ struct ptok_encoder {
   bool bert_lowercase;
   ptok_bert_wp_tables_t *bert_wp; /* built on the first cache miss */
   ptok_bert_cp_memo_t *bert_cp; /* built on the first non-ASCII chunk miss */
+  ptok_bert_ideo_slot_t *bert_ideo; /* `PTOK_BERT_IDEO_SLOTS` entries, allocated on the first ideograph */
   int64_t owner_pid;
   ptok_atomic_u32 in_flight_ops;
 #endif

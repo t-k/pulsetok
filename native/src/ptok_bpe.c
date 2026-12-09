@@ -311,6 +311,9 @@ static void bert_chunk_cache_reset(ptok_encoder_t *enc) {
       enc->bert_wide_cache[s].gen = 0U;
     }
   }
+  if (enc->bert_ideo != NULL) {
+    memset(enc->bert_ideo, 0, PTOK_BERT_IDEO_SLOTS * sizeof(*enc->bert_ideo));
+  }
 }
 
 static ptok_status_t encode_span_norm_general(
@@ -456,6 +459,7 @@ void ptok_encoder_free(ptok_encoder_t *enc) {
   free(enc->short_cache);
   free(enc->bert_chunk_cache);
   free(enc->bert_wide_cache);
+  free(enc->bert_ideo);
   free(enc->bert_wp);
   free(enc->bert_cp);
 #endif
@@ -4120,6 +4124,52 @@ static inline size_t bert_chunk_end(
   return pos;
 }
 
+/* The code point of the 3-byte ideograph that `text` starts with, or `PTOK_RANK_NONE`. */
+static inline uint32_t bert_ideograph_at(const uint8_t *text, size_t rem) {
+  if (rem < 3U || (text[0] & 0xF0U) != 0xE0U || (text[1] & 0xC0U) != 0x80U || (text[2] & 0xC0U) != 0x80U ||
+      ((k_bert_cjk3[text[0] & 0x0FU] >> (text[1] & 0x3FU)) & 1U) == 0U) {
+    return PTOK_RANK_NONE;
+  }
+  return (((uint32_t)text[0] & 0x0FU) << 12U) | (((uint32_t)text[1] & 0x3FU) << 6U) | ((uint32_t)text[2] & 0x3FU);
+}
+
+/* Encode a 3-byte ideograph, a chunk of its own when chunks end at ideographs. It normalizes to one character,
+   which WordPiece makes one token (the character or the unknown token), so its token is kept in a table by code
+   point rather than in the chunk cache, which then keeps its room for longer chunks. */
+static ptok_status_t bert_encode_ideograph(
+  const ptok_vocab_t *vocab,
+  ptok_encoder_t *enc,
+  const uint8_t *chunk,
+  uint32_t cp,
+  uint32_t *out_tokens,
+  size_t out_cap,
+  size_t *io_pos
+) {
+  uint32_t gen = enc->cache_gen;
+  if (enc->bert_ideo != NULL && enc->bert_ideo[cp].gen == gen) {
+    return bert_emit_tokens(&enc->bert_ideo[cp].tok, 1U, out_tokens, out_cap, io_pos);
+  }
+  uint32_t tmp[PTOK_PIECE_CACHE_MAX_TOKS];
+  size_t n_tmp = 0U;
+  ptok_status_t st = bert_encode_chunk_uncached(vocab, enc, chunk, 3U, false, tmp, PTOK_PIECE_CACHE_MAX_TOKS, &n_tmp);
+  if (st != PTOK_OK) {
+    return st;
+  }
+  if (n_tmp > PTOK_PIECE_CACHE_MAX_TOKS) {
+    return bert_encode_chunk_uncached(vocab, enc, chunk, 3U, false, out_tokens, out_cap, io_pos);
+  }
+  if (n_tmp == 1U) {
+    if (enc->bert_ideo == NULL) {
+      enc->bert_ideo = (ptok_bert_ideo_slot_t *)calloc(PTOK_BERT_IDEO_SLOTS, sizeof(ptok_bert_ideo_slot_t));
+    }
+    if (enc->bert_ideo != NULL) {
+      enc->bert_ideo[cp].gen = gen;
+      enc->bert_ideo[cp].tok = tmp[0];
+    }
+  }
+  return bert_emit_tokens(tmp, n_tmp, out_tokens, out_cap, io_pos);
+}
+
 /* Chunked encoding that makes no assumption about the output buffer: it counts tokens when
    there is no buffer and keeps counting past the end of a short one. */
 static ptok_status_t encode_span_bert_chunked_any_buffer(
@@ -4145,6 +4195,15 @@ static ptok_status_t encode_span_bert_chunked_any_buffer(
         return pst;
       }
       pos++;
+      continue;
+    }
+    uint32_t ideo = split_cjk ? bert_ideograph_at(text + pos, text_len - pos) : PTOK_RANK_NONE;
+    if (ideo != PTOK_RANK_NONE) {
+      ptok_status_t ist = bert_encode_ideograph(vocab, enc, text + pos, ideo, out_tokens, out_cap, io_pos);
+      if (ist != PTOK_OK) {
+        return ist;
+      }
+      pos += 3U;
       continue;
     }
     bool ascii_alnum = false;
@@ -4233,6 +4292,21 @@ static ptok_status_t encode_span_bert_chunked(
       }
     }
 #endif
+    uint32_t ideo = (!have_key && split_cjk) ? bert_ideograph_at(text + pos, text_len - pos) : PTOK_RANK_NONE;
+    if (ideo != PTOK_RANK_NONE) {
+      if (enc->bert_ideo != NULL && enc->bert_ideo[ideo].gen == gen) {
+        out_tokens[wp++] = enc->bert_ideo[ideo].tok;
+      } else {
+        *io_pos = wp;
+        ptok_status_t st = bert_encode_ideograph(vocab, enc, text + pos, ideo, out_tokens, out_cap, io_pos);
+        if (st != PTOK_OK) {
+          return st;
+        }
+        wp = *io_pos;
+      }
+      pos += 3U;
+      continue;
+    }
     if (!have_key) {
       end = bert_chunk_end(text, text_len, pos, split_cjk, &ascii_alnum);
       if (end - pos <= PTOK_BERT_CHUNK_MAX_KEY) {

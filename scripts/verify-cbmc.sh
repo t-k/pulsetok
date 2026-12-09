@@ -273,17 +273,17 @@ schedule_harness "proof_wordpiece_and_bert_pretok_roundtrip" 0 \
   "--unwindset proof_wordpiece_and_bert_pretok_roundtrip.0:9,insert_fixture_mergeable.0:2,hash_table_lookup_slot_prehashed.0:4,ptok_hash_bytes32.0:6,slice_eq_fast.0:6,pretok_bert.0:4,pretok_bert.1:4,encode_pretok_loop.0:4,encode_pretok_loop.1:4,ptok_wordpiece_encode_piece.0:4,ptok_wordpiece_encode_piece.1:3,ptok_wordpiece_encode_piece.2:3,ptok_wordpiece_encode_piece.3:3,ptok_wordpiece_encode_piece.4:3,ptok_wordpiece_encode_piece.5:3,ptok_decode_text.0:3,ptok_decode_text.1:6,ptok_decode_text.2:4,ptok_decode_text.3:6,ptok_decode_text.4:7,ptok_decode_text.5:3,apply_wp_cleanup_in_place.0:7,apply_wp_cleanup_in_place.1:7,apply_wp_cleanup_in_place.2:7,apply_wp_cleanup_in_place.3:7 --unwind 3"
 
 # 22..25: Backtracking BPE: tables and pair validity, the encoder (1..2 bytes symbolic, all 3-byte pieces), and
-# a failed allocation at each point of the table build (10 allocations; k = 11 builds completely). Allocation
+# a failed allocation at each point of the table build (11 allocations; k = 12 builds completely). Allocation
 # failure everywhere makes the whole build symbolic and out of reach, so 22..24 turn it off and 25 fails one
 # allocation per run.
-UW_BT="bt_build_tables.0:257,bt_build_tables.3:17,bt_build_tables.1:7,bt_build_tables.5:7,bt_build_tables.8:7,bt_build_tables.10:7,init_bt_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_bt_valid_pair.0:4,bt_canon_get.0:4,bt_edge_get.0:5,bt_edge_get.1:5"
+UW_BT="bt_build_tables.0:257,bt_build_tables.4:17,bt_build_tables.1:7,bt_build_tables.6:7,bt_build_tables.9:7,bt_build_tables.11:7,init_bt_fixture.0:9,insert_fixture_mergeable.0:9,hash_table_lookup_slot_prehashed.0:9,ptok_bt_valid_pair.0:4,bt_canon_get.0:4,bt_edge_get.0:5,bt_edge_get.1:5"
 schedule_harness "proof_bt_tables_and_pairs" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
   "--no-malloc-may-fail --unwindset $UW_BT --unwind 5"
 schedule_harness "proof_bt_encode_equiv" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
   "--no-malloc-may-fail --unwindset $UW_BT,ptok_bt_encode_piece.0:4,ptok_bt_encode_piece.1:6,ptok_bt_encode_piece.2:3,ptok_bt_longest_prefix.0:3 --unwind 5"
 schedule_harness "proof_bt_encode_all3" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U" \
   "--no-malloc-may-fail --unwindset $UW_BT,ptok_bt_encode_piece.0:4,ptok_bt_encode_piece.1:8,ptok_bt_encode_piece.2:4,ptok_bt_longest_prefix.0:4,proof_bt_encode_all3.0:28,proof_bt_encode_all3.1:28 --unwind 5"
-for k in 1 2 3 4 5 6 7 8 9 10 11; do
+for k in 1 2 3 4 5 6 7 8 9 10 11 12; do
   schedule_harness "proof_bt_build_oom" 0 "$BPE_BYTES_ONLY -DPTOK_SMALL_BPE_MAX=4U -DPTOK_CBMC_FAIL_ALLOC_AT=$k" \
     "--no-malloc-may-fail --unwindset $UW_BT --unwind 5" "proof_bt_build_oom_fail$k"
 done

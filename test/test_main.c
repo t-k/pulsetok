@@ -1904,6 +1904,13 @@ static void test_bt_edges_exact_fit_and_memo_zero_key(void) {
     assert(ptok_bt_encode_piece(v, enc, zeros, 3U, out, 4U, &pos, &used) == PTOK_OK);
     assert(used && pos == 3U && out[0] == 0U && out[1] == 0U && out[2] == 0x80U);
   }
+  /* Clearing the caches drops the memo, and the next piece builds a new one. */
+  assert(enc->bt_memo != NULL);
+  ptok_encoder_clear_cache(enc);
+  assert(enc->bt_memo == NULL);
+  pos = 0U;
+  assert(ptok_bt_encode_piece(v, enc, zeros, 3U, out, 4U, &pos, &used) == PTOK_OK);
+  assert(used && pos == 3U && enc->bt_memo != NULL);
   ptok_encoder_free(enc);
   ptok_vocab_free(v);
 }

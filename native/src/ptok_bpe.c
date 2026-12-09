@@ -432,6 +432,9 @@ void ptok_encoder_clear_cache(ptok_encoder_t *enc) {
       enc->cache_gen += 1U;
     }
   }
+  /* The pair-validity memo of the backtracking encoder is a cache too: a cleared encoder starts cold. */
+  free(enc->bt_memo);
+  enc->bt_memo = NULL;
 #ifndef PTOK_CBMC
   if (enc->pool != NULL) {
     pool_clear_or_abandon_on_fork(enc);

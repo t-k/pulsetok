@@ -97,6 +97,11 @@ mkdir -p "$CACHE_DIR"
 SCRATCH=$(mktemp -d "${CACHE_DIR}/run.XXXXXX")
 trap 'rm -rf "$SCRATCH"' EXIT
 
+if "$cbmc_bin" --help 2>/dev/null | grep -q -- "--no-malloc-may-fail"; then
+  cbmc_has_no_malloc_may_fail=1
+else
+  cbmc_has_no_malloc_may_fail=0
+fi
 COMMON_FLAGS="--slice-formula --bounds-check --pointer-check --memory-leak-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --object-bits 12"
 INC_FLAGS="-Inative/runtime -Inative/include -Inative/generated -Inative/src"
 BPE_BYTES_ONLY="-DPTOK_CBMC_NO_UNIGRAM=1 -DPTOK_CBMC_NO_BPE_PAIRS=1 -DPTOK_CBMC_NO_WORDPIECE=1"
@@ -110,6 +115,19 @@ run_one_harness() {
   cbmc_args=$5
   # Runs of one harness under different -D flags need their own name for the cache and the log.
   label=${6:-$fn}
+
+  # A harness can ask for allocations that never fail with --no-malloc-may-fail. CBMC 5.x (the Ubuntu package on
+  # the GitHub runners) has no such option; there, drop --malloc-may-fail and --malloc-fail-null from the common
+  # flags instead. Versions that have the option get exactly the arguments written below.
+  common_flags=$COMMON_FLAGS
+  if [ "$cbmc_has_no_malloc_may_fail" = "0" ]; then
+    case " $cbmc_args " in
+      *" --no-malloc-may-fail "*)
+        common_flags=$(printf '%s\n' "$COMMON_FLAGS" | sed 's/ --malloc-may-fail --malloc-fail-null / /')
+        cbmc_args=$(printf '%s\n' "$cbmc_args" | sed 's/--no-malloc-may-fail *//')
+        ;;
+    esac
+  fi
 
   solver_flags=""
   eff_solver="builtin-minisat2"
@@ -125,7 +143,7 @@ run_one_harness() {
   digest=$(
     {
       printf 'cbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nfn=%s\n' \
-        "$CBMC_VER" "$eff_solver" "$COMMON_FLAGS" "$extra_cpp" "$cbmc_args" "$fn"
+        "$CBMC_VER" "$eff_solver" "$common_flags" "$extra_cpp" "$cbmc_args" "$fn"
       # shellcheck disable=SC2086
       "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$SRC_FILE"
     } | sha256_stdin
@@ -143,7 +161,7 @@ run_one_harness() {
 
   t0=$(date +%s)
   # shellcheck disable=SC2086
-  if "$cbmc_bin" $solver_flags $COMMON_FLAGS $INC_FLAGS $extra_cpp $cbmc_args \
+  if "$cbmc_bin" $solver_flags $common_flags $INC_FLAGS $extra_cpp $cbmc_args \
       --function "$fn" "$SRC_FILE" >"${logf}.raw" 2>&1; then
     t1=$(date +%s)
     dt=$((t1 - t0))

@@ -2900,7 +2900,7 @@ static void test_hf_json_untyped_model_inference(void) {
   "\"~\":43,\"f\":44,\"##f\":45,\"\\u304b\":46,\"##\\u304b\":47,\"\\u304b\\u306a\":48,\"##\\u306a\":49," \
   "\"\\u306a\":50,\"\\u03c9\":51,\"##\\u03c9\":52,\"\\u03c9a\":53,\"\\u304c\":54,\"\\u3002\":55," \
   "\"##\\u304b\\u306a\\u304b\":56,\"a\\u03c9\":57,\"\\u1112\":58,\"##\\u1161\":59,\"##\\u11ab\":60," \
-  "\"##\\u11ad\":61}"
+  "\"##\\u11ad\":61,\"##\":62}"
 #define BERT_EQ_JSON(norm) \
   "{\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"special\":true}],\"normalizer\":" norm "," \
   "\"pre_tokenizer\":{\"type\":\"BertPreTokenizer\"},\"decoder\":{\"type\":\"WordPiece\",\"prefix\":\"##\",\"cleanup\":false}," \

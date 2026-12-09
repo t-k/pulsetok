@@ -5861,12 +5861,13 @@ static ptok_status_t encode_ordinary_parallel_core(
   size_t *out_len
 ) {
   ptok_profile_t prof = vocab->profile;
+  size_t cpus = ptok_test_online_cpus != 0U ? ptok_test_online_cpus : ptok_online_cpus();
   if (n_threads == 1U || text_len < 65536U ||
       prof == PTOK_PROFILE_METASPACE_NOSPLIT || prof == PTOK_PROFILE_RAW ||
       vocab_blocks_parallel_split(vocab)) {
     n_threads = 1U;
   } else if (n_threads == 0U) {
-    n_threads = ptok_online_cpus();
+    n_threads = cpus;
   }
   if (n_threads > PTOK_MAX_PAR_WORKERS) {
     n_threads = PTOK_MAX_PAR_WORKERS;
@@ -5886,7 +5887,6 @@ static ptok_status_t encode_ordinary_parallel_core(
 
   /* Chunks of lines: more workers than CPUs only time-slice the same cores, and each extra chunk starts with a
      cold cache. A single long piece keeps the requested count: its parts get cheaper as they get shorter. */
-  size_t cpus = ptok_test_online_cpus != 0U ? ptok_test_online_cpus : ptok_online_cpus();
   size_t chunk_threads = cpus >= 1U && n_threads > cpus ? cpus : n_threads;
 
   if (text_len <= PTOK_LARGE_CACHE_MAX_KEY) {

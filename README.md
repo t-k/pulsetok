@@ -4,8 +4,8 @@
 
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
-- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 24,152 differential checks.
-- **Fast**: on GitHub-hosted macOS arm64 and Linux x86-64 runners, whole English, Japanese, and source code documents encode faster than with every other engine measured, with the OpenAI encodings and with BERT WordPiece, at 1.1 to 2.8 times the fastest of them. Short Japanese texts with `o200k_base` are an exception. See [Performance](#performance).
+- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 25,296 differential checks.
+- **Fast**: on GitHub-hosted macOS arm64 and Linux x86-64 runners, English, Japanese, and source code encode faster than with every other engine measured, as whole documents and as short texts, with the OpenAI encodings and with BERT WordPiece, at 1.1 to 3.0 times the fastest of them. See [Performance](#performance).
 - **Small and portable**: one native library of about 350 to 410 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).
 
@@ -113,28 +113,28 @@ These inputs do not repeat: a Japanese novel (936 KiB), English documentation fr
 
 | Tokenizer | Input | macOS: fastest other | macOS: `pulsetok` | macOS: ratio | Linux: fastest other | Linux: `pulsetok` | Linux: ratio |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `cl100k_base` | Japanese novel as one document | 39.6 (Quicktok) | **58.1** | 1.47× | 31.8 (Quicktok) | **53.8** | 1.69× |
-| `cl100k_base` | Japanese novel as short texts | 65.7 (splintr-rs) | 65.5 | 1.00× | 59.5 (splintr-rs) | **60.5** | 1.02× |
-| `cl100k_base` | English documentation as one document | 43.5 (Quicktok) | **51.3** | 1.18× | 67.5 (Quicktok) | **141.4** | 2.10× |
-| `cl100k_base` | English documentation as short texts | 64.5 (splintr-rs) | 64.4 | 1.00× | 63.2 (splintr-rs) | **66.5** | 1.05× |
-| `cl100k_base` | Source code as one document | 74.4 (Quicktok) | **113.2** | 1.52× | 76.3 (Quicktok) | **187.1** | 2.45× |
-| `cl100k_base` | Source code as short texts | 75.3 (splintr-rs) | **90.6** | 1.20× | 67.8 (splintr-rs) | **80.5** | 1.19× |
-| `o200k_base` | Japanese novel as one document | 34.7 (Quicktok) | **49.8** | 1.43× | 31.0 (Quicktok) | **52.4** | 1.69× |
-| `o200k_base` | Japanese novel as short texts | 80.1 (splintr-rs) | 51.2 | 0.64× | 72.3 (splintr-rs) | 59.9 | 0.83× |
-| `o200k_base` | English documentation as one document | 62.9 (Quicktok) | **69.8** | 1.11× | 64.6 (Quicktok) | **144.7** | 2.24× |
-| `o200k_base` | English documentation as short texts | 69.9 (splintr-rs) | **90.9** | 1.30× | 59.0 (splintr-rs) | **65.1** | 1.10× |
-| `o200k_base` | Source code as one document | 68.0 (Quicktok) | **136.4** | 2.01× | 69.3 (Quicktok) | **193.5** | 2.79× |
-| `o200k_base` | Source code as short texts | 66.5 (splintr-rs) | **108.9** | 1.64× | 67.1 (splintr-rs) | **82.7** | 1.23× |
-| `bert-base-uncased` | Japanese novel as one document | 55.4 (tokie) | **67.4** | 1.22× | 39.9 (tokie) | **72.6** | 1.82× |
-| `bert-base-uncased` | Japanese novel as short texts | 50.6 (tokie) | **83.8** | 1.66× | 46.1 (tokie) | **89.4** | 1.94× |
-| `bert-base-uncased` | English documentation as one document | 99.8 (tokie) | **110.6** | 1.11× | 77.4 (tokie) | **105.7** | 1.37× |
-| `bert-base-uncased` | English documentation as short texts | 58.3 (tokie) | **108.4** | 1.86× | 44.4 (tokie) | **61.5** | 1.38× |
-| `bert-base-uncased` | Source code as one document | 94.2 (tokie) | **127.0** | 1.35× | 72.4 (tokie) | **129.3** | 1.79× |
-| `bert-base-uncased` | Source code as short texts | 70.8 (tokie) | **128.0** | 1.81× | 47.5 (tokie) | **78.6** | 1.65× |
+| `cl100k_base` | Japanese novel as one document | 51.6 (Quicktok) | **71.2** | 1.38× | 39.8 (Quicktok) | **63.2** | 1.59× |
+| `cl100k_base` | Japanese novel as short texts | 91.4 (splintr-rs) | **186.8** | 2.04× | 80.4 (splintr-rs) | **161.4** | 2.01× |
+| `cl100k_base` | English documentation as one document | 89.2 (Quicktok) | **198.0** | 2.22× | 82.2 (Quicktok) | **175.1** | 2.13× |
+| `cl100k_base` | English documentation as short texts | 84.6 (splintr-rs) | **133.3** | 1.57× | 78.9 (splintr-rs) | **87.2** | 1.11× |
+| `cl100k_base` | Source code as one document | 90.9 (Quicktok) | **225.5** | 2.48× | 92.0 (Quicktok) | **230.4** | 2.51× |
+| `cl100k_base` | Source code as short texts | 93.2 (splintr-rs) | **163.5** | 1.75× | 84.7 (splintr-rs) | **109.0** | 1.29× |
+| `o200k_base` | Japanese novel as one document | 40.4 (Quicktok) | **66.3** | 1.64× | 36.3 (Quicktok) | **62.3** | 1.72× |
+| `o200k_base` | Japanese novel as short texts | 101.8 (splintr-rs) | **264.1** | 2.60× | 90.0 (splintr-rs) | **259.3** | 2.88× |
+| `o200k_base` | English documentation as one document | 64.2 (Quicktok) | **125.5** | 1.96× | 76.7 (Quicktok) | **182.4** | 2.38× |
+| `o200k_base` | English documentation as short texts | 72.6 (Quicktok) | **135.2** | 1.86× | 72.2 (splintr-rs) | **86.9** | 1.20× |
+| `o200k_base` | Source code as one document | 91.2 (Quicktok) | **233.1** | 2.55× | 84.6 (Quicktok) | **251.1** | 2.97× |
+| `o200k_base` | Source code as short texts | 82.3 (Quicktok) | **161.0** | 1.96× | 78.4 (splintr-rs) | **107.1** | 1.37× |
+| `bert-base-uncased` | Japanese novel as one document | 58.9 (tokie) | **70.4** | 1.19× | 48.7 (tokie) | **92.4** | 1.90× |
+| `bert-base-uncased` | Japanese novel as short texts | 60.5 (tokie) | **72.2** | 1.19× | 55.3 (tokie) | **110.1** | 1.99× |
+| `bert-base-uncased` | English documentation as one document | 95.4 (tokie) | **119.2** | 1.25× | 103.9 (tokie) | **124.6** | 1.20× |
+| `bert-base-uncased` | English documentation as short texts | 71.5 (tokie) | **120.6** | 1.69× | 57.6 (tokie) | **70.8** | 1.23× |
+| `bert-base-uncased` | Source code as one document | 101.7 (tokie) | **152.6** | 1.50× | 93.1 (tokie) | **155.0** | 1.66× |
+| `bert-base-uncased` | Source code as short texts | 76.1 (tokie) | **141.0** | 1.85× | 60.0 (tokie) | **90.6** | 1.51× |
 
-For reference, `tiktoken` encoded these documents at 9 to 18 MiB/s and Hugging Face `tokenizers` encoded `bert-base-uncased` at 1.2 to 2.8 MiB/s on the same runners. Chat prompts with special tokens encode at 35.9 to 37.5 MiB/s for Qwen2.5 (`tokenizers`: 2.2 to 3.4) and about 12 MiB/s for TinyLlama (`tokenizers`: 2.9 to 3.8).
+For reference, `tiktoken` encoded these documents at 11.9 to 21.4 MiB/s and Hugging Face `tokenizers` encoded `bert-base-uncased` at 1.3 to 3.2 MiB/s on the same runners. Chat prompts with special tokens encode at 68.8 to 75.6 MiB/s for Qwen2.5 (`tokenizers`: 2.7 to 4.0) and 24.3 to 25.9 MiB/s for TinyLlama (`tokenizers`: 3.6 to 4.4).
 
-Japanese text has no spaces, so the OpenAI pre-tokenizer produces long pieces. `pulsetok` encodes them with an exact backtracking BPE, which makes the Japanese novel about 4 times faster than in 0.3.0. When the novel is split into short texts, splintr-rs is as fast as `pulsetok` with `cl100k_base` and faster with `o200k_base`: it keeps every piece it has seen in a cache, while `pulsetok` keeps a fixed cache of a few thousand pieces per encoder to bound memory.
+Japanese text has no spaces, so the OpenAI pre-tokenizer produces long pieces. `pulsetok` encodes them with an exact backtracking BPE. Each encoder also keeps the tokens of the pieces it has encoded, up to 512 bytes long, in a 4 MiB cache by default, which holds every piece of the Japanese novel; short texts that repeat earlier phrases are then encoded from the cache. `set_cache_bytes` changes the size.
 
 ### Other engines measured
 

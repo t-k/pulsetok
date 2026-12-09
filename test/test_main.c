@@ -1863,6 +1863,51 @@ static void test_bt_tables_and_encoder_match_reference(void) {
 }
 
 /* The tables are built on the first piece with a byte >= 0x80, not before, and only once. */
+/* Every trie node but the root has exactly one parent edge: in `root_child`, or in the edge table (which must
+   keep every edge when it grows). */
+static void bt_assert_edge_count(const ptok_bt_tables_t *bt) {
+  uint32_t root_edges = 0U, table_edges = 0U;
+  for (uint32_t b = 0U; b < 256U; b++) {
+    root_edges += (bt->root_child[b] != 0U) ? 1U : 0U;
+  }
+  for (uint32_t k = 0U; k <= bt->edge_mask; k++) {
+    table_edges += (bt->edges[k].key != 0U) ? 1U : 0U;
+  }
+  assert(root_edges + table_edges + 1U == bt->n_nodes);
+}
+
+/* Regressions found by mutation testing: edges kept through table growth, output that exactly fills the buffer,
+   and the pair-validity memo on pair (0, 0), whose key is 0 like an empty slot's. */
+static void test_bt_edges_exact_fit_and_memo_zero_key(void) {
+  ptok_vocab_t *v = build_bt_fixture_vocab();
+  const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(v);
+  if (bt == NULL) { /* tables refused by the node limit in test_main_no_bt */
+    ptok_vocab_free(v);
+    return;
+  }
+  bt_assert_edge_count(bt);
+
+  const uint8_t ddd[3] = {0x80U, 0x80U, 0x80U}; /* three byte tokens: "ddd" never encodes to itself */
+  uint32_t out[4] = {0xEEU, 0xEEU, 0xEEU, 0xEEU};
+  size_t pos = 0U;
+  bool used = false;
+  assert(ptok_bt_encode_piece(v, NULL, ddd, 3U, out, 3U, &pos, &used) == PTOK_OK);
+  assert(used && pos == 3U);
+  assert(out[0] == 0x80U && out[1] == 0x80U && out[2] == 0x80U && out[3] == 0xEEU);
+
+  ptok_encoder_t *enc = NULL;
+  assert(ptok_encoder_create(v, &enc) == PTOK_OK);
+  const uint8_t zeros[3] = {0x00U, 0x00U, 0x80U};
+  for (int pass = 0; pass < 2; pass++) { /* the second pass reads the pairs back from the memo */
+    pos = 0U;
+    used = false;
+    assert(ptok_bt_encode_piece(v, enc, zeros, 3U, out, 4U, &pos, &used) == PTOK_OK);
+    assert(used && pos == 3U && out[0] == 0U && out[1] == 0U && out[2] == 0x80U);
+  }
+  ptok_encoder_free(enc);
+  ptok_vocab_free(v);
+}
+
 static void test_bt_tables_are_built_lazily(void) {
   ptok_vocab_t *v = build_bt_fixture_vocab();
   ptok_encoder_t *enc = NULL;
@@ -3488,6 +3533,7 @@ int main(void) {
   test_linear_backtrack_seam_parallel_and_decode_canary();
   test_bt_tables_and_encoder_match_reference();
   test_bt_tables_are_built_lazily();
+  test_bt_edges_exact_fit_and_memo_zero_key();
 #if !defined(_WIN32)
   test_bt_tables_concurrent_first_build();
 #endif

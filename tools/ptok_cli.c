@@ -436,6 +436,14 @@ static int cmd_bt_check(const char *ptok_path, const char *corpus_path, unsigned
     }
   }
 
+  /* 1b. Every trie node but the root has one parent edge, in `root_child` or the edge table. */
+  {
+    uint32_t edges = 0U;
+    for (uint32_t b = 0U; b < 256U; b++) edges += (bt->root_child[b] != 0U) ? 1U : 0U;
+    for (uint32_t k = 0U; k <= bt->edge_mask; k++) edges += (bt->edges[k].key != 0U) ? 1U : 0U;
+    if (edges + 1U != bt->n_nodes) BTC_FAIL("%u edges for %u nodes", edges, bt->n_nodes);
+  }
+
   /* 2. Next shorter usable prefix of each usable token. */
   for (uint32_t id = 0U; id < n_ids; id++) {
     const uint8_t *b = NULL;

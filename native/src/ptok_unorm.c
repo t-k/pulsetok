@@ -686,15 +686,11 @@ ptok_status_t ptok_normalize_keeps_first_cp(
   if (vocab->norm_steps[0] == PTOK_NORM_OP_NONE || text_len == 0U) {
     return PTOK_OK;
   }
-  uint32_t cp = PTOK_RAW_BYTE_TAG | (uint32_t)text[0];
-  if (text[0] < 0x80U) {
-    cp = (uint32_t)text[0];
-  } else {
-    uint32_t dec = 0U;
-    uint8_t dlen = PtokWire_utf8_decode_step((uint8_t *)text, text_len > 4U ? 4U : (uint32_t)text_len, 0U, &dec);
-    if (dlen != 0U) {
-      cp = dec;
-    }
+  /* The decoder reads at most 4 bytes, so any window of at least 4 gives the same code point. */
+  uint32_t win = text_len > 4U ? 4U : (uint32_t)text_len; // tmt:ignore[comparison-boundary,integer-threshold] the decoder reads at most 4 bytes
+  uint32_t cp = 0U;
+  if (PtokWire_utf8_decode_step((uint8_t *)text, win, 0U, &cp) == 0U) {
+    cp = PTOK_RAW_BYTE_TAG | (uint32_t)text[0]; /* an invalid lead byte stays one raw byte, as in the span */
   }
   uint32_t stack_a[32];
   uint32_t stack_b[32];
@@ -704,6 +700,7 @@ ptok_status_t ptok_normalize_keeps_first_cp(
   cp_vec_t *cur_v = &va;
   cp_vec_t *nxt_v = &vb;
   bool ok = true;
+  /* tmt:ignore[comparison-boundary,integer-threshold:s<9ULL] a larger bound reads one byte past a full step list */
   for (size_t s = 0U; ok && s < PTOK_MAX_NORM_STEPS && vocab->norm_steps[s] != PTOK_NORM_OP_NONE; s++) {
     if (vocab->norm_steps[s] == PTOK_NORM_OP_PREPEND_META || vocab->norm_steps[s] == PTOK_NORM_OP_STRIP_RIGHT) {
       continue;
@@ -843,7 +840,8 @@ ptok_status_t ptok_wordpiece_encode_piece(
     uint8_t b0 = piece[pos];
     /* Under ByteLevel the model sees one character per input byte (the vocabulary holds the bytes those
        characters stand for), so characters and their count are bytes. */
-    if (b0 < 0x80U || vocab->is_byte_level) {
+    /* Below or at 0x80 the UTF-8 decoder below also advances by one byte (0x7F is ASCII, 0x80 is invalid). */
+    if (b0 < 0x80U || vocab->is_byte_level) { // tmt:ignore[comparison-boundary,integer-threshold] 0x7F and 0x80 also advance one byte below
       pos++;
     } else {
       size_t rem = piece_len - pos;

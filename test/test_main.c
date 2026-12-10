@@ -2297,7 +2297,7 @@ static void test_bt_tables_are_built_lazily(void) {
    where the normalized text still starts at offset 0 of the input, so a leading character the normalizer deletes
    turns it off. Vocabulary: a = 0, U+2581 = 1, U+2581 a = 2; characters outside it are dropped. */
 static void test_metaspace_first_after_deleting_normalizer(void) {
-  static const char *const norms[5] = {
+  static const char *const norms[6] = {
     "{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true}",
     "{\"type\":\"Strip\",\"strip_left\":false,\"strip_right\":true}",
     "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFD\"},{\"type\":\"StripAccents\"}]}",
@@ -2305,17 +2305,22 @@ static void test_metaspace_first_after_deleting_normalizer(void) {
     "\"lowercase\":false}",
     "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":false},"
     "{\"type\":\"Lowercase\"}]}",
+    /* All eight normalizer steps, the deleting one last. */
+    "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Lowercase\"},{\"type\":\"Lowercase\"},"
+    "{\"type\":\"Lowercase\"},{\"type\":\"Lowercase\"},{\"type\":\"Lowercase\"},{\"type\":\"Lowercase\"},"
+    "{\"type\":\"Lowercase\"},{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":false}]}",
   };
   static const char *const inputs[7] = {"a", " a", "  a", "\ta", "\xCC\x81" "a", "\x01" "a", "a a"};
   /* Expected IDs per normalizer and input; -1 ends a row. */
-  static const int want[5][7][3] = {
+  static const int want[6][7][3] = {
     {{2, -1}, {0, -1}, {0, -1}, {0, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
     {{2, -1}, {2, -1}, {1, 2, -1}, {2, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
     {{2, -1}, {2, -1}, {1, 2, -1}, {2, -1}, {0, -1}, {2, -1}, {2, 2, -1}},
     {{2, -1}, {2, -1}, {1, 2, -1}, {2, -1}, {2, -1}, {0, -1}, {2, 2, -1}},
     {{2, -1}, {0, -1}, {0, -1}, {0, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
+    {{2, -1}, {0, -1}, {0, -1}, {0, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
   };
-  for (size_t ni = 0U; ni < 5U; ni++) {
+  for (size_t ni = 0U; ni < 6U; ni++) {
     char json[1024];
     int jn = snprintf(json, sizeof(json),
       "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[],\"normalizer\":%s,"
@@ -2340,6 +2345,16 @@ static void test_metaspace_first_after_deleting_normalizer(void) {
       }
       assert(n == k);
     }
+    /* A truncated 4-byte lead in a buffer of exactly its size: the first-character check reads only what is
+       there (ASan builds catch a read past it), and the bytes are kept as two raw bytes. */
+    uint8_t *cut = (uint8_t *)malloc(2U);
+    assert(cut != NULL);
+    cut[0] = 0xF0U;
+    cut[1] = 0x9FU;
+    uint32_t cut_out[8];
+    size_t cut_n = 0U;
+    assert(ptok_encode_ordinary(v, cut, 2U, cut_out, 8U, &cut_n) == PTOK_OK);
+    free(cut);
     ptok_vocab_free(v);
   }
 }

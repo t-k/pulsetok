@@ -2033,7 +2033,8 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
          when the token ranks above both parts of its last merge. A vocabulary that ranks a token below one of
          its parts (tiktoken accepts it: the merge just happens later) gets no tables, and every piece takes the
          merge paths. */
-      if (l >= id || r >= id) {
+      /* A part is a shorter token, so it never equals `id`: `>` and `>=` agree here. */
+      if (l >= id || r >= id) { // tmt:ignore[comparison-boundary]
         ok = false;
       }
     }

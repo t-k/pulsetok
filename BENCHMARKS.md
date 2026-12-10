@@ -143,7 +143,7 @@ One thread, Python `list[int]` output. The inputs do not repeat:
 - **Source code**: `typing.py`, `argparse.py`, and `dictobject.c` from CPython 3.12 (385 KiB).
 - **Chat prompts**: 2,000 multi-turn prompts in each model's chat template, encoded with special tokens recognized.
 
-"Whole document" is one call per document with caches cleared first. "Short texts" splits the documents at blank lines and makes one call per text, keeping caches between calls as an application would.
+"Whole document" is one call per document with caches cleared first. "Short texts" splits the documents at blank lines and makes one call per text, keeping caches between calls as an application would; every timed repetition encodes the same texts again, so the caches already hold them. Since 0.4.1 the benchmark also reports "short texts, first pass": caches are cleared once, then every text is encoded once in order, as a service receiving texts it has not seen would. The table below predates that row; `make bench` and the Benchmark workflow print all three.
 
 | Tokenizer | Input | Reference | Other engines | **`pulsetok`** |
 | --- | --- | ---: | --- | ---: |

@@ -53,7 +53,7 @@ text = tok.decode(ids)
 with_special = tok.encode("a sentence", add_special_tokens=True)  # adds [CLS] and [SEP]
 ```
 
-`Tokenizer.encode` does not add special tokens unless you pass `add_special_tokens=True`. For code written against other libraries, `tok.as_hf()` returns an object with the Hugging Face `tokenizers` call style and defaults (`encode(text).ids`, `.tokens`, and a `decode` that skips special tokens), and `tok.as_tiktoken()` returns a `tiktoken`-style `Encoding`.
+`Tokenizer.encode` does not add special tokens unless you pass `add_special_tokens=True`. For code written against other libraries, `tok.as_hf()` returns an object with the Hugging Face `tokenizers` call style and defaults (`encode(text).ids`, `.tokens`, and a `decode` that skips special tokens), and `tok.as_tiktoken()` returns a `tiktoken`-style `Encoding`. `as_hf()` takes the positional arguments in the order of `tokenizers` (`encode(sequence, pair, is_pretokenized, add_special_tokens)` and `encode_batch(input, is_pretokenized, add_special_tokens)`); a sentence pair or pre-tokenized input raises `NotImplementedError`.
 
 ## Supported tokenizers
 
@@ -101,6 +101,8 @@ Other differences from Hugging Face `tokenizers`:
 - Added tokens with `single_word`, `lstrip`, or `rstrip` are refused.
 - A file is refused when an added token's `id` differs from the ID `tokenizers` assigns it, which is the token's vocabulary ID or the next ID after the vocabulary, or when `ByteLevel` appears only in the pre-tokenizer or only in the decoder. `tokenizers` gives such files other IDs or text than they state.
 - `truncation` and `padding` settings in `tokenizer.json` are not applied. `pulsetok` returns token IDs only, without attention masks, type IDs, or offsets.
+- Sentence pairs (`encode(a, b)`) are not supported. `as_hf()` raises `NotImplementedError` for them.
+- `decode_with_offsets` on `as_tiktoken()` raises `NotImplementedError`, because a Hugging Face decoder can change the text (WordPiece joins words with spaces and removes `##`).
 - Use `tiktoken.get_encoding("gpt2")` for GPT-2 token IDs.
 
 ## Performance

@@ -203,22 +203,33 @@ def _engines_hf(json_text: str, pulsetok: Any, with_tokie: bool) -> list[tuple[s
     return engines
 
 
-def _measure(engines, texts: list[str], whole_document: bool) -> dict[str, Any]:
+def _measure(engines, texts: list[str], mode: str) -> dict[str, Any]:
+    """Throughput of each engine over `texts`. `mode` says what each engine's cache holds:
+    - "cold": cleared before every text (a document seen for the first time);
+    - "first_pass": cleared once, then every text once in order (unseen texts arriving at a service);
+    - "warm": kept, and the same texts encoded again on every repetition (the cache already holds them)."""
     ref_name, ref_encode, _ = engines[0]
     n_bytes = sum(len(t.encode("utf-8")) for t in texts)
     results: dict[str, Any] = {"bytes": n_bytes, "texts": len(texts), "reference": ref_name, "engines": {}}
     want = [ref_encode(t) for t in texts]
     for name, encode, clear in engines:
         exact = all(encode(t) == w for t, w in zip(texts, want))
-        if whole_document:
+        if mode == "cold":
             def run(encode=encode, clear=clear) -> None:
                 for t in texts:
                     clear()
                     encode(t)
-        else:
+        elif mode == "first_pass":
+            def run(encode=encode, clear=clear) -> None:
+                clear()
+                for t in texts:
+                    encode(t)
+        elif mode == "warm":
             def run(encode=encode) -> None:
                 for t in texts:
                     encode(t)
+        else:
+            raise ValueError(f"unknown mode {mode!r}")
         results["engines"][name] = {"mbs": round(_time_mbs(n_bytes, run), 2), "exact": exact}
     return results
 
@@ -240,20 +251,22 @@ def run_section(pulsetok: Any, fetch_hub_json: Callable[[str], str], bert_key: s
     for enc_name in ("cl100k_base", "o200k_base"):
         engines = _engines_tiktoken(enc_name, pulsetok)
         for doc_name, doc in docs.items():
-            report(enc_name, f"{doc_name} (whole document)", _measure(engines, [doc], True))
-            report(enc_name, f"{doc_name} (short texts)", _measure(engines, short_texts(doc), False))
+            report(enc_name, f"{doc_name} (whole document)", _measure(engines, [doc], "cold"))
+            report(enc_name, f"{doc_name} (short texts, first pass)", _measure(engines, short_texts(doc), "first_pass"))
+            report(enc_name, f"{doc_name} (short texts)", _measure(engines, short_texts(doc), "warm"))
 
     bert_engines = _engines_hf(fetch_hub_json(bert_key), pulsetok, with_tokie=True)
     for doc_name, doc in docs.items():
-        report(bert_key, f"{doc_name} (whole document)", _measure(bert_engines, [doc], True))
-        report(bert_key, f"{doc_name} (short texts)", _measure(bert_engines, short_texts(doc), False))
+        report(bert_key, f"{doc_name} (whole document)", _measure(bert_engines, [doc], "cold"))
+        report(bert_key, f"{doc_name} (short texts, first pass)", _measure(bert_engines, short_texts(doc), "first_pass"))
+        report(bert_key, f"{doc_name} (short texts)", _measure(bert_engines, short_texts(doc), "warm"))
 
     paragraphs = [p for doc in docs.values() for p in short_texts(doc)]
     for model, info in CHAT_MODELS.items():
         json_text = _fetch(info["url"], info["sha256"]).decode("utf-8")
         engines = _engines_hf(json_text, pulsetok, with_tokie=False)
         prompts = chat_prompts(info["template"], paragraphs, 2000, seed=20261209)
-        report(model, "Chat prompts with special tokens", _measure(engines, prompts, False))
+        report(model, "Chat prompts with special tokens", _measure(engines, prompts, "warm"))
     print()
     return rows
 

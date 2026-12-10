@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release fixes cases where accepted input got token IDs other than those of `tiktoken` or Hugging Face `tokenizers`. They need a custom vocabulary or an unusual `tokenizer.json`; the published encodings and tokenizers listed in the README are unaffected.
+
+### Fixed
+
+- A custom `Encoding` whose `mergeable_ranks` rank a token below a part of its last merge (for example `abba` at 257 below `abb` at 259; `tiktoken` accepts this, the merge just happens later) got other IDs than `tiktoken` for pieces with non-ASCII bytes. The exact backtracking encoder compares a token's rank with those of its parts, so it now declines such a vocabulary when building its tables, and every piece takes the merge loop.
+- `as_hf().encode(a, b)` read `b` as `add_special_tokens` and dropped the second sequence, and `encode(a, None)` turned special tokens off. `as_hf()` now takes the positional order of `tokenizers` and raises `NotImplementedError` for a pair or for `is_pretokenized=True`; `encode_batch` likewise refuses tuples and lists.
+- A `Metaspace` pre-tokenizer with `prepend_scheme: "first"` added `▁` after a normalizer had deleted the first character of the input (`Strip` on leading whitespace, `StripAccents` on a leading combining mark, `BertNormalizer` on a leading control character). `tokenizers` adds it only when the normalized text still starts at offset 0 of the input.
+- A `WordPiece` model behind a `ByteLevel` pre-tokenizer scanned UTF-8 characters instead of the one character per byte that `ByteLevel` produces, so a non-ASCII character that the vocabulary splits into byte pieces became `[UNK]`, and `max_input_chars_per_word` counted characters instead of bytes.
+- `decode_with_offsets` on the `as_tiktoken()` view of a `tokenizer.json` returned the raw token bytes joined together, which differed from `decode` (`"helloworld"` for `"hello world"`). It now raises `NotImplementedError`.
+- `make verify-smt` ignored the exit status of `z3`, so a solver that printed the expected `unsat` lines and then failed passed the gate.
+
+### Changed
+
+- Linux wheels are compiled with link-time optimization, hidden symbol visibility, and removal of unused sections, the flags `make bench` already used, so benchmark numbers describe the installed wheel.
+- The real-document benchmark also reports short texts encoded once in order with caches cleared before the first, as a service receiving unseen texts would.
+
 ## [0.4.0] - 2026-12-10
 
 This release adds a setting for the size of the piece cache and makes short Japanese texts, source code, and parallel encoding faster. Token IDs are unchanged.

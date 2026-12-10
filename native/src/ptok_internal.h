@@ -934,6 +934,13 @@ ptok_status_t ptok_normalize_span(
   uint8_t **out_owned_buf
 );
 
+ptok_status_t ptok_normalize_keeps_first_cp(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  bool *out_keeps
+);
+
 ptok_status_t ptok_wordpiece_encode_piece(
   const ptok_vocab_t *vocab,
   const uint8_t *piece,

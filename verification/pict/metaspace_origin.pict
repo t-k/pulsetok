@@ -1,0 +1,7 @@
+# Metaspace prefix schemes after a normalizer that may delete the first character, compared with HuggingFace `tokenizers`
+normalizer: none, strip_left, strip_both, strip_right, nfkd_strip_left, nfd_strip_accents, bert_clean, bert_lower, ws_collapse, lowercase
+prepend_scheme: first, always, never
+split: true, false
+lead: letter, space, two_spaces, tab, nbsp, control, combining, diaeresis, meta, special
+rest: letter, space_letter, nothing
+api: encode, encode_batch

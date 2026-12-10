@@ -670,6 +670,55 @@ ptok_status_t ptok_normalize_span(
   return PTOK_OK;
 }
 
+/* Whether the first code point of `text` leaves anything in the normalized text. Hugging Face's Metaspace
+   `prepend_scheme: first` prepends only when the normalized text still starts at offset 0 of the input, which
+   fails exactly when the normalizer deletes the first code point (Strip, StripAccents, BertNormalizer's
+   clean_text). Every step deletes whole code points and keeps the order of the rest, so normalizing that code
+   point alone decides it. `Prepend` adds text aligned with what follows, and a right strip deletes the first
+   code point only when nothing follows it (then the normalized text is empty), so both are left out. */
+ptok_status_t ptok_normalize_keeps_first_cp(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  bool *out_keeps
+) {
+  *out_keeps = true;
+  if (vocab->norm_steps[0] == PTOK_NORM_OP_NONE || text_len == 0U) {
+    return PTOK_OK;
+  }
+  uint32_t cp = PTOK_RAW_BYTE_TAG | (uint32_t)text[0];
+  if (text[0] < 0x80U) {
+    cp = (uint32_t)text[0];
+  } else {
+    uint32_t dec = 0U;
+    uint8_t dlen = PtokWire_utf8_decode_step((uint8_t *)text, text_len > 4U ? 4U : (uint32_t)text_len, 0U, &dec);
+    if (dlen != 0U) {
+      cp = dec;
+    }
+  }
+  uint32_t stack_a[32];
+  uint32_t stack_b[32];
+  cp_vec_t va = {stack_a, 1U, 32U, false};
+  cp_vec_t vb = {stack_b, 0U, 32U, false};
+  stack_a[0] = cp;
+  cp_vec_t *cur_v = &va;
+  cp_vec_t *nxt_v = &vb;
+  bool ok = true;
+  for (size_t s = 0U; ok && s < PTOK_MAX_NORM_STEPS && vocab->norm_steps[s] != PTOK_NORM_OP_NONE; s++) {
+    if (vocab->norm_steps[s] == PTOK_NORM_OP_PREPEND_META || vocab->norm_steps[s] == PTOK_NORM_OP_STRIP_RIGHT) {
+      continue;
+    }
+    ok = apply_norm_op(vocab->norm_steps[s], true, cur_v, nxt_v);
+    cp_vec_t *tmp = cur_v;
+    cur_v = nxt_v;
+    nxt_v = tmp;
+  }
+  *out_keeps = cur_v->len > 0U;
+  if (va.owns) free(va.data);
+  if (vb.owns) free(vb.data);
+  return ok ? PTOK_OK : PTOK_ERR_OOM;
+}
+
 #else /* PTOK_CBMC_NO_UNORM */
 bool ptok_is_rust_ws_cp(uint32_t cp) {
   return cp == 0x20U || (cp >= 0x09U && cp <= 0x0DU);
@@ -698,6 +747,18 @@ ptok_status_t ptok_normalize_span(
   *out_ptr = text;
   *out_len = text_len;
   *out_owned_buf = NULL;
+  return PTOK_OK;
+}
+ptok_status_t ptok_normalize_keeps_first_cp(
+  const ptok_vocab_t *vocab,
+  const uint8_t *text,
+  size_t text_len,
+  bool *out_keeps
+) {
+  (void)vocab;
+  (void)text;
+  (void)text_len;
+  *out_keeps = true;
   return PTOK_OK;
 }
 #endif /* PTOK_CBMC_NO_UNORM */
@@ -780,7 +841,9 @@ ptok_status_t ptok_wordpiece_encode_piece(
     }
     cp_offs[n_chars++] = (uint32_t)pos;
     uint8_t b0 = piece[pos];
-    if (b0 < 0x80U) {
+    /* Under ByteLevel the model sees one character per input byte (the vocabulary holds the bytes those
+       characters stand for), so characters and their count are bytes. */
+    if (b0 < 0x80U || vocab->is_byte_level) {
       pos++;
     } else {
       size_t rem = piece_len - pos;

@@ -1,0 +1,5 @@
+add_prefix_space	use_regex	script	max_chars	coverage	api
+false	true	two_byte	large	partial	encode
+true	true	ascii	large	full	encode
+false	true	three_byte	small	full	encode
+false	false	four_byte	small	full	encode

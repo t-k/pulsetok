@@ -3693,6 +3693,17 @@ static ptok_status_t encode_span_norm_general(
   size_t norm_len = text_len;
   uint8_t *owned_norm = NULL;
   if (vocab->norm_steps[0] != PTOK_NORM_OP_NONE) {
+    if ((span_flags & PTOK_SPAN_AT_ORIGIN) != 0U && vocab->metaspace_prepend == PTOK_METASPACE_FIRST) {
+      /* Text whose first code point the normalizer deletes no longer starts at offset 0 of the input. */
+      bool keeps = true;
+      ptok_status_t kst = ptok_normalize_keeps_first_cp(vocab, text, text_len, &keeps);
+      if (kst != PTOK_OK) {
+        return kst;
+      }
+      if (!keeps) {
+        span_flags = (uint8_t)(span_flags & ~PTOK_SPAN_AT_ORIGIN);
+      }
+    }
     ptok_status_t nst = ptok_normalize_span(
       vocab, opt_enc, text, text_len, (span_flags & PTOK_SPAN_NORM_START) != 0U, &norm_ptr, &norm_len, &owned_norm);
     if (nst != PTOK_OK) {

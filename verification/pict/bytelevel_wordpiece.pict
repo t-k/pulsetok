@@ -1,0 +1,7 @@
+# WordPiece over ByteLevel characters (one per input byte), compared with HuggingFace `tokenizers`
+add_prefix_space: true, false
+use_regex: true, false
+script: ascii, two_byte, three_byte, four_byte, mixed
+max_chars: small, large
+coverage: full, partial
+api: encode, encode_batch

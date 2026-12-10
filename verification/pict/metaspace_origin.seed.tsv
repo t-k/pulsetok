@@ -1,0 +1,12 @@
+normalizer	prepend_scheme	split	lead	rest	api
+none	first	true	letter	letter	encode
+strip_both	first	true	space	letter	encode
+strip_both	first	true	two_spaces	letter	encode
+strip_both	first	true	letter	space_letter	encode
+strip_right	first	true	tab	letter	encode
+strip_left	first	false	space	space_letter	encode
+nfd_strip_accents	first	true	combining	letter	encode
+nfkd_strip_left	first	true	diaeresis	letter	encode
+bert_clean	first	true	control	letter	encode
+strip_both	first	true	special	space_letter	encode
+strip_both	always	true	space	letter	encode

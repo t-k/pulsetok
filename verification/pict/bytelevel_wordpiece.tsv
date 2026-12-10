@@ -1,0 +1,12 @@
+add_prefix_space	use_regex	script	max_chars	coverage	api
+false	true	two_byte	large	partial	encode
+true	true	ascii	large	full	encode
+false	true	three_byte	small	full	encode
+false	false	four_byte	small	full	encode
+true	true	four_byte	small	partial	encode_batch
+true	false	two_byte	small	full	encode_batch
+false	false	mixed	small	partial	encode_batch
+false	false	ascii	small	partial	encode_batch
+true	false	four_byte	large	full	encode_batch
+true	true	mixed	large	full	encode
+true	false	three_byte	large	partial	encode_batch

@@ -2293,6 +2293,88 @@ static void test_bt_tables_are_built_lazily(void) {
   ptok_vocab_free(v);
 }
 
+/* Metaspace `prepend_scheme: first` after a normalizer (Hugging Face `tokenizers` 0.23.3): the prefix goes only
+   where the normalized text still starts at offset 0 of the input, so a leading character the normalizer deletes
+   turns it off. Vocabulary: a = 0, U+2581 = 1, U+2581 a = 2; characters outside it are dropped. */
+static void test_metaspace_first_after_deleting_normalizer(void) {
+  static const char *const norms[5] = {
+    "{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":true}",
+    "{\"type\":\"Strip\",\"strip_left\":false,\"strip_right\":true}",
+    "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"NFD\"},{\"type\":\"StripAccents\"}]}",
+    "{\"type\":\"BertNormalizer\",\"clean_text\":true,\"handle_chinese_chars\":false,\"strip_accents\":false,"
+    "\"lowercase\":false}",
+    "{\"type\":\"Sequence\",\"normalizers\":[{\"type\":\"Strip\",\"strip_left\":true,\"strip_right\":false},"
+    "{\"type\":\"Lowercase\"}]}",
+  };
+  static const char *const inputs[7] = {"a", " a", "  a", "\ta", "\xCC\x81" "a", "\x01" "a", "a a"};
+  /* Expected IDs per normalizer and input; -1 ends a row. */
+  static const int want[5][7][3] = {
+    {{2, -1}, {0, -1}, {0, -1}, {0, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
+    {{2, -1}, {2, -1}, {1, 2, -1}, {2, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
+    {{2, -1}, {2, -1}, {1, 2, -1}, {2, -1}, {0, -1}, {2, -1}, {2, 2, -1}},
+    {{2, -1}, {2, -1}, {1, 2, -1}, {2, -1}, {2, -1}, {0, -1}, {2, 2, -1}},
+    {{2, -1}, {0, -1}, {0, -1}, {0, -1}, {2, -1}, {2, -1}, {2, 2, -1}},
+  };
+  for (size_t ni = 0U; ni < 5U; ni++) {
+    char json[1024];
+    int jn = snprintf(json, sizeof(json),
+      "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,\"added_tokens\":[],\"normalizer\":%s,"
+      "\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"first\","
+      "\"split\":true},\"post_processor\":null,"
+      "\"decoder\":{\"type\":\"Metaspace\",\"replacement\":\"\\u2581\",\"prepend_scheme\":\"first\",\"split\":true},"
+      "\"model\":{\"type\":\"BPE\",\"dropout\":null,\"unk_token\":null,\"continuing_subword_prefix\":null,"
+      "\"end_of_word_suffix\":null,\"fuse_unk\":false,\"byte_fallback\":false,"
+      "\"vocab\":{\"a\":0,\"\\u2581\":1,\"\\u2581a\":2},\"merges\":[\"\\u2581 a\"]}}",
+      norms[ni]);
+    assert(jn > 0 && (size_t)jn < sizeof(json));
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, (size_t)jn, &v) == PTOK_OK);
+    for (size_t ii = 0U; ii < 7U; ii++) {
+      uint32_t out[8];
+      size_t n = 0U;
+      assert(ptok_encode_ordinary(v, (const uint8_t *)inputs[ii], strlen(inputs[ii]), out, 8U, &n) == PTOK_OK);
+      size_t k = 0U;
+      while (want[ni][ii][k] >= 0) {
+        assert(k < n && out[k] == (uint32_t)want[ni][ii][k]);
+        k++;
+      }
+      assert(n == k);
+    }
+    ptok_vocab_free(v);
+  }
+}
+
+/* WordPiece over ByteLevel: the model sees one character per input byte, so "\u00e9" (C3 A9, seen as two
+   characters) splits into the tokens for C3 and ##A9, and `max_input_chars_per_word` counts bytes. */
+static void test_wordpiece_over_byte_level(void) {
+  static const uint8_t e_acute[2] = {0xC3U, 0xA9U};
+  for (uint32_t max_chars = 1U; max_chars <= 3U; max_chars++) {
+    char json[1024];
+    int jn = snprintf(json, sizeof(json),
+      "{\"version\":\"1.0\",\"truncation\":null,\"padding\":null,"
+      "\"added_tokens\":[{\"id\":0,\"content\":\"[UNK]\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,"
+      "\"normalized\":false,\"special\":true}],\"normalizer\":null,"
+      "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":true},"
+      "\"post_processor\":null,"
+      "\"decoder\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":true,\"use_regex\":true},"
+      "\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"continuing_subword_prefix\":\"##\","
+      "\"max_input_chars_per_word\":%u,\"vocab\":{\"[UNK]\":0,\"\\u00c3\":1,\"##\\u00a9\":2}}}",
+      max_chars);
+    assert(jn > 0 && (size_t)jn < sizeof(json));
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, (size_t)jn, &v) == PTOK_OK);
+    uint32_t out[4];
+    size_t n = 0U;
+    assert(ptok_encode_ordinary(v, e_acute, 2U, out, 4U, &n) == PTOK_OK);
+    if (max_chars < 2U) {
+      assert(n == 1U && out[0] == 0U);
+    } else {
+      assert(n == 2U && out[0] == 1U && out[1] == 2U);
+    }
+    ptok_vocab_free(v);
+  }
+}
+
 /* Vocabulary over a, b with "abba" ranked below "abb", the token whose merge forms it (`abba` = `abb` + `a`). The
    backtracking pair check compares a token's rank with the ranks of its parts, so it needs every usable token to
    rank above both parts of its canonical split. `inverted` selects the order of the review report (abba 257, abb
@@ -4270,6 +4352,8 @@ int main(void) {
   test_bt_tables_and_encoder_match_reference();
   test_bt_tables_are_built_lazily();
   test_bt_tables_refuse_rank_inversion();
+  test_metaspace_first_after_deleting_normalizer();
+  test_wordpiece_over_byte_level();
   test_bt_edges_exact_fit_and_memo_zero_key();
 #if !defined(_WIN32)
   test_bt_tables_concurrent_first_build();

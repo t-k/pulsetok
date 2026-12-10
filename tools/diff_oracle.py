@@ -2533,6 +2533,143 @@ def verify_hf_component_combinations() -> int:
     return checks
 
 
+def verify_metaspace_origin() -> int:
+    """Metaspace `prepend_scheme` after normalizers that may delete the first character, against HuggingFace.
+
+    Rows come from `verification/pict/metaspace_origin.tsv`. HuggingFace prepends for `first` only when the
+    normalized text still starts at offset 0 of the input, so a leading character that Strip, StripAccents, or
+    BertNormalizer's clean_text deletes turns the prefix off. A model pulsetok refuses at load time is allowed,
+    but the default rows must load.
+    """
+    import json
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    normalizers: dict[str, object] = {
+        "none": None,
+        "strip_left": {"type": "Strip", "strip_left": True, "strip_right": False},
+        "strip_both": {"type": "Strip", "strip_left": True, "strip_right": True},
+        "strip_right": {"type": "Strip", "strip_left": False, "strip_right": True},
+        "nfkd_strip_left": {"type": "Sequence", "normalizers": [
+            {"type": "NFKD"}, {"type": "Strip", "strip_left": True, "strip_right": False}]},
+        "nfd_strip_accents": {"type": "Sequence", "normalizers": [{"type": "NFD"}, {"type": "StripAccents"}]},
+        "bert_clean": {"type": "BertNormalizer", "clean_text": True, "handle_chinese_chars": False,
+                       "strip_accents": False, "lowercase": False},
+        "bert_lower": {"type": "BertNormalizer", "clean_text": True, "handle_chinese_chars": True,
+                       "strip_accents": None, "lowercase": True},
+        "ws_collapse": {"type": "Replace", "pattern": {"Regex": "\\s+"}, "content": " "},
+        "lowercase": {"type": "Lowercase"},
+    }
+    leads = {"letter": "A", "space": " ", "two_spaces": "  ", "tab": "\t", "nbsp": " ", "control": "\x01",
+             "combining": "́", "diaeresis": "¨", "meta": "▁", "special": "[S]"}
+    rests = {"letter": "a", "space_letter": " a", "nothing": ""}
+    chars = ["a", "A", "▁", "\t", " ", "\x01", "́", "̈", "¨", " "]
+    vocab = {"<unk>": 0, "[S]": 1}
+    for ch in chars:
+        vocab[ch] = len(vocab)
+    vocab["▁a"] = len(vocab)
+    vocab["▁A"] = len(vocab)
+    model = {"type": "BPE", "dropout": None, "unk_token": "<unk>", "continuing_subword_prefix": None,
+             "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+             "vocab": vocab, "merges": ["▁ a", "▁ A"]}
+    added = [{"id": tid, "content": c, "single_word": False, "lstrip": False, "rstrip": False, "normalized": False,
+              "special": True} for c, tid in (("<unk>", 0), ("[S]", 1))]
+    with (ROOT / "verification" / "pict" / "metaspace_origin.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    checks = 0
+    refused = 0
+    for row in rows:
+        meta = {"type": "Metaspace", "replacement": "▁", "prepend_scheme": row["prepend_scheme"],
+                "split": row["split"] == "true"}
+        js = json.dumps({"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+                         "normalizer": normalizers[row["normalizer"]], "pre_tokenizer": meta,
+                         "post_processor": None, "decoder": meta, "model": model})
+        try:
+            ours = pt.Tokenizer.from_str(js)
+        except ValueError:
+            assert row["normalizer"] not in ("none", "strip_both", "strip_left"), f"refused {row}"
+            refused += 1
+            continue
+        hf = HFTokenizer.from_str(js)
+        lead = leads[row["lead"]]
+        texts = [lead + rests[row["rest"]], lead + rests[row["rest"]] + lead, "a" + lead + rests[row["rest"]]]
+        for text in texts:
+            want = hf.encode(text, add_special_tokens=False).ids
+            if row["api"] == "encode":
+                got = ours.encode(text)
+            else:
+                got = ours.encode_batch([text, text], num_threads=2)[1]
+            assert got == want, f"{row}: encode({text!r}) = {got}, HuggingFace {want}"
+            checks += 1
+    print(f"[diff-oracle] Metaspace prefix after normalizers ({len(rows)} PICT rows, {refused} refused at load): {checks} checks passed (0 divergences)")
+    return checks
+
+
+def verify_bytelevel_wordpiece() -> int:
+    """WordPiece over ByteLevel characters, against HuggingFace. Rows come from
+    `verification/pict/bytelevel_wordpiece.tsv`. The model sees one character per input byte, so a multi-byte
+    UTF-8 character splits into `##` pieces and `max_input_chars_per_word` counts bytes."""
+    import json
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    b2u = _gpt2_bytes_to_unicode()
+    texts = {
+        "ascii": ["hello world", "hi", "abcdefgh"],
+        "two_byte": ["é", "café üñ", "ééé"],
+        "three_byte": ["あ", "日本語", "aあb"],
+        "four_byte": ["\U0001f600", "x\U0001f600y", "\U0001f600\U0001f601"],
+        "mixed": ["hé あ\U0001f600!", "caféあ", " é x"],
+    }
+    with (ROOT / "verification" / "pict" / "bytelevel_wordpiece.tsv").open("r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    checks = 0
+    for row in rows:
+        vocab = {"[UNK]": 0}
+        if row["coverage"] == "full":
+            for b in range(256):
+                vocab.setdefault(b2u[b], len(vocab))
+                vocab.setdefault("##" + b2u[b], len(vocab))
+        else:
+            for ch in "abcdehilorwx":
+                vocab.setdefault(ch, len(vocab))
+                vocab.setdefault("##" + ch, len(vocab))
+        for word in ("hello", "world", "caf", "Ġx"):
+            vocab.setdefault(word, len(vocab))
+        for ch in "éあ\U0001f600":
+            enc = "".join(b2u[b] for b in ch.encode())
+            vocab.setdefault(enc[0], len(vocab))
+            vocab.setdefault("##" + enc[1:], len(vocab))
+        bl = {"type": "ByteLevel", "add_prefix_space": row["add_prefix_space"] == "true", "trim_offsets": True,
+              "use_regex": row["use_regex"] == "true"}
+        js = json.dumps({"version": "1.0", "truncation": None, "padding": None,
+                         "added_tokens": [{"id": 0, "content": "[UNK]", "single_word": False, "lstrip": False,
+                                           "rstrip": False, "normalized": False, "special": True}],
+                         "normalizer": None, "pre_tokenizer": bl, "post_processor": None, "decoder": bl,
+                         "model": {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+                                   "max_input_chars_per_word": 3 if row["max_chars"] == "small" else 100,
+                                   "vocab": vocab}})
+        hf = HFTokenizer.from_str(js)
+        ours = pt.Tokenizer.from_str(js)
+        for text in texts[row["script"]]:
+            want = hf.encode(text, add_special_tokens=False).ids
+            if row["api"] == "encode":
+                got = ours.encode(text)
+            else:
+                got = ours.encode_batch([text, text], num_threads=2)[0]
+            assert got == want, f"{row}: encode({text!r}) = {got}, HuggingFace {want}"
+            assert ours.decode(got, skip_special_tokens=False) == hf.decode(want, skip_special_tokens=False), f"{row}: decode({want})"
+            checks += 2
+    print(f"[diff-oracle] WordPiece over ByteLevel ({len(rows)} PICT rows): {checks} checks passed (0 divergences)")
+    return checks
+
+
 def _bpe_last_merge(ranks: dict[bytes, int], token: bytes) -> tuple[bytes, bytes] | None:
     parts = [bytes([c]) for c in token]
     last = None
@@ -2934,6 +3071,8 @@ def main() -> int:
     total += verify_hf_adapter_signature()
     total += verify_hf_decode_with_offsets_refused()
     total += verify_hf_component_combinations()
+    total += verify_metaspace_origin()
+    total += verify_bytelevel_wordpiece()
     total += verify_custom_bpe_rank_orders()
     total += verify_pickle_and_special_overlap()
     total += verify_nonspace_bpe(ptok_map)

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
 This release fixes cases where accepted input got token IDs other than those of `tiktoken` or Hugging Face `tokenizers`. They need a custom vocabulary or an unusual `tokenizer.json`; the published encodings and tokenizers listed in the README are unaffected.
 
 ### Fixed

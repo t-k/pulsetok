@@ -186,14 +186,41 @@ HARNESS_COUNT=0
 PIDS=""
 ACTIVE=0
 
-wait_oldest_pid() {
-  first_pid=$(printf '%s\n' "$PIDS" | awk '{print $1}')
-  rest_pids=$(printf '%s\n' "$PIDS" | awk '{$1=""; sub(/^ /,""); print}')
-  if [ -n "$first_pid" ]; then
-    wait "$first_pid" || true
-    PIDS="$rest_pids"
-    ACTIVE=$((ACTIVE - 1))
+# A job is done when its harness wrote its status file, or when its process is gone or a zombie (a crashed job
+# leaves no status file, which the summary below reports as a failure). Waiting for whichever job ends first keeps
+# every slot busy: waiting for the oldest one let a 21-minute harness hold up the free slots (55 min instead of 23).
+job_done() {
+  if [ -f "$2" ]; then
+    return 0
   fi
+  st=$(ps -o stat= -p "$1" 2>/dev/null || true)
+  case "$st" in
+    ""|Z*) return 0 ;;
+  esac
+  return 1
+}
+
+wait_any_job() {
+  while [ "$ACTIVE" -gt 0 ]; do
+    still=""
+    freed=0
+    for entry in $PIDS; do
+      pid=${entry%%:*}
+      rcf=${entry#*:}
+      if job_done "$pid" "$rcf"; then
+        wait "$pid" || true
+        freed=$((freed + 1))
+      else
+        still="${still:+$still }$entry"
+      fi
+    done
+    PIDS=$still
+    ACTIVE=$((ACTIVE - freed))
+    if [ "$freed" -gt 0 ]; then
+      return 0
+    fi
+    sleep 1
+  done
 }
 
 schedule_harness() {
@@ -204,10 +231,10 @@ schedule_harness() {
   label=${5:-$fn}
   HARNESS_COUNT=$((HARNESS_COUNT + 1))
   while [ "$ACTIVE" -ge "$JOBS" ]; do
-    wait_oldest_pid
+    wait_any_job
   done
   run_one_harness "$HARNESS_COUNT" "$fn" "$heavy" "$extra_cpp" "$cbmc_args" "$label" &
-  PIDS="${PIDS:+$PIDS }$!"
+  PIDS="${PIDS:+$PIDS }$!:${SCRATCH}/${HARNESS_COUNT}_${label}.rc"
   ACTIVE=$((ACTIVE + 1))
 }
 
@@ -330,7 +357,7 @@ for k in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23; do
 done
 
 while [ "$ACTIVE" -gt 0 ]; do
-  wait_oldest_pid
+  wait_any_job
 done
 
 failed=0

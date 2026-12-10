@@ -1723,8 +1723,6 @@ def _check_hf_input(sequence: object, pair: object, is_pretokenized: object) -> 
         raise NotImplementedError("as_hf() does not support is_pretokenized=True")
     if pair is not None or isinstance(sequence, (tuple, list)):
         raise NotImplementedError("as_hf() does not support sequence pairs")
-    if not isinstance(sequence, str):
-        raise TypeError(f"as_hf() takes a str sequence, not {type(sequence).__name__}")
 
 
 class HFTokenizerAdapter:

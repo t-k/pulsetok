@@ -18,6 +18,20 @@
 
 Linux CI runs `make fuzz-smoke` with libFuzzer, ASan and UBSan. It starts from BPE, Unigram and WordPiece JSON fixtures and the PTOK images produced by the CLI. It exercises both public vocabulary loaders and checks that successfully serialized vocabularies reopen with checksum validation enabled. The defaults are 2,000 runs or 25 seconds, with a 16 KiB input limit. Set `FUZZ_RUNS` and `FUZZ_SECONDS` for a longer run in an isolated environment with Clang and its sanitizer runtimes. The separate TSan step checks the threaded runtime.
 
+## Mutation testing of the Python package
+
+`test/python/test_oracle.py` runs each `verify_*` function of `tools/diff_oracle.py` as its own pytest node, so that [`tmtpy`](https://github.com/t-k/targeted-mutation-python) (0.10.0 or later) can tell which oracle function catches a mutant. `make diff-test` stays the gate. `tmtpy` copies the tree without `build/`, so point the oracle at the build output of the original tree with `PTOK_ORACLE_BUILD_DIR`:
+
+```sh
+make diff-test  # builds ptok_cli, the extension and the .ptok images under build/
+PTOK_ORACLE_BUILD_DIR=$PWD/build uv run --no-project --python 3.12 \
+  --with tiktoken==0.14.0 --with tokenizers==0.23.3 --with regex --with 'targeted-mutation>=0.10.0' \
+  tmtpy analyze python/pulsetok/__init__.py --test test/python/test_oracle.py --lines python/pulsetok/__init__.py:FIRST-LAST \
+  --full --deterministic -j 4 --copy-exclude docs.local -- -p no:cacheprovider -k "hf_adapter or decode_with_offsets"
+```
+
+`-k` keeps the baseline short; the whole wrapper takes about two minutes, most of it in `verify_piece_cache_sizes`. `tmtpy` 0.10.0 reports a changed default argument (`add_special_tokens: bool = True` to `False`) as an error even when a test fails on it, because a default is evaluated when the function is defined; read the failing test in the report before treating it as a gap.
+
 ## Trusted Computing Base (TCB) & Explicit Boundaries
 
 1. **`#ifndef C2PULSE` Composite C Functions, `tokenizer.json` Streaming Parser, Unicode Normalizer & OS Thread/Mmap Abstraction (`ptok_plat.h`)**:

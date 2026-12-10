@@ -15,8 +15,11 @@ import regex
 import tiktoken
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-CLI = ROOT / "build" / "ptok_cli"
-VOCAB_DIR = ROOT / "build" / "vocab"
+# PTOK_ORACLE_BUILD_DIR points the oracle at the build output of another tree, for tools that run it from a copy
+# without `build/` (tmtpy snapshots leave `build/` out).
+BUILD_DIR = pathlib.Path(os.environ.get("PTOK_ORACLE_BUILD_DIR") or ROOT / "build")
+CLI = BUILD_DIR / "ptok_cli"
+VOCAB_DIR = BUILD_DIR / "vocab"
 
 TIKTOKEN_URLS = {
     "r50k_base": "https://openaipublic.blob.core.windows.net/encodings/r50k_base.tiktoken",
@@ -737,7 +740,7 @@ def verify_real_unassigned_gaps(ptok_map: dict[str, tuple[tiktoken.Encoding, pat
     import shutil
 
     shlib_name = "libpulsetok.dylib" if sys.platform == "darwin" else "libpulsetok.so"
-    lib = ctypes.CDLL(str(ROOT / "build" / shlib_name))
+    lib = ctypes.CDLL(str(BUILD_DIR / shlib_name))
     lib.ptok_vocab_mmap_image_file.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)]
     lib.ptok_vocab_mmap_image_file.restype = ctypes.c_int
     lib.ptok_decode_single_token.argtypes = [
@@ -780,7 +783,7 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     import shutil
 
     shlib_name = "libpulsetok.dylib" if sys.platform == "darwin" else "libpulsetok.so"
-    lib = ctypes.CDLL(str(ROOT / "build" / shlib_name))
+    lib = ctypes.CDLL(str(BUILD_DIR / shlib_name))
     lib.ptok_vocab_mmap_image_file.argtypes = [ctypes.c_char_p, ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)]
     lib.ptok_vocab_mmap_image_file.restype = ctypes.c_int
     lib.ptok_encode_ordinary_parallel.argtypes = [
@@ -816,7 +819,7 @@ def verify_r50k_parallel_boundaries_and_pyext_threads(
     so_ext = subprocess.check_output(
         [sys.executable, "-c", "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))"], text=True
     ).strip()
-    build_dir = ROOT / "build"
+    build_dir = BUILD_DIR
     so_path = build_dir / f"_pulsetok_pyext{so_ext}"
     srcs = [
         "native/generated/PtokWire.c",
@@ -2447,21 +2450,25 @@ def verify_hf_adapter_signature() -> int:
     assert [e.ids for e in adapter.encode_batch(["hello", "world"], False)] == \
         [e.ids for e in hf.encode_batch(["hello", "world"], False)]
     assert [e.ids for e in adapter.encode_batch(["hello"], False, False)] == [[3]]
-    checks += 6
+    assert [e.ids for e in adapter.encode_batch(["hello", "world"])] == \
+        [e.ids for e in hf.encode_batch(["hello", "world"])]
+    checks += 7
     refused = [
-        lambda: adapter.encode("hello", "world"),
-        lambda: adapter.encode("hello", pair="world"),
-        lambda: adapter.encode("hello", ""),
-        lambda: adapter.encode(["hello"], is_pretokenized=True),
-        lambda: adapter.encode("hello", None, True),
-        lambda: adapter.encode_batch([("hello", "world")]),
-        lambda: adapter.encode_batch([["hello", "world"]]),
-        lambda: adapter.encode_batch(["hello"], True),
+        (lambda: adapter.encode("hello", "world"), "sequence pairs"),
+        (lambda: adapter.encode("hello", pair="world"), "sequence pairs"),
+        (lambda: adapter.encode("hello", ""), "sequence pairs"),
+        (lambda: adapter.encode(["hello"], is_pretokenized=True), "is_pretokenized"),
+        (lambda: adapter.encode("hello", None, True), "is_pretokenized"),
+        (lambda: adapter.encode_batch([("hello", "world")]), "sequence pairs"),
+        (lambda: adapter.encode_batch([["hello", "world"]]), "sequence pairs"),
+        (lambda: adapter.encode_batch(["hello"], True), "is_pretokenized"),
     ]
-    for call in refused:
+    for call, reason in refused:
         try:
             call()
-        except NotImplementedError:
+        except NotImplementedError as e:
+            # The message names what is unsupported, so a caller can tell a pair from pre-tokenized input.
+            assert reason in str(e), str(e)
             checks += 1
         else:
             raise AssertionError("as_hf() accepted a pair or pre-tokenized input")
@@ -2491,7 +2498,8 @@ def verify_hf_decode_with_offsets_refused() -> int:
         for ids in ([3, 4], [3, 5], [], [0]):
             try:
                 enc.decode_with_offsets(ids)
-            except NotImplementedError:
+            except NotImplementedError as e:
+                assert "decode_with_offsets" in str(e), str(e)
                 checks += 1
             else:
                 raise AssertionError(f"{name}: decode_with_offsets({ids}) was not refused")

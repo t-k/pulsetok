@@ -12,11 +12,12 @@ check_smt() {
   file=$1
   expected=$2
   echo "[smt] $file (expecting $expected unsat) ..."
-  out=$("$z3_bin" "$file" 2>&1 || true)
+  rc=0
+  out=$("$z3_bin" "$file" 2>&1) || rc=$?
   unsat_count=$(printf '%s\n' "$out" | grep -c '^unsat$' || true)
   other_count=$(printf '%s\n' "$out" | grep -v '^unsat$' | grep -c '.' || true)
-  if [ "$unsat_count" -ne "$expected" ] || [ "$other_count" -ne 0 ]; then
-    echo "[smt] FAILED on $file: got unsat=$unsat_count other=$other_count" >&2
+  if [ "$rc" -ne 0 ] || [ "$unsat_count" -ne "$expected" ] || [ "$other_count" -ne 0 ]; then
+    echo "[smt] FAILED on $file: exit=$rc unsat=$unsat_count other=$other_count" >&2
     printf '%s\n' "$out" >&2
     exit 1
   fi

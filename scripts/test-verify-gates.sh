@@ -68,3 +68,32 @@ fi
 [ "$(stamps)" = "0" ] || fail "PAL failed but $(stamps) success stamps were written"
 
 echo "[gates] verify-pal.sh propagates PAL and F* failures (3 scenarios)"
+
+# verify-smt.sh: a solver that prints the expected verdicts but exits non-zero must fail the gate.
+cat >"$work/bin/z3" <<'Z3'
+#!/bin/sh
+i=0
+while [ "$i" -lt "${FAKE_Z3_UNSAT:-9}" ]; do echo unsat; i=$((i + 1)); done
+exit "${FAKE_Z3_RC:-0}"
+Z3
+chmod +x "$work/bin/z3"
+
+run_smt() {
+  Z3_EXE="$work/bin/z3" sh scripts/verify-smt.sh >"$work/out.log" 2>&1
+}
+
+# 4. Nine unsat and exit 0: the gate passes.
+FAKE_Z3_RC=0 run_smt || fail "verify-smt.sh failed although the solver reported every unsat"
+
+# 5. Nine unsat but exit 42: the gate fails and reports the exit status.
+if FAKE_Z3_RC=42 run_smt; then
+  fail "verify-smt.sh exited 0 although the solver exited 42"
+fi
+grep -q "exit=42" "$work/out.log" || fail "the solver exit status was not reported"
+
+# 6. Eight unsat and exit 0: the gate fails.
+if FAKE_Z3_RC=0 FAKE_Z3_UNSAT=8 run_smt; then
+  fail "verify-smt.sh exited 0 with one verdict missing"
+fi
+
+echo "[gates] verify-smt.sh checks both the solver exit status and its verdicts (3 scenarios)"

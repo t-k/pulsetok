@@ -2293,6 +2293,51 @@ static void test_bt_tables_are_built_lazily(void) {
   ptok_vocab_free(v);
 }
 
+/* Vocabulary over a, b with "abba" ranked below "abb", the token whose merge forms it (`abba` = `abb` + `a`). The
+   backtracking pair check compares a token's rank with the ranks of its parts, so it needs every usable token to
+   rank above both parts of its canonical split. `inverted` selects the order of the review report (abba 257, abb
+   259); otherwise the same tokens rank in the order of their merges. */
+static ptok_vocab_t *build_bt_rank_order_vocab(bool inverted) {
+  static const char *const toks[4] = {"bb", "abba", "ab", "abb"};
+  static const uint32_t inverted_rank[4] = {256U, 257U, 258U, 259U};
+  static const uint32_t merge_order_rank[4] = {256U, 259U, 257U, 258U};
+  char *buf = (char *)malloc(32768U);
+  assert(buf != NULL);
+  size_t blen = build_256_base_lines(buf, 0U);
+  for (size_t i = 0U; i < 4U; i++) {
+    uint32_t rank = inverted ? inverted_rank[i] : merge_order_rank[i];
+    blen += encode_b64_line((const uint8_t *)toks[i], strlen(toks[i]), rank, buf + blen);
+  }
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_tiktoken_mem((const uint8_t *)buf, blen, PTOK_PROFILE_CL100K, NULL, 0U, &v) == PTOK_OK);
+  free(buf);
+  return v;
+}
+
+/* A rank order the pair check cannot decide refuses the backtracking tables, so that every piece takes the merge
+   path; "abbab\u00e9" (a non-ASCII letter piece) then encodes like tiktoken: abb + ab + C3 + A9. */
+static void test_bt_tables_refuse_rank_inversion(void) {
+  static const uint8_t text[] = {'a', 'b', 'b', 'a', 'b', 0xC3U, 0xA9U};
+  for (int inverted = 0; inverted < 2; inverted++) {
+    ptok_vocab_t *v = build_bt_rank_order_vocab(inverted != 0);
+    const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(v);
+#if PTOK_BT_MAX_NODES >= 300U
+    assert((bt == NULL) == (inverted != 0));
+#else
+    assert(bt == NULL);
+#endif
+    uint32_t out[8];
+    size_t n = 0U;
+    assert(ptok_encode_ordinary(v, text, sizeof(text), out, 8U, &n) == PTOK_OK);
+    uint32_t abb = inverted ? 259U : 258U, ab = inverted ? 258U : 257U;
+    assert(n == 4U && out[0] == abb && out[1] == ab && out[2] == 0xC3U && out[3] == 0xA9U);
+    uint32_t ref[8];
+    assert(bt_reference(v, text, sizeof(text), ref, 8U) == 4U);
+    assert(memcmp(ref, out, sizeof(uint32_t) * 4U) == 0);
+    ptok_vocab_free(v);
+  }
+}
+
 #if !defined(_WIN32)
 #include <stdatomic.h>
 
@@ -4224,6 +4269,7 @@ int main(void) {
   test_linear_backtrack_seam_parallel_and_decode_canary();
   test_bt_tables_and_encoder_match_reference();
   test_bt_tables_are_built_lazily();
+  test_bt_tables_refuse_rank_inversion();
   test_bt_edges_exact_fit_and_memo_zero_key();
 #if !defined(_WIN32)
   test_bt_tables_concurrent_first_build();

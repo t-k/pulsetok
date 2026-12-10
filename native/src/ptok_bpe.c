@@ -2029,6 +2029,13 @@ static ptok_bt_tables_t *bt_build_tables(const ptok_vocab_t *vocab) {
       bt->split_left[id] = l;
       bt->split_right[id] = r;
       n_split++;
+      /* `ptok_bt_valid_pair` uses a token's rank as the limit for the merges inside its parts, which holds only
+         when the token ranks above both parts of its last merge. A vocabulary that ranks a token below one of
+         its parts (tiktoken accepts it: the merge just happens later) gets no tables, and every piece takes the
+         merge paths. */
+      if (l >= id || r >= id) {
+        ok = false;
+      }
     }
   }
 

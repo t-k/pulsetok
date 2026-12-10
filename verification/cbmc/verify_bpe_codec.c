@@ -1400,24 +1400,28 @@ void proof_bt_rank_order_pairs(void) {
   if (bt == NULL) {
     return;
   }
-  uint32_t l = nondet_u32(), r = nondet_u32();
-  __CPROVER_assume(l <= 5U && r <= 5U);
-  size_t ll = ids[l].len, rl = ids[r].len;
-  uint32_t lone[4];
-  size_t ln = 0U;
-  assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[l].off, ll, lone, 4U, &ln) == PTOK_OK);
-  bool l_usable = (ln == 1U && lone[0] == l);
-  assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[r].off, rl, lone, 4U, &ln) == PTOK_OK);
-  bool r_usable = (ln == 1U && lone[0] == r);
-  if (l_usable && r_usable) {
-    uint8_t cat[8];
-    memcpy(cat, k_bt_ro_blob + ids[l].off, ll);
-    memcpy(cat + ll, k_bt_ro_blob + ids[r].off, rl);
-    uint32_t pair_ref[8];
-    size_t pn = 0U;
-    assert(bpe_merge_small_stack(&v, cat, ll + rl, pair_ref, 8U, &pn) == PTOK_OK);
-    bool want_valid = (pn == 2U && pair_ref[0] == l && pair_ref[1] == r);
-    assert(ptok_bt_valid_pair(bt, l, r) == want_valid);
+  /* Every pair of usable tokens, concretely (symbolic l and r took 6 GB per run). */
+  for (uint32_t l = 0U; l <= 5U; l++) {
+    for (uint32_t r = 0U; r <= 5U; r++) {
+      size_t ll = ids[l].len, rl = ids[r].len;
+      uint32_t lone[4];
+      size_t ln = 0U;
+      assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[l].off, ll, lone, 4U, &ln) == PTOK_OK);
+      bool l_usable = (ln == 1U && lone[0] == l);
+      assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[r].off, rl, lone, 4U, &ln) == PTOK_OK);
+      bool r_usable = (ln == 1U && lone[0] == r);
+      if (!l_usable || !r_usable) {
+        continue;
+      }
+      uint8_t cat[8];
+      memcpy(cat, k_bt_ro_blob + ids[l].off, ll);
+      memcpy(cat + ll, k_bt_ro_blob + ids[r].off, rl);
+      uint32_t pair_ref[8];
+      size_t pn = 0U;
+      assert(bpe_merge_small_stack(&v, cat, ll + rl, pair_ref, 8U, &pn) == PTOK_OK);
+      bool want_valid = (pn == 2U && pair_ref[0] == l && pair_ref[1] == r);
+      assert(ptok_bt_valid_pair(bt, l, r) == want_valid);
+    }
   }
   ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
 }

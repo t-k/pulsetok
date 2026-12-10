@@ -91,6 +91,44 @@ detect_jobs() {
 }
 
 JOBS=$(detect_jobs)
+
+# Memory budget for the jobs running at once, in MiB: three quarters of physical memory unless
+# PTOK_VERIFY_MEM_MB says otherwise. Running heavy harnesses side by side on a 16 GB GitHub runner starved it of
+# memory and the runner lost contact (the Formal Verification run of v0.4.1).
+detect_mem_budget_mb() {
+  if [ -n "${PTOK_VERIFY_MEM_MB:-}" ]; then
+    echo "$PTOK_VERIFY_MEM_MB"
+    return
+  fi
+  bytes=$(sysctl -n hw.memsize 2>/dev/null || true)
+  if [ -n "$bytes" ]; then
+    echo $((bytes / 1048576 * 3 / 4))
+    return
+  fi
+  kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)
+  if [ -n "$kb" ]; then
+    echo $((kb / 1024 * 3 / 4))
+    return
+  fi
+  echo 12288
+}
+
+MEM_BUDGET_MB=$(detect_mem_budget_mb)
+
+# Expected peak memory of a harness in MiB: the peak resident size measured with CBMC 6.11 on macOS (2026-12-10),
+# rounded up by about a quarter. Every harness not listed peaked below 2 GB.
+harness_mem_mb() {
+  case "$1" in
+    proof_bpe_roundtrip_and_equiv) echo 14000 ;;
+    proof_bpe_linear_backtrack_equiv) echo 8000 ;;
+    proof_parallel_split_equiv) echo 7000 ;;
+    proof_bpe_homogeneous_equiv) echo 5000 ;;
+    proof_bt_encode_equiv) echo 4500 ;;
+    proof_special_allow_roundtrip) echo 4000 ;;
+    proof_piece_cache_equiv) echo 3500 ;;
+    *) echo 2500 ;;
+  esac
+}
 CBMC_VER=$("$cbmc_bin" --version 2>/dev/null | tr '\n' ' ')
 CACHE_DIR="build/cbmc-cache"
 mkdir -p "$CACHE_DIR"
@@ -185,10 +223,11 @@ run_one_harness() {
 HARNESS_COUNT=0
 PIDS=""
 ACTIVE=0
+MEM_IN_USE_MB=0
 
 # A job is done when its harness wrote its status file, or when its process is gone or a zombie (a crashed job
 # leaves no status file, which the summary below reports as a failure). Waiting for whichever job ends first keeps
-# every slot busy: waiting for the oldest one let a 21-minute harness hold up the free slots (55 min instead of 23).
+# every slot busy: waiting for the oldest one let a 21-minute harness hold up the free slots (55 min instead of 17).
 job_done() {
   if [ -f "$2" ]; then
     return 0
@@ -206,10 +245,13 @@ wait_any_job() {
     freed=0
     for entry in $PIDS; do
       pid=${entry%%:*}
-      rcf=${entry#*:}
+      rest=${entry#*:}
+      mb=${rest%%:*}
+      rcf=${rest#*:}
       if job_done "$pid" "$rcf"; then
         wait "$pid" || true
         freed=$((freed + 1))
+        MEM_IN_USE_MB=$((MEM_IN_USE_MB - mb))
       else
         still="${still:+$still }$entry"
       fi
@@ -230,12 +272,16 @@ schedule_harness() {
   cbmc_args=$4
   label=${5:-$fn}
   HARNESS_COUNT=$((HARNESS_COUNT + 1))
-  while [ "$ACTIVE" -ge "$JOBS" ]; do
+  need_mb=$(harness_mem_mb "$fn")
+  # A harness that needs more than the whole budget still runs, alone.
+  while [ "$ACTIVE" -ge "$JOBS" ] ||
+    { [ "$ACTIVE" -gt 0 ] && [ $((MEM_IN_USE_MB + need_mb)) -gt "$MEM_BUDGET_MB" ]; }; do
     wait_any_job
   done
   run_one_harness "$HARNESS_COUNT" "$fn" "$heavy" "$extra_cpp" "$cbmc_args" "$label" &
-  PIDS="${PIDS:+$PIDS }$!:${SCRATCH}/${HARNESS_COUNT}_${label}.rc"
+  PIDS="${PIDS:+$PIDS }$!:${need_mb}:${SCRATCH}/${HARNESS_COUNT}_${label}.rc"
   ACTIVE=$((ACTIVE + 1))
+  MEM_IN_USE_MB=$((MEM_IN_USE_MB + need_mb))
 }
 
 # 1..5: Pre-tokenizer proofs
@@ -380,4 +426,4 @@ if [ "$failed" != "0" ]; then
   exit 1
 fi
 
-echo "All ${HARNESS_COUNT} CBMC proofs succeeded (jobs=${JOBS}, solver=${solver_id})."
+echo "All ${HARNESS_COUNT} CBMC proofs succeeded (jobs=${JOBS}, memory budget=${MEM_BUDGET_MB} MiB, solver=${solver_id})."

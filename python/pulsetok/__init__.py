@@ -1420,6 +1420,12 @@ class Encoding:
         return self._core.decode_tokens_bytes(tokens)
 
     def decode_with_offsets(self, tokens: Sequence[int]) -> tuple[str, list[int]]:
+        if self._use_text_decoder:
+            # A HuggingFace decoder can change the text (WordPiece joins words with spaces and drops "##",
+            # Metaspace turns "\u2581" into spaces), so offsets into the raw token bytes would not match `decode`.
+            raise NotImplementedError(
+                "decode_with_offsets is not supported for an Encoding from a HuggingFace tokenizer.json"
+            )
         token_bytes = self.decode_tokens_bytes(tokens)
         text_len = 0
         offsets: list[int] = []
@@ -1712,20 +1718,45 @@ class HFEncoding:
         return f"HFEncoding(num_tokens={len(self.ids)})"
 
 
+def _check_hf_input(sequence: object, pair: object, is_pretokenized: object) -> None:
+    if is_pretokenized:
+        raise NotImplementedError("as_hf() does not support is_pretokenized=True")
+    if pair is not None or isinstance(sequence, (tuple, list)):
+        raise NotImplementedError("as_hf() does not support sequence pairs")
+    if not isinstance(sequence, str):
+        raise TypeError(f"as_hf() takes a str sequence, not {type(sequence).__name__}")
+
+
 class HFTokenizerAdapter:
     """Adapter exposing HuggingFace `tokenizers.Tokenizer`-style `.encode(...) -> HFEncoding`."""
 
     def __init__(self, tok: "Tokenizer") -> None:
         self._tok = tok
 
-    def encode(self, sequence: str, add_special_tokens: bool = True) -> HFEncoding:
+    # The positional order follows `tokenizers.Tokenizer.encode(sequence, pair, is_pretokenized, add_special_tokens)`
+    # and `encode_batch(input, is_pretokenized, add_special_tokens)`. Pairs and pre-tokenized input are not
+    # supported; they are refused rather than read as another argument, which would drop the second sequence.
+    def encode(
+        self,
+        sequence: str,
+        pair: str | None = None,
+        is_pretokenized: bool = False,
+        add_special_tokens: bool = True,
+    ) -> HFEncoding:
+        _check_hf_input(sequence, pair, is_pretokenized)
         ids = self._tok.encode(sequence, add_special_tokens=add_special_tokens)
         return HFEncoding(ids, self._tok)
 
     def encode_batch(
-        self, input: Sequence[str], add_special_tokens: bool = True
+        self,
+        input: Sequence[str],
+        is_pretokenized: bool = False,
+        add_special_tokens: bool = True,
     ) -> list[HFEncoding]:
-        batch_ids = self._tok.encode_batch(input, add_special_tokens=add_special_tokens)
+        texts = list(input)
+        for item in texts:
+            _check_hf_input(item, None, is_pretokenized)
+        batch_ids = self._tok.encode_batch(texts, add_special_tokens=add_special_tokens)
         return [HFEncoding(ids, self._tok) for ids in batch_ids]
 
     # The defaults follow `tokenizers.Tokenizer` (0.23.3), which skips special tokens unless asked not to.

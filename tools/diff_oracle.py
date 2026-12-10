@@ -2390,6 +2390,211 @@ def verify_hf_adapter_defaults() -> int:
     return checks
 
 
+def _review_specs() -> dict[str, str]:
+    """Small `tokenizer.json` models for the review of 0e08e64 (docs.local/reviews/2026-12-10-review-0e08e64.md)."""
+    import json
+
+    def spec(model: dict[str, object], *, normalizer: object = None, pre: object = None, post: object = None,
+             decoder: object = None, added: list[object] | None = None) -> str:
+        return json.dumps({"version": "1.0", "truncation": None, "padding": None, "added_tokens": added or [],
+                           "normalizer": normalizer, "pre_tokenizer": pre, "post_processor": post,
+                           "decoder": decoder, "model": model})
+
+    def special(tid: int, content: str) -> dict[str, object]:
+        return {"id": tid, "content": content, "single_word": False, "lstrip": False, "rstrip": False,
+                "normalized": False, "special": True}
+
+    wp = {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+          "max_input_chars_per_word": 100,
+          "vocab": {"[UNK]": 0, "[CLS]": 1, "[SEP]": 2, "hello": 3, "world": 4, "##s": 5}}
+    bpe_meta = {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False,
+                "vocab": {"a": 0, "▁": 1, "▁a": 2}, "merges": ["▁ a"]}
+    meta_first = {"type": "Metaspace", "replacement": "▁", "prepend_scheme": "first", "split": True}
+    wp_bl = {"type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
+             "max_input_chars_per_word": 100, "vocab": {"[UNK]": 0, "Ã": 1, "##©": 2}}
+    bl = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+    return {
+        "bert-pair": spec(wp, pre={"type": "Whitespace"},
+                          post={"type": "BertProcessing", "sep": ["[SEP]", 2], "cls": ["[CLS]", 1]},
+                          decoder={"type": "WordPiece", "prefix": "##", "cleanup": True},
+                          added=[special(0, "[UNK]"), special(1, "[CLS]"), special(2, "[SEP]")]),
+        "strip-metaspace-first": spec(bpe_meta, normalizer={"type": "Strip", "strip_left": True, "strip_right": True},
+                                      pre=meta_first, decoder=meta_first),
+        "rstrip-metaspace-first": spec(bpe_meta, normalizer={"type": "Strip", "strip_left": False, "strip_right": True},
+                                       pre=meta_first, decoder=meta_first),
+        "bytelevel-wordpiece": spec(wp_bl, pre=bl, decoder=bl, added=[special(0, "[UNK]")]),
+    }
+
+
+def verify_hf_adapter_signature() -> int:
+    """`as_hf()` takes HuggingFace's positional order: `encode(sequence, pair, is_pretokenized, add_special_tokens)`
+    and `encode_batch(input, is_pretokenized, add_special_tokens)`. A pair or pre-tokenized input is refused with
+    `NotImplementedError` instead of being read as `add_special_tokens`."""
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    js = _review_specs()["bert-pair"]
+    hf = HFTokenizer.from_str(js)
+    adapter = pt.Tokenizer.from_str(js).as_hf()
+    checks = 0
+    assert adapter.encode("hello", None).ids == hf.encode("hello", None).ids == [1, 3, 2]
+    assert adapter.encode("hello", None, False).ids == hf.encode("hello", None, False).ids
+    assert adapter.encode("hello", None, False, False).ids == hf.encode("hello", None, False, False).ids == [3]
+    assert adapter.encode("hello", add_special_tokens=False).ids == [3]
+    assert [e.ids for e in adapter.encode_batch(["hello", "world"], False)] == \
+        [e.ids for e in hf.encode_batch(["hello", "world"], False)]
+    assert [e.ids for e in adapter.encode_batch(["hello"], False, False)] == [[3]]
+    checks += 6
+    refused = [
+        lambda: adapter.encode("hello", "world"),
+        lambda: adapter.encode("hello", pair="world"),
+        lambda: adapter.encode("hello", ""),
+        lambda: adapter.encode(["hello"], is_pretokenized=True),
+        lambda: adapter.encode("hello", None, True),
+        lambda: adapter.encode_batch([("hello", "world")]),
+        lambda: adapter.encode_batch([["hello", "world"]]),
+        lambda: adapter.encode_batch(["hello"], True),
+    ]
+    for call in refused:
+        try:
+            call()
+        except NotImplementedError:
+            checks += 1
+        else:
+            raise AssertionError("as_hf() accepted a pair or pre-tokenized input")
+    for bad in (b"hello", 3, None):
+        try:
+            adapter.encode(bad)  # type: ignore[arg-type]
+        except TypeError:
+            checks += 1
+        else:
+            raise AssertionError(f"as_hf().encode accepted {bad!r}")
+    print(f"[diff-oracle] as_hf() positional arguments and pair refusal: {checks} checks passed (0 divergences)")
+    return checks
+
+
+def verify_hf_decode_with_offsets_refused() -> int:
+    """A HuggingFace decoder can change the text (WordPiece joins words with spaces and drops `##`), so the
+    `as_tiktoken()` view refuses `decode_with_offsets` rather than returning a string that `decode` disagrees with."""
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    checks = 0
+    for name, js in [("bert-pair", _review_specs()["bert-pair"]), *build_hf_test_models()]:
+        try:
+            enc = pt.Tokenizer.from_str(js).as_tiktoken()
+        except ValueError:
+            continue
+        for ids in ([3, 4], [3, 5], [], [0]):
+            try:
+                enc.decode_with_offsets(ids)
+            except NotImplementedError:
+                checks += 1
+            else:
+                raise AssertionError(f"{name}: decode_with_offsets({ids}) was not refused")
+    enc = pt.Tokenizer.from_str(_review_specs()["bert-pair"]).as_tiktoken()
+    assert enc.decode([3, 4]) == "hello world" and enc.decode([3, 5]) == "hellos"
+    checks += 2
+    print(f"[diff-oracle] decode_with_offsets refused for HF decoders: {checks} checks passed (0 divergences)")
+    return checks
+
+
+def verify_hf_component_combinations() -> int:
+    """Strip + Metaspace(prepend_scheme="first") and ByteLevel + WordPiece, against HuggingFace `tokenizers`:
+    same IDs on every short input over a small alphabet, or a `ValueError` at load time."""
+    import itertools
+
+    from tokenizers import Tokenizer as HFTokenizer
+
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    alphabets = {
+        "strip-metaspace-first": " a\t",
+        "rstrip-metaspace-first": " a\t",
+        "bytelevel-wordpiece": "é aÃ©",
+    }
+    specs = _review_specs()
+    checks = 0
+    for name, alphabet in alphabets.items():
+        hf = HFTokenizer.from_str(specs[name])
+        ours = pt.Tokenizer.from_str(specs[name])
+        for n in range(0, 5):
+            for chars in itertools.product(alphabet, repeat=n):
+                text = "".join(chars)
+                want = hf.encode(text, add_special_tokens=False).ids
+                got = ours.encode(text)
+                assert got == want, f"{name}: encode({text!r}) = {got}, HuggingFace {want}"
+                checks += 1
+    print(f"[diff-oracle] HF component combinations (Strip + Metaspace first, ByteLevel + WordPiece): {checks} checks passed (0 divergences)")
+    return checks
+
+
+def _bpe_last_merge(ranks: dict[bytes, int], token: bytes) -> tuple[bytes, bytes] | None:
+    parts = [bytes([c]) for c in token]
+    last = None
+    while len(parts) > 1:
+        best = None
+        for i in range(len(parts) - 1):
+            r = ranks.get(parts[i] + parts[i + 1])
+            if r is not None and (best is None or r < best[0]):
+                best = (r, i)
+        if best is None:
+            return None
+        i = best[1]
+        last = (parts[i], parts[i + 1])
+        parts[i:i + 2] = [parts[i] + parts[i + 1]]
+    return last
+
+
+def verify_custom_bpe_rank_orders() -> int:
+    """Custom `mergeable_ranks` over 2..3 letters with random extra tokens and random rank orders, including
+    tokens ranked below the parts of their last merge (the review's `abba` 257 below `abb` 259). Letters alone
+    take the ASCII path, and a trailing or surrounding `é` takes the backtracking path; both must equal tiktoken."""
+    sys.path.insert(0, str(ROOT / "python"))
+    import pulsetok as pt  # type: ignore[import-not-found]
+
+    ranks = {bytes([i]): i for i in range(256)}
+    ranks.update({b"bb": 256, b"abba": 257, b"ab": 258, b"abb": 259})
+    kw = dict(pat_str=pt._CL100K_PAT_STR, mergeable_ranks=ranks, special_tokens={})
+    assert pt.Encoding("review", **kw).encode_ordinary("abbabé") == \
+        tiktoken.Encoding("review", **kw).encode_ordinary("abbabé") == [259, 258, 195, 169]
+    checks = 1
+    rng = random.Random(20261210)
+    inverted_vocabs = 0
+    for _ in range(300):
+        alpha = "abc"[: rng.randint(2, 3)]
+        extra: set[bytes] = set()
+        want_n = rng.randint(3, 10)
+        while len(extra) < want_n:
+            extra.add("".join(rng.choice(alpha) for _ in range(rng.randint(2, 5))).encode())
+        toks = sorted(extra)
+        rng.shuffle(toks)
+        if rng.random() < 0.5:
+            toks.sort(key=len)
+        ranks = {bytes([i]): i for i in range(256)}
+        for k, t in enumerate(toks):
+            ranks[t] = 256 + k
+        inverted_vocabs += any(
+            (m := _bpe_last_merge(ranks, t)) is not None and max(ranks[m[0]], ranks[m[1]]) > r
+            for t, r in ranks.items() if len(t) > 1
+        )
+        kw = dict(pat_str=pt._CL100K_PAT_STR, mergeable_ranks=ranks, special_tokens={})
+        ref = tiktoken.Encoding("rank-order", **kw)
+        got = pt.Encoding("rank-order", **kw)
+        for _ in range(30):
+            s = "".join(rng.choice(alpha) for _ in range(rng.randint(1, 12)))
+            for text in (s, s + "é", "é" + s + "é", s + "é" + s):
+                assert got.encode_ordinary(text) == ref.encode_ordinary(text), f"{ranks} {text!r}"
+                checks += 1
+    assert inverted_vocabs >= 20, inverted_vocabs
+    print(f"[diff-oracle] custom BPE rank orders ({inverted_vocabs} of 300 vocabularies rank a token below a part): {checks} checks passed (0 divergences)")
+    return checks
+
+
 def verify_pickle_and_special_overlap() -> int:
     """Pickle and deepcopy keep behavior; custom special tokens that overlap at a prefix are refused."""
     import copy
@@ -2726,6 +2931,10 @@ def main() -> int:
     total += verify_id_token_mapping()
     total += verify_decoder_edge_configs()
     total += verify_hf_adapter_defaults()
+    total += verify_hf_adapter_signature()
+    total += verify_hf_decode_with_offsets_refused()
+    total += verify_hf_component_combinations()
+    total += verify_custom_bpe_rank_orders()
     total += verify_pickle_and_special_overlap()
     total += verify_nonspace_bpe(ptok_map)
     total += verify_piece_cache_sizes(ptok_map)

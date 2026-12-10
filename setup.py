@@ -20,8 +20,13 @@ class PulsetokBuildExt(build_ext):
                 ext.extra_compile_args = ["-std=c11", "-O3"]
                 ext.extra_link_args = []
             else:
-                ext.extra_compile_args = ["-std=c11", "-O3", "-pthread"]
-                ext.extra_link_args = ["-pthread"]
+                # The same flags as the Linux build in scripts/run-bench.sh, so that the published numbers
+                # describe the wheel users install.
+                ext.extra_compile_args = [
+                    "-std=c11", "-O3", "-flto", "-fvisibility=hidden",
+                    "-ffunction-sections", "-fdata-sections", "-pthread",
+                ]
+                ext.extra_link_args = ["-flto", "-Wl,--gc-sections", "-pthread"]
         super().build_extensions()
 
 

@@ -27,7 +27,7 @@ case "$(uname -s)" in
     CC_BENCH=${CC:-cc}
     OPT_BENCH=-O3
     CXX_BENCH=${CXX:-c++}
-    EXT_LINK="-shared"
+    EXT_LINK="-shared -pthread"
     STRIP_LINK="-Wl,--gc-sections,-s"
     SECTION_FLAGS="-ffunction-sections -fdata-sections"
     SHLIB_EXT=so
@@ -41,8 +41,8 @@ case "$(uname -s)" in
     ;;
 esac
 
-# Use the wheel's optimization (setup.py: -O2 on macOS, -O3 on Linux) and visibility settings for the
-# CPython extension.
+# Use the wheel's flags (setup.py: -O2 on macOS, -O3 on Linux, LTO, hidden visibility, and on Linux unused
+# sections removed) for the CPython extension. The only difference is the symbol stripping at link time.
 # shellcheck disable=SC2086
 "$CC_BENCH" -std=c11 $OPT_BENCH -flto -fvisibility=hidden $SECTION_FLAGS -Wall -Wextra -Werror \
   $EXT_LINK -fPIC \

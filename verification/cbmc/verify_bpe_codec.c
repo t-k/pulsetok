@@ -1331,28 +1331,39 @@ void proof_bt_build_oom(void) {
   ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
 }
 
-/* Harness 26: every rank order of four tokens over {a, b}: "ab", "bb", "abb", "abba" take the IDs 2..5 in a
-   symbolic order, so the vocabulary may rank a token below a part of its last merge (the order "bb" < "abba" <
+/* Harnesses 26..27: every rank order of four tokens over {a, b}: "ab", "bb", "abb", "abba" take the IDs 2..5 in
+   each of the 24 orders, so the vocabulary may rank a token below a part of its last merge (the order "bb" < "abba" <
    "ab" < "abb" broke the pair check before the tables refused it). Whenever the tables are built, pair validity
-   equals the reference merge for every pair of usable tokens, and the encoder equals greedy BPE on every piece of
-   1..4 bytes. */
+   equals the reference merge for every pair of usable tokens (26), and the encoder equals greedy BPE on every
+   string of 1..5 bytes (27, which holds the report's "abbab"); when they are not, the encoder declines every piece. */
 static const uint8_t k_bt_ro_blob[11] = {'a', 'b', 'b', 'b', 'a', 'b', 'b', 'a', 'b', 'b', 'a'};
 static const ptok_id_entry_t k_bt_ro_tok[4] = {{0U, 2U}, {2U, 2U}, {4U, 3U}, {7U, 4U}}; /* ab bb abb abba */
 static const uint32_t k_bt_ro_byte_rank[256] = {['a'] = 0U, ['b'] = 1U};
 
-void proof_bt_rank_order_equiv(void) {
+/* The 24 orders of IDs 2..5; `-DPTOK_CBMC_RANK_ORDER=k` selects order k (one run per order). With the order
+   symbolic, the table build itself becomes symbolic and CBMC did not finish in 40 minutes. */
+static const uint8_t k_bt_ro_orders[24][4] = {
+  {2, 3, 4, 5}, {2, 3, 5, 4}, {2, 4, 3, 5}, {2, 4, 5, 3}, {2, 5, 3, 4}, {2, 5, 4, 3},
+  {3, 2, 4, 5}, {3, 2, 5, 4}, {3, 4, 2, 5}, {3, 4, 5, 2}, {3, 5, 2, 4}, {3, 5, 4, 2},
+  {4, 2, 3, 5}, {4, 2, 5, 3}, {4, 3, 2, 5}, {4, 3, 5, 2}, {4, 5, 2, 3}, {4, 5, 3, 2},
+  {5, 2, 3, 4}, {5, 2, 4, 3}, {5, 3, 2, 4}, {5, 3, 4, 2}, {5, 4, 2, 3}, {5, 4, 3, 2},
+};
+#ifndef PTOK_CBMC_RANK_ORDER
+#define PTOK_CBMC_RANK_ORDER 13 /* ab 4, bb 2, abb 5, abba 3: bb 256 < abba 257 < ab 258 < abb 259, the order of the review report */
+#endif
+
+static void init_bt_rank_order_fixture(ptok_vocab_t *v, ptok_hash_slot_t *hslots, ptok_id_entry_t *ids) {
   uint32_t id_of[4];
   for (uint32_t i = 0U; i < 4U; i++) {
-    id_of[i] = nondet_u32();
-    __CPROVER_assume(id_of[i] >= 2U && id_of[i] <= 5U);
+    id_of[i] = k_bt_ro_orders[PTOK_CBMC_RANK_ORDER][i];
   }
-  __CPROVER_assume(id_of[0] != id_of[1] && id_of[0] != id_of[2] && id_of[0] != id_of[3] &&
-                   id_of[1] != id_of[2] && id_of[1] != id_of[3] && id_of[2] != id_of[3]);
-  ptok_id_entry_t ids[6] = {{0U, 1U}, {1U, 1U}, {0U, 0U}, {0U, 0U}, {0U, 0U}, {0U, 0U}};
+  ids[0].off = 0U;
+  ids[0].len = 1U;
+  ids[1].off = 1U;
+  ids[1].len = 1U;
   for (uint32_t i = 0U; i < 4U; i++) {
     ids[id_of[i]] = k_bt_ro_tok[i];
   }
-  ptok_hash_slot_t hslots[8];
   for (uint32_t k = 0U; k < 8U; k++) {
     hslots[k].rank = PTOK_RANK_NONE;
     hslots[k].hash32 = 0U;
@@ -1364,60 +1375,81 @@ void proof_bt_rank_order_equiv(void) {
   for (uint32_t i = 0U; i < 4U; i++) {
     insert_fixture_mergeable(hslots, k_bt_ro_blob, k_bt_ro_tok[i].off, k_bt_ro_tok[i].len, id_of[i]);
   }
-  ptok_vocab_t v;
-  memset(&v, 0, sizeof(v));
-  v.profile = PTOK_PROFILE_CL100K;
-  v.model_kind = PTOK_MODEL_BPE_BYTES;
-  v.is_byte_level = true;
-  v.n_mergeable = 6U;
-  v.max_token_id = 5U;
-  v.max_token_bytes = 4U;
-  v.hash_cap = 8U;
-  v.hash_mask = 7U;
-  v.byte_to_rank = k_bt_ro_byte_rank;
-  v.hash_slots = hslots;
-  v.id_table = ids;
-  v.blob = k_bt_ro_blob;
-  v.blob_len = 11U;
+  memset(v, 0, sizeof(*v));
+  v->profile = PTOK_PROFILE_CL100K;
+  v->model_kind = PTOK_MODEL_BPE_BYTES;
+  v->is_byte_level = true;
+  v->n_mergeable = 6U;
+  v->max_token_id = 5U;
+  v->max_token_bytes = 4U;
+  v->hash_cap = 8U;
+  v->hash_mask = 7U;
+  v->byte_to_rank = k_bt_ro_byte_rank;
+  v->hash_slots = hslots;
+  v->id_table = ids;
+  v->blob = k_bt_ro_blob;
+  v->blob_len = 11U;
+}
 
-  uint8_t piece[4] = {nondet_u8(), nondet_u8(), nondet_u8(), nondet_u8()};
-  for (uint32_t i = 0U; i < 4U; i++) {
-    __CPROVER_assume(piece[i] == 'a' || piece[i] == 'b');
-  }
-  size_t len = nondet_size();
-  __CPROVER_assume(len >= 1U && len <= 4U);
-  uint32_t out[4] = {0xEEU, 0xEEU, 0xEEU, 0xEEU};
-  size_t pos = 0U;
-  bool used = false;
-  assert(ptok_bt_encode_piece(&v, NULL, piece, len, out, 4U, &pos, &used) == PTOK_OK);
+void proof_bt_rank_order_pairs(void) {
+  ptok_hash_slot_t hslots[8];
+  ptok_id_entry_t ids[6];
+  ptok_vocab_t v;
+  init_bt_rank_order_fixture(&v, hslots, ids);
   const ptok_bt_tables_t *bt = ptok_vocab_get_bt_tables(&v);
   if (bt == NULL) {
-    assert(!used && pos == 0U);
     return;
   }
-  uint32_t ref[4];
-  size_t rn = 0U;
-  assert(bpe_merge_small_stack(&v, piece, len, ref, 4U, &rn) == PTOK_OK);
-  assert(used && pos == rn);
-  for (size_t i = 0U; i < rn; i++) {
-    assert(out[i] == ref[i]);
-  }
-
   uint32_t l = nondet_u32(), r = nondet_u32();
   __CPROVER_assume(l <= 5U && r <= 5U);
-  uint8_t cat[8];
   size_t ll = ids[l].len, rl = ids[r].len;
-  memcpy(cat, k_bt_ro_blob + ids[l].off, ll);
-  memcpy(cat + ll, k_bt_ro_blob + ids[r].off, rl);
-  uint32_t lone[4], pair_ref[8];
-  size_t ln = 0U, rn1 = 0U, pn = 0U;
+  uint32_t lone[4];
+  size_t ln = 0U;
   assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[l].off, ll, lone, 4U, &ln) == PTOK_OK);
   bool l_usable = (ln == 1U && lone[0] == l);
-  assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[r].off, rl, lone, 4U, &rn1) == PTOK_OK);
-  bool r_usable = (rn1 == 1U && lone[0] == r);
-  __CPROVER_assume(l_usable && r_usable);
-  assert(bpe_merge_small_stack(&v, cat, ll + rl, pair_ref, 8U, &pn) == PTOK_OK);
-  bool want_valid = (pn == 2U && pair_ref[0] == l && pair_ref[1] == r);
-  assert(ptok_bt_valid_pair(bt, l, r) == want_valid);
+  assert(bpe_merge_small_stack(&v, k_bt_ro_blob + ids[r].off, rl, lone, 4U, &ln) == PTOK_OK);
+  bool r_usable = (ln == 1U && lone[0] == r);
+  if (l_usable && r_usable) {
+    uint8_t cat[8];
+    memcpy(cat, k_bt_ro_blob + ids[l].off, ll);
+    memcpy(cat + ll, k_bt_ro_blob + ids[r].off, rl);
+    uint32_t pair_ref[8];
+    size_t pn = 0U;
+    assert(bpe_merge_small_stack(&v, cat, ll + rl, pair_ref, 8U, &pn) == PTOK_OK);
+    bool want_valid = (pn == 2U && pair_ref[0] == l && pair_ref[1] == r);
+    assert(ptok_bt_valid_pair(bt, l, r) == want_valid);
+  }
+  ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
+}
+
+void proof_bt_rank_order_encode(void) {
+  ptok_hash_slot_t hslots[8];
+  ptok_id_entry_t ids[6];
+  ptok_vocab_t v;
+  init_bt_rank_order_fixture(&v, hslots, ids);
+  /* Every string of 1..5 bytes over {a, b}, concretely: string n of length len has bit k of n as byte k. */
+  for (size_t len = 1U; len <= 5U; len++) {
+    for (uint32_t n = 0U; n < (1U << len); n++) {
+      uint8_t piece[5];
+      for (size_t k = 0U; k < len; k++) {
+        piece[k] = ((n >> k) & 1U) != 0U ? (uint8_t)'b' : (uint8_t)'a';
+      }
+      uint32_t out[5] = {0xEEU, 0xEEU, 0xEEU, 0xEEU, 0xEEU};
+      size_t pos = 0U;
+      bool used = false;
+      assert(ptok_bt_encode_piece(&v, NULL, piece, len, out, 5U, &pos, &used) == PTOK_OK);
+      if (v.lazy_bt_tables == PTOK_BT_UNAVAILABLE) {
+        assert(!used && pos == 0U);
+        return;
+      }
+      uint32_t ref[5];
+      size_t rn = 0U;
+      assert(bpe_merge_small_stack(&v, piece, len, ref, 5U, &rn) == PTOK_OK);
+      assert(used && pos == rn);
+      for (size_t i = 0U; i < rn; i++) {
+        assert(out[i] == ref[i]);
+      }
+    }
+  }
   ptok_bt_tables_free((ptok_bt_tables_t *)v.lazy_bt_tables);
 }

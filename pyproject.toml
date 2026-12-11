@@ -34,7 +34,11 @@ dependencies = []
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.22"]
-hf = ["tokenizers>=0.23.3,<1; python_version >= '3.10'", "huggingface-hub>=0.16.4,<3; python_version >= '3.10'"]
+hf = [
+    "tokenizers>=0.23.3,<1; python_version >= '3.10'",
+    "huggingface-hub>=0.16.4,<3; python_version >= '3.10'",
+    "transformers>=5.17,<6; python_version >= '3.10'",
+]
 
 [tool.setuptools]
 include-package-data = true

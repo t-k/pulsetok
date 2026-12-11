@@ -20,6 +20,8 @@ from pulsetok import Tokenizer
 ROOT = Path(__file__).resolve().parents[2]
 with (ROOT / "verification/pict/gemma_space_split.tsv").open() as table:
     SPLIT_CASES = list(csv.DictReader(table, delimiter="\t"))
+with (ROOT / "verification/pict/hf_training_loader.tsv").open() as table:
+    TRAINING_LOADER_CASES = list(csv.DictReader(table, delimiter="\t"))
 
 
 def _split_spec(case):
@@ -91,8 +93,8 @@ def test_space_replacement_preserves_normalized_added_tokens():
 def test_published_models(model):
     from pulsetok import hf
 
-    path = Path(os.environ["PTOK_HF_TEST_MODELS"]) / f"{model}.json"
-    tokenizer = hf.from_pretrained(path)
+    path = Path(os.environ["PTOK_HF_TEST_MODELS"]) / model / "tokenizer.json"
+    tokenizer = hf.backend_from_pretrained(path)
     reference = ReferenceTokenizer.from_file(str(path))
     texts = ["", "a <mask> b", "  he\u0301llo\t世界", "空白\u00a0🙂", "　\u0378\n", "a▁b", "<bos> x<eos>"]
     rng = random.Random(314159)
@@ -144,9 +146,9 @@ def test_hf_training_features(tokenizer_file):
     assert encoded.special_tokens_mask == [1, 0, 0, 1]
     assert len(longer.ids) == 4
     assert longer.overflowing
-    assert hf.from_pretrained(tokenizer_file.parent).encode("é").ids == [2, 1, 3, 3]
-    assert hf.from_pretrained(str(tokenizer_file)).encode("é").ids == [2, 1, 3, 3]
-    assert hf.from_pretrained(tokenizer_file).encode("é").ids == [2, 1, 3, 3]
+    assert hf.backend_from_pretrained(tokenizer_file.parent).encode("é").ids == [2, 1, 3, 3]
+    assert hf.backend_from_pretrained(str(tokenizer_file)).encode("é").ids == [2, 1, 3, 3]
+    assert hf.backend_from_pretrained(tokenizer_file).encode("é").ids == [2, 1, 3, 3]
 
 
 def test_hf_missing_dependency(monkeypatch):
@@ -181,7 +183,7 @@ def test_missing_pathlike_is_treated_as_local(tmp_path, monkeypatch):
         return sentinel
 
     monkeypatch.setattr(hf, "from_file", load_local)
-    assert hf.from_pretrained(path) is sentinel
+    assert hf.backend_from_pretrained(path) is sentinel
 
 
 @pytest.mark.parametrize("explicit_args", [False, True])
@@ -207,7 +209,7 @@ def test_hf_hub_arguments(tokenizer_file, monkeypatch, explicit_args):
         return str(tokenizer_file)
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
-    tokenizer = hf.from_pretrained("test/model", **options)
+    tokenizer = hf.backend_from_pretrained("test/model", **options)
     assert tokenizer.encode("é").ids == [2, 1, 3, 3]
 
 
@@ -222,12 +224,118 @@ def test_native_attention_mask(tokenizer_file, add_special_tokens):
     )
 
 
-def test_transformers_training_batch(tokenizer_file):
-    transformers = pytest.importorskip("transformers")
+@pytest.mark.parametrize("case", TRAINING_LOADER_CASES, ids=lambda row: "-".join(row.values()))
+def test_transformers_loader_arguments(case, tmp_path, monkeypatch):
     from pulsetok import hf
 
-    backend = hf.from_file(tokenizer_file)
-    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>")
+    class LocalPath:
+        def __fspath__(self):
+            return str(tmp_path)
+
+    identifier = {
+        "hub": "test/model",
+        "path": tmp_path,
+        "directory_string": str(tmp_path),
+        "pathlike": LocalPath(),
+    }[case["source"]]
+    expected_source = identifier if isinstance(identifier, str) else tmp_path
+    options = {}
+    if case["access"] == "offline":
+        options["local_files_only"] = True
+    if case["token"] != "default":
+        options["auth_token"] = False if case["token"] == "anonymous" else "dummy-token"
+    if case["revision"] == "pinned":
+        options["revision"] = "a" * 40
+    if case["cache"] == "explicit":
+        options["cache_dir"] = tmp_path / "cache"
+
+    class FastTokenizer:
+        is_fast = True
+
+    expected = FastTokenizer()
+
+    def load(source, **kwargs):
+        assert source == expected_source
+        assert kwargs == {
+            "use_fast": True, "trust_remote_code": False,
+            "revision": options.get("revision", "main"),
+            "token": options.get("auth_token"),
+            "local_files_only": options.get("local_files_only", False),
+            "cache_dir": options.get("cache_dir"),
+        }
+        return expected
+
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", load)
+    assert hf.from_pretrained(identifier, **options) is expected
+
+
+def test_transformers_loader_rejects_slow_backend(monkeypatch):
+    from types import SimpleNamespace
+
+    from pulsetok import hf
+
+    monkeypatch.setattr(
+        "transformers.AutoTokenizer.from_pretrained",
+        lambda *args, **kwargs: SimpleNamespace(is_fast=False),
+    )
+    with pytest.raises(ValueError, match="fast tokenizer"):
+        hf.from_pretrained("test/model")
+
+
+def test_transformers_loader_rejects_standalone_json(tokenizer_file):
+    from pulsetok import hf
+
+    with pytest.raises(ValueError, match=r"model directory.*hf[.]from_file"):
+        hf.from_pretrained(tokenizer_file)
+
+
+def test_transformers_loader_keeps_missing_path_local(tmp_path, monkeypatch):
+    from pulsetok import hf
+
+    def unexpected_download(*args, **kwargs):
+        pytest.fail("A Path argument must never fall through to a Hub lookup")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", unexpected_download)
+    with pytest.raises(FileNotFoundError, match=r"model directory.*org.model"):
+        hf.from_pretrained(Path("org/model"))
+
+
+def test_transformers_is_optional_for_backend(tokenizer_file, monkeypatch):
+    from pulsetok import hf
+
+    monkeypatch.setitem(sys.modules, "transformers", None)
+    assert hf.from_file(tokenizer_file).encode("é").ids == [2, 1, 3, 3]
+    with pytest.raises(ImportError, match=r"Install pulsetok\[hf\]"):
+        hf.from_pretrained(tokenizer_file.parent)
+
+
+def test_transformers_loader_preserves_transitive_import_error(monkeypatch):
+    from pulsetok import hf
+
+    real_import = builtins.__import__
+    missing = ModuleNotFoundError(name="dependency_of_transformers")
+
+    def mock_import(name, *args, **kwargs):
+        if name == "transformers":
+            raise missing
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", mock_import)
+    with pytest.raises(ModuleNotFoundError) as info:
+        hf.from_pretrained("test/model")
+    assert info.value is missing
+
+
+def test_transformers_training_batch(tokenizer_file):
+    from transformers import DataCollatorWithPadding, PreTrainedTokenizerFast
+
+    from pulsetok import hf
+
+    PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_file), pad_token="<pad>").save_pretrained(
+        tokenizer_file.parent,
+    )
+    tokenizer = hf.from_pretrained(tokenizer_file.parent, local_files_only=True)
     batch = tokenizer(
         ["é", "aaaaé"], ["b", "b"], padding="max_length", truncation=True,
         max_length=4, return_offsets_mapping=True,
@@ -236,3 +344,44 @@ def test_transformers_training_batch(tokenizer_file):
     assert batch["attention_mask"][0] == [1, 1, 1, 0]
     assert batch["offset_mapping"][0] == [(0, 0), (0, 1), (0, 1), (0, 0)]
     assert all(len(row) == 4 for row in batch["input_ids"])
+
+    collate = DataCollatorWithPadding(tokenizer, return_tensors="np")
+    padded = collate([tokenizer("é"), tokenizer("aaaaé", truncation=True, max_length=4)])
+    assert padded["input_ids"].tolist()[0] == [2, 1, 3, 3]
+    assert padded["attention_mask"].tolist()[0] == [1, 1, 0, 0]
+
+
+@pytest.mark.skipif(not os.environ.get("PTOK_HF_TEST_MODELS"), reason="requires published model files")
+@pytest.mark.parametrize("model", ["t5", "xlmr", "gemma2", "roberta"])
+def test_published_transformers_models(model):
+    from transformers import AutoTokenizer, DataCollatorWithPadding
+
+    from pulsetok import hf
+
+    model_dir = Path(os.environ["PTOK_HF_TEST_MODELS"]) / model
+    tokenizer = hf.from_pretrained(model_dir, local_files_only=True)
+    reference = AutoTokenizer.from_pretrained(model_dir, use_fast=True, local_files_only=True)
+    assert type(tokenizer) is type(reference)
+    assert tokenizer.model_input_names == reference.model_input_names
+    assert tokenizer.special_tokens_map == reference.special_tokens_map
+    assert tokenizer.model_max_length == reference.model_max_length
+
+    texts = ["", "  e\u0301 🙂", "空白\u00a0世界", "a <mask> b", "another token " * 25]
+    pairs = ["Hi", "a short pair", "日本語", "", "another token " * 25]
+    options = {
+        "padding": "max_length", "truncation": True, "max_length": 32,
+        "return_attention_mask": True, "return_offsets_mapping": True,
+    }
+    batch = tokenizer(texts, pairs, **options)
+    expected = reference(texts, pairs, **options)
+    for key in ("input_ids", "attention_mask", "offset_mapping"):
+        assert batch[key] == expected[key]
+    assert any(mask.count(0) for mask in batch["attention_mask"])
+    assert all(len(row) == 32 for row in batch["input_ids"])
+
+    examples = [tokenizer(text) for text in ("a", "one longer example")]
+    padded = DataCollatorWithPadding(tokenizer, return_tensors="np")(examples)
+    reference_padded = reference.pad(examples, padding=True, return_tensors="np")
+    assert padded["input_ids"].tolist() == reference_padded["input_ids"].tolist()
+    assert padded["attention_mask"].tolist() == reference_padded["attention_mask"].tolist()
+    assert 0 in padded["attention_mask"][0]

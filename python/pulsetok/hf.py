@@ -1,9 +1,13 @@
-"""Load a Hugging Face Tokenizer with its original alignment and post-processing."""
+"""Load Hugging Face tokenizers for training or direct encoding."""
 
 from __future__ import annotations
 
 from os import PathLike
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 try:
     from tokenizers import Tokenizer as _Tokenizer
@@ -19,6 +23,52 @@ def from_file(path: str | PathLike[str]) -> _Tokenizer:
 
 
 def from_pretrained(
+    identifier: str | PathLike[str],
+    *,
+    revision: str = "main",
+    auth_token: str | bool | None = None,
+    cache_dir: str | PathLike[str] | None = None,
+    local_files_only: bool = False,
+) -> PreTrainedTokenizerBase:
+    """Load a fast Transformers tokenizer and its model-specific settings.
+
+    Pass a Hub repository or a directory containing the pretrained tokenizer
+    files. The result can be called on training batches and used with the
+    Transformers data collators.
+    """
+    path = Path(identifier)
+    if path.is_file():
+        raise ValueError(
+            "Pass a model directory or Hub repository to hf.from_pretrained. "
+            "Use hf.from_file for standalone JSON."
+        )
+    if not isinstance(identifier, str):
+        if not path.is_dir():
+            raise FileNotFoundError(f"Local tokenizer model directory not found: {path}")
+        identifier = path.absolute()
+
+    try:
+        from transformers import AutoTokenizer
+    except ModuleNotFoundError as exc:
+        if exc.name != "transformers":
+            raise
+        raise ImportError("Install pulsetok[hf] to load a Transformers tokenizer") from exc
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        identifier,
+        use_fast=True,
+        trust_remote_code=False,
+        revision=revision,
+        token=auth_token,
+        cache_dir=cache_dir,
+        local_files_only=local_files_only,
+    )
+    if not tokenizer.is_fast:
+        raise ValueError(f"{identifier!s} does not provide a fast tokenizer with character offsets")
+    return tokenizer
+
+
+def backend_from_pretrained(
     identifier: str | PathLike[str],
     *,
     revision: str = "main",

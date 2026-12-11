@@ -164,4 +164,8 @@ jobs:
           python tools/gen_ucat_table.py --check
           python tools/gen_unorm_table.py --check
           python tools/diff_oracle.py
-          PYTHONPATH=python python -m pytest -q test/python/test_hf_training.py
+
+      - name: Test published Transformers tokenizers and training collation
+        run: |
+          python scripts/fetch-hf-test-models.py "$RUNNER_TEMP/hf-models"
+          HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PTOK_HF_TEST_MODELS="$RUNNER_TEMP/hf-models" PYTHONPATH=python python -m pytest -q test/python/test_hf_training.py

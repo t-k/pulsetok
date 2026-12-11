@@ -1,0 +1,8 @@
+source	access	token	revision	cache
+hub	normal	default	default	default
+hub	offline	default	pinned	explicit
+hub	normal	explicit	pinned	explicit
+hub	normal	anonymous	default	default
+path	offline	default	default	default
+directory_string	offline	default	default	default
+pathlike	offline	default	default	default

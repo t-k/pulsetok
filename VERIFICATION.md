@@ -20,20 +20,21 @@ Linux CI runs `make fuzz-smoke` with libFuzzer, ASan and UBSan. It starts from B
 
 ## Hugging Face training inputs
 
-The offline tests in `test/python/test_hf_training.py` cover the Gemma 2 loader's PICT cases and check character offsets, masks, pairs, and truncation against fixed expected results. With Transformers installed they also exercise the callable `PreTrainedTokenizerFast` interface.
+The offline tests in `test/python/test_hf_training.py` cover the Gemma 2 and Transformers loaders' PICT cases. They check character offsets, masks, pairs, and truncation against fixed expected results and exercise `DataCollatorWithPadding`.
 
-To include the published models, set `PTOK_HF_TEST_MODELS` to a directory containing the `tokenizer.json` files listed below.
+CI fetches the pinned tokenizer files listed below, then runs the tests offline and compares training outputs against `AutoTokenizer`.
 
-| File | Hugging Face repository |
+| Directory | Hugging Face repository |
 | --- | --- |
-| `t5.json` | [google-t5/t5-small](https://huggingface.co/google-t5/t5-small) |
-| `xlmr.json` | [FacebookAI/xlm-roberta-base](https://huggingface.co/FacebookAI/xlm-roberta-base) |
-| `gemma2.json` | [unsloth/gemma-2-2b](https://huggingface.co/unsloth/gemma-2-2b) |
-| `roberta.json` | [FacebookAI/roberta-base](https://huggingface.co/FacebookAI/roberta-base) |
+| `t5/` | [google-t5/t5-small](https://huggingface.co/google-t5/t5-small) |
+| `xlmr/` | [FacebookAI/xlm-roberta-base](https://huggingface.co/FacebookAI/xlm-roberta-base) |
+| `gemma2/` | [unsloth/gemma-2-2b](https://huggingface.co/unsloth/gemma-2-2b) |
+| `roberta/` | [FacebookAI/roberta-base](https://huggingface.co/FacebookAI/roberta-base) |
 
 ```sh
 python setup.py build_ext --inplace
-PTOK_HF_TEST_MODELS=/path/to/model-jsons PYTHONPATH=python python -m pytest -q test/python/test_hf_training.py
+python scripts/fetch-hf-test-models.py build/hf-models
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PTOK_HF_TEST_MODELS=build/hf-models PYTHONPATH=python python -m pytest -q test/python/test_hf_training.py
 ```
 
 ## Mutation testing of the Python package

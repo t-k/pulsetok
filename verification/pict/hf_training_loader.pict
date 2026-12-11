@@ -1,0 +1,6 @@
+# Transformers tokenizer loading and Hub argument forwarding.
+source: hub, path, directory_string, pathlike
+access: normal, offline
+token: default, anonymous, explicit
+revision: default, pinned
+cache: default, explicit

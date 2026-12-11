@@ -57,33 +57,22 @@ with_special = tok.encode("a sentence", add_special_tokens=True)  # adds [CLS] a
 
 ### Prepare Hugging Face training inputs
 
-Install `pulsetok[hf]` on Python 3.10 or later and use `pulsetok.hf` for character offsets, padded attention masks, type IDs, sentence pairs, or truncation. This path returns a Hugging Face Rust `Tokenizer` and supports the published T5, XLM-RoBERTa, Gemma 2, and RoBERTa tokenizers. `hf.from_pretrained` accepts a Hub repository, local JSON file, or local model directory. Use `auth_token` for gated Hub repositories.
+Install `pulsetok[hf]` on Python 3.10 or later. `hf.from_pretrained` accepts a Hub repository or a local model directory and loads the fast Transformers tokenizer with the model's special tokens and settings. It supports the published T5, XLM-RoBERTa, Gemma 2, and RoBERTa tokenizers. Use `auth_token` for gated Hub repositories.
 
 ```python
 from pulsetok import hf
+from transformers import DataCollatorWithPadding
 
 tok = hf.from_pretrained("FacebookAI/roberta-base")
-tok.enable_padding(pad_id=tok.token_to_id("<pad>"), pad_token="<pad>")
-tok.enable_truncation(max_length=512)
-batch = tok.encode_batch([("A question", "An answer"), ("Short", "Pair")])
-print(batch[0].ids, batch[0].offsets, batch[0].attention_mask)
-```
-
-With Transformers installed, pass the backend to `PreTrainedTokenizerFast` and set the model's special tokens as needed.
-
-```python
-from transformers import PreTrainedTokenizerFast
-
-fast = PreTrainedTokenizerFast(
-    tokenizer_object=tok, pad_token="<pad>", bos_token="<s>", eos_token="</s>",
-    cls_token="<s>", sep_token="</s>", unk_token="<unk>", mask_token="<mask>",
-    model_input_names=["input_ids", "attention_mask"],
-)
-batch = fast(
+batch = tok(
     ["A question", "Short"], ["An answer", "Pair"], padding=True,
     truncation=True, max_length=512, return_offsets_mapping=True,
 )
+collate = DataCollatorWithPadding(tok, return_tensors="np")
+training_batch = collate([tok("A training example"), tok("Short")])
 ```
+
+Use `hf.from_file("tokenizer.json")` to load a standalone JSON as a low-level Hugging Face Rust tokenizer. `hf.backend_from_pretrained` also exposes that API for Hub repositories and local directories.
 
 Use the C11 `Tokenizer` for fast ID-only encoding and counting on supported models, including Gemma 2.
 

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Load Gemma 2 with the C11 tokenizer and return unpadded attention masks from `as_hf()`.
-- Install `pulsetok[hf]` to load Hugging Face tokenizers with character offsets, padded attention masks, and sentence pairs. This includes the published T5, XLM-RoBERTa, Gemma 2, and RoBERTa tokenizers.
+- Install `pulsetok[hf]` to load fast Transformers tokenizers with their model settings, character offsets, padded attention masks, and sentence pairs. This includes the published T5, XLM-RoBERTa, Gemma 2, and RoBERTa tokenizers.
 
 ## [0.4.1] - 2026-12-10
 

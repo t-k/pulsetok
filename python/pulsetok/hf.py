@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from os import PathLike
+from os import PathLike, fspath
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+else:
+    PreTrainedTokenizerBase = Any
 
 try:
     from tokenizers import Tokenizer as _Tokenizer
@@ -19,7 +21,7 @@ except ModuleNotFoundError as exc:
 
 def from_file(path: str | PathLike[str]) -> _Tokenizer:
     """Load a local `tokenizer.json` with the Hugging Face Rust backend."""
-    return _Tokenizer.from_file(str(path))
+    return _Tokenizer.from_file(fspath(path))
 
 
 def from_pretrained(

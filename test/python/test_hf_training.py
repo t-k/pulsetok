@@ -8,6 +8,8 @@ import random
 import runpy
 import sys
 from pathlib import Path
+from subprocess import CalledProcessError
+from typing import get_type_hints
 
 import pytest
 
@@ -22,6 +24,14 @@ with (ROOT / "verification/pict/gemma_space_split.tsv").open() as table:
     SPLIT_CASES = list(csv.DictReader(table, delimiter="\t"))
 with (ROOT / "verification/pict/hf_training_loader.tsv").open() as table:
     TRAINING_LOADER_CASES = list(csv.DictReader(table, delimiter="\t"))
+
+
+class LocalPath:
+    def __init__(self, path):
+        self.path = path
+
+    def __fspath__(self):
+        return str(self.path)
 
 
 def _split_spec(case):
@@ -151,6 +161,45 @@ def test_hf_training_features(tokenizer_file):
     assert hf.backend_from_pretrained(tokenizer_file).encode("é").ids == [2, 1, 3, 3]
 
 
+@pytest.mark.parametrize("path_type", [str, Path, LocalPath])
+def test_hf_from_file_accepts_path_protocol(tokenizer_file, path_type):
+    from pulsetok import hf
+
+    assert hf.from_file(path_type(tokenizer_file)).encode("é").ids == [2, 1, 3, 3]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("success", [False, True])
+def test_fixture_download_publishes_only_complete_files(tmp_path, monkeypatch, existing, success):
+    script = ROOT / "scripts/fetch-hf-test-models.py"
+    download = runpy.run_path(str(script))["download"]
+    fixture = tmp_path / "tokenizer.json"
+    original = b"original" if existing else None
+    if original is not None:
+        fixture.write_bytes(original)
+
+    def curl(command, *, check):
+        assert check
+        assert command[:command.index("--output")] == [
+            "curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2", "--max-time", "60",
+        ]
+        target = Path(command[command.index("--output") + 1])
+        target.write_bytes(b"complete" if success else b"partial")
+        assert (fixture.read_bytes() if fixture.exists() else None) == original
+        if not success:
+            raise CalledProcessError(18, command)
+
+    monkeypatch.setitem(download.__globals__, "run", curl)
+    if success:
+        download("https://example.invalid/tokenizer.json", fixture)
+        assert fixture.read_bytes() == b"complete"
+    else:
+        with pytest.raises(CalledProcessError):
+            download("https://example.invalid/tokenizer.json", fixture)
+        assert (fixture.read_bytes() if fixture.exists() else None) == original
+    assert list(tmp_path.iterdir()) == ([fixture] if existing or success else [])
+
+
 def test_hf_missing_dependency(monkeypatch):
     monkeypatch.setitem(sys.modules, "tokenizers", None)
     with pytest.raises(ImportError, match=r"Install pulsetok\[hf\] on Python 3\.10\+"):
@@ -228,15 +277,11 @@ def test_native_attention_mask(tokenizer_file, add_special_tokens):
 def test_transformers_loader_arguments(case, tmp_path, monkeypatch):
     from pulsetok import hf
 
-    class LocalPath:
-        def __fspath__(self):
-            return str(tmp_path)
-
     identifier = {
         "hub": "test/model",
         "path": tmp_path,
         "directory_string": str(tmp_path),
-        "pathlike": LocalPath(),
+        "pathlike": LocalPath(tmp_path),
     }[case["source"]]
     expected_source = identifier if isinstance(identifier, str) else tmp_path
     options = {}
@@ -302,12 +347,12 @@ def test_transformers_loader_keeps_missing_path_local(tmp_path, monkeypatch):
 
 
 def test_transformers_is_optional_for_backend(tokenizer_file, monkeypatch):
-    from pulsetok import hf
-
     monkeypatch.setitem(sys.modules, "transformers", None)
-    assert hf.from_file(tokenizer_file).encode("é").ids == [2, 1, 3, 3]
+    module = runpy.run_path(str(ROOT / "python/pulsetok/hf.py"))
+    assert "return" in get_type_hints(module["from_pretrained"])
+    assert module["from_file"](tokenizer_file).encode("é").ids == [2, 1, 3, 3]
     with pytest.raises(ImportError, match=r"Install pulsetok\[hf\]"):
-        hf.from_pretrained(tokenizer_file.parent)
+        module["from_pretrained"](tokenizer_file.parent)
 
 
 def test_transformers_loader_preserves_transitive_import_error(monkeypatch):
@@ -379,9 +424,12 @@ def test_published_transformers_models(model):
     assert any(mask.count(0) for mask in batch["attention_mask"])
     assert all(len(row) == 32 for row in batch["input_ids"])
 
-    examples = [tokenizer(text) for text in ("a", "one longer example")]
-    padded = DataCollatorWithPadding(tokenizer, return_tensors="np")(examples)
-    reference_padded = reference.pad(examples, padding=True, return_tensors="np")
+    examples = [tokenizer(text, return_offsets_mapping=True) for text in ("a", "one longer example")]
+    model_inputs = [{k: v for k, v in example.items() if k != "offset_mapping"} for example in examples]
+    padded = DataCollatorWithPadding(tokenizer, return_tensors="np")(model_inputs)
+    reference_padded = reference.pad(model_inputs, padding=True, return_tensors="np")
     assert padded["input_ids"].tolist() == reference_padded["input_ids"].tolist()
     assert padded["attention_mask"].tolist() == reference_padded["attention_mask"].tolist()
     assert 0 in padded["attention_mask"][0]
+    assert "offset_mapping" not in padded
+    assert all(len(example["offset_mapping"]) == len(example["input_ids"]) for example in examples)

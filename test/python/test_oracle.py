@@ -4,7 +4,7 @@
 function (see VERIFICATION.md, "Mutation testing of the Python package"). It needs the same environment:
 
     uv run --no-project --python 3.12 --with tiktoken==0.14.0 --with tokenizers==0.23.3 --with regex \
-      --with pytest python -m pytest test/python
+      --with pytest python -m pytest test/python/test_oracle.py
 """
 
 import inspect

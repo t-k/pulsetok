@@ -68,9 +68,13 @@ batch = tok(
     ["A question", "Short"], ["An answer", "Pair"], padding=True,
     truncation=True, max_length=512, return_offsets_mapping=True,
 )
+examples = [tok(text, return_offsets_mapping=True) for text in ["A training example", "Short"]]
+model_inputs = [{k: v for k, v in example.items() if k != "offset_mapping"} for example in examples]
 collate = DataCollatorWithPadding(tok, return_tensors="np")
-training_batch = collate([tok("A training example"), tok("Short")])
+training_batch = collate(model_inputs)
 ```
+
+Use `offset_mapping` to align labels or answers to the source text. When padding individual examples with `DataCollatorWithPadding`, keep the offsets separate from the model inputs so that ragged offset arrays stay out of tensor conversion. Batch tokenization with `return_offsets_mapping=True` handles offset padding directly.
 
 Use `hf.from_file("tokenizer.json")` to load a standalone JSON as a low-level Hugging Face Rust tokenizer. `hf.backend_from_pretrained` also exposes that API for Hub repositories and local directories.
 

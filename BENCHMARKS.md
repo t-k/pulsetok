@@ -201,6 +201,27 @@ In 0.3.1, splintr-rs was as fast as `pulsetok` on Japanese short texts with `cl1
 
 With eight requested threads and the caches cleared before every call, `pulsetok` C encoded the section 3 source code (1 MiB, not repeated within a call) on the macOS runner (3 CPUs) at 244 and 155 MiB/s for `cl100k_base` and 170 and 310 MiB/s for `o200k_base` in two runs ([48326625713](https://github.com/t-k/pulsetok/actions/runs/48326625713) and [48333711762](https://github.com/t-k/pulsetok/actions/runs/48333711762)), and on the Linux runner (4 vCPUs) at 323 and 375 MiB/s for `cl100k_base` and 327 and 287 MiB/s for `o200k_base`. In 0.3.1 it was 171 and 190 MiB/s on macOS and 216 and 224 MiB/s on Linux. Parallel encoding now splits text into at most as many chunks of lines as there are CPUs, and a source-code piece that starts with an ASCII byte is found without the general Unicode scanner. Gigatoken's parallel encoder, with its smallest cache budget, ran at 289 to 415 MiB/s on the same input, but it keeps its cache across calls, so it is not measured under the same conditions. With so few cores, these eight-thread results move by up to a factor of two between runs.
 
+## 8. Transformers training batches with offsets
+
+This benchmark tokenizes 256 text pairs from source code and multilingual questions. It enables padding, truncation at 128 tokens, attention masks, and character offsets. The benchmark checks that the full batches match before timing, then alternates the order of the two loaders across seven trials. Model loading is outside the timing window.
+
+Observed throughput on an arm64 Linux microVM with four vCPUs and Transformers 5.17.0:
+
+| Model | AutoTokenizer (MiB/s) | pulsetok.hf (MiB/s) |
+| --- | ---: | ---: |
+| T5 | 1.77 | 1.65 |
+| XLM-RoBERTa | 1.05 | 0.97 |
+| Gemma 2 | 1.57 | 1.28 |
+| RoBERTa | 1.17 | 1.14 |
+
+The measurements capture one VM run. `hf.from_pretrained` returns the fast Transformers tokenizer directly, so both columns use the same Rust backend for batch encoding.
+
+```sh
+python -m pip install '.[hf]'
+python scripts/fetch-hf-test-models.py build/hf-models
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 RAYON_NUM_THREADS=4 python tools/bench_hf_training.py build/hf-models
+```
+
 ## Reproducing
 
 ```sh

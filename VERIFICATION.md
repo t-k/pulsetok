@@ -18,6 +18,24 @@
 
 Linux CI runs `make fuzz-smoke` with libFuzzer, ASan and UBSan. It starts from BPE, Unigram and WordPiece JSON fixtures and the PTOK images produced by the CLI. It exercises both public vocabulary loaders and checks that successfully serialized vocabularies reopen with checksum validation enabled. The defaults are 2,000 runs or 25 seconds, with a 16 KiB input limit. Set `FUZZ_RUNS` and `FUZZ_SECONDS` for a longer run in an isolated environment with Clang and its sanitizer runtimes. The separate TSan step checks the threaded runtime.
 
+## Hugging Face training inputs
+
+The offline tests in `test/python/test_hf_training.py` cover the Gemma 2 loader's PICT cases and check character offsets, masks, pairs, and truncation against fixed expected results. With Transformers installed they also exercise the callable `PreTrainedTokenizerFast` interface.
+
+To include the published models, set `PTOK_HF_TEST_MODELS` to a directory containing the `tokenizer.json` files listed below.
+
+| File | Hugging Face repository |
+| --- | --- |
+| `t5.json` | [google-t5/t5-small](https://huggingface.co/google-t5/t5-small) |
+| `xlmr.json` | [FacebookAI/xlm-roberta-base](https://huggingface.co/FacebookAI/xlm-roberta-base) |
+| `gemma2.json` | [unsloth/gemma-2-2b](https://huggingface.co/unsloth/gemma-2-2b) |
+| `roberta.json` | [FacebookAI/roberta-base](https://huggingface.co/FacebookAI/roberta-base) |
+
+```sh
+python setup.py build_ext --inplace
+PTOK_HF_TEST_MODELS=/path/to/model-jsons PYTHONPATH=python python -m pytest -q test/python/test_hf_training.py
+```
+
 ## Mutation testing of the Python package
 
 `test/python/test_oracle.py` runs each `verify_*` function of `tools/diff_oracle.py` as its own pytest node, so that [`tmtpy`](https://github.com/t-k/targeted-mutation-python) (0.10.0 or later) can tell which oracle function catches a mutant. `make diff-test` stays the gate. `tmtpy` copies the tree without `build/`, so point the oracle at the build output of the original tree with `PTOK_ORACLE_BUILD_DIR`:

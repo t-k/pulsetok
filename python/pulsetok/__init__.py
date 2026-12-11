@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover - repo-checkout fallback when `build/` i
 __version__ = "0.4.1"
 # Part of every cached `.ptok` file name. Raise it whenever loading the same source can give a different
 # image or be rejected, so that images written by an earlier version are not reused.
-_PTOK_CACHE_TAG = "v3r4"
+_PTOK_CACHE_TAG = "v3r5"
 
 _SPECIAL_DISALLOW_ALL = 0
 _SPECIAL_ALLOW_ALL = 1
@@ -1702,6 +1702,11 @@ class HFEncoding:
     def __init__(self, ids: list[int], tok: "Tokenizer") -> None:
         self.ids = ids
         self._tok = tok
+
+    @property
+    def attention_mask(self) -> list[int]:
+        """One for each token in an unpadded native encoding."""
+        return [1] * len(self.ids)
 
     @property
     def tokens(self) -> list[str]:

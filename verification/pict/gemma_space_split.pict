@@ -1,0 +1,5 @@
+# Literal ASCII space Split can be folded after Replace(space, metaspace).
+normalizer: replace, none
+pattern: space, metaspace, regex_space
+behavior: merged_previous, isolated, inverted
+key_order: normalizer_first, split_first

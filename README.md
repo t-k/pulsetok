@@ -4,7 +4,7 @@
 
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
-- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 25,617 differential checks.
+- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 63,089 differential checks.
 - **Fast**: on GitHub-hosted macOS arm64 and Linux x86-64 runners, English, Japanese, and source code encode faster than with every other engine measured, as whole documents and as short texts, with the OpenAI encodings and with BERT WordPiece, at 1.1 to 3.5 times the fastest of them. See [Performance](#performance).
 - **Small and portable**: one native library of about 350 to 410 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).
@@ -53,7 +53,39 @@ text = tok.decode(ids)
 with_special = tok.encode("a sentence", add_special_tokens=True)  # adds [CLS] and [SEP]
 ```
 
-`Tokenizer.encode` does not add special tokens unless you pass `add_special_tokens=True`. For code written against other libraries, `tok.as_hf()` returns an object with the Hugging Face `tokenizers` call style and defaults (`encode(text).ids`, `.tokens`, and a `decode` that skips special tokens), and `tok.as_tiktoken()` returns a `tiktoken`-style `Encoding`. `as_hf()` takes the positional arguments in the order of `tokenizers` (`encode(sequence, pair, is_pretokenized, add_special_tokens)` and `encode_batch(input, is_pretokenized, add_special_tokens)`); a sentence pair or pre-tokenized input raises `NotImplementedError`.
+`Tokenizer.encode` does not add special tokens unless you pass `add_special_tokens=True`. For code written against other libraries, `tok.as_hf()` returns an object with the Hugging Face `tokenizers` call style and defaults (`encode(text).ids`, `.tokens`, `.attention_mask`, and a `decode` that skips special tokens), and `tok.as_tiktoken()` returns a `tiktoken`-style `Encoding`. `as_hf()` takes the positional arguments in the order of `tokenizers` (`encode(sequence, pair, is_pretokenized, add_special_tokens)` and `encode_batch(input, is_pretokenized, add_special_tokens)`). A sentence pair or pre-tokenized input raises `NotImplementedError`.
+
+### Prepare Hugging Face training inputs
+
+Install `pulsetok[hf]` on Python 3.10 or later and use `pulsetok.hf` for character offsets, padded attention masks, type IDs, sentence pairs, or truncation. This path returns a Hugging Face Rust `Tokenizer` and supports the published T5, XLM-RoBERTa, Gemma 2, and RoBERTa tokenizers. `hf.from_pretrained` accepts a Hub repository, local JSON file, or local model directory. Use `auth_token` for gated Hub repositories.
+
+```python
+from pulsetok import hf
+
+tok = hf.from_pretrained("FacebookAI/roberta-base")
+tok.enable_padding(pad_id=tok.token_to_id("<pad>"), pad_token="<pad>")
+tok.enable_truncation(max_length=512)
+batch = tok.encode_batch([("A question", "An answer"), ("Short", "Pair")])
+print(batch[0].ids, batch[0].offsets, batch[0].attention_mask)
+```
+
+With Transformers installed, pass the backend to `PreTrainedTokenizerFast` and set the model's special tokens as needed.
+
+```python
+from transformers import PreTrainedTokenizerFast
+
+fast = PreTrainedTokenizerFast(
+    tokenizer_object=tok, pad_token="<pad>", bos_token="<s>", eos_token="</s>",
+    cls_token="<s>", sep_token="</s>", unk_token="<unk>", mask_token="<mask>",
+    model_input_names=["input_ids", "attention_mask"],
+)
+batch = fast(
+    ["A question", "Short"], ["An answer", "Pair"], padding=True,
+    truncation=True, max_length=512, return_offsets_mapping=True,
+)
+```
+
+Use the C11 `Tokenizer` for fast ID-only encoding and counting on supported models, including Gemma 2.
 
 ## Supported tokenizers
 
@@ -88,19 +120,18 @@ The loader also supports these components:
 
 ### Limitations
 
-`pulsetok` refuses to load a `tokenizer.json` that uses something it does not implement. Loading raises `ValueError`; it never falls back to approximate token IDs. These published tokenizers are currently refused:
+The C11 loader raises `ValueError` for unsupported `tokenizer.json` pipelines. Use `pulsetok.hf` for these published tokenizers:
 
 | Tokenizer | Reason |
 | --- | --- |
 | OpenAI CLIP (`clip-vit-base-patch32`, `clip-vit-large-patch14`), GPT-2 (`openai-community/gpt2`), RoBERTa (`roberta-base`) | An added token is both `special` and `normalized`. RoBERTa also sets `lstrip` on `<mask>`. |
 | T5 (`t5-small`), XLM-RoBERTa (`xlm-roberta-base`), ALBERT (`albert-base-v2`) | The `Precompiled` normalizer is not implemented. |
-| Gemma 2 | The `Split` pre-tokenizer with `MergedWithPrevious` behavior is not implemented. |
 
 Other differences from Hugging Face `tokenizers`:
 
 - Added tokens with `single_word`, `lstrip`, or `rstrip` are refused.
 - A file is refused when an added token's `id` differs from the ID `tokenizers` assigns it, which is the token's vocabulary ID or the next ID after the vocabulary, or when `ByteLevel` appears only in the pre-tokenizer or only in the decoder. `tokenizers` gives such files other IDs or text than they state.
-- `truncation` and `padding` settings in `tokenizer.json` are not applied. `pulsetok` returns token IDs only, without attention masks, type IDs, or offsets.
+- `truncation` and `padding` settings in `tokenizer.json` are not applied by the C11 backend. `as_hf()` reports an all-ones attention mask for its unpadded encodings. Character offsets and type IDs are available through `pulsetok.hf`.
 - Sentence pairs (`encode(a, b)`) are not supported. `as_hf()` raises `NotImplementedError` for them.
 - `decode_with_offsets` on `as_tiktoken()` raises `NotImplementedError`, because a Hugging Face decoder can change the text (WordPiece joins words with spaces and removes `##`).
 - Use `tiktoken.get_encoding("gpt2")` for GPT-2 token IDs.

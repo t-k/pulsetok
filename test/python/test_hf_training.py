@@ -1,0 +1,238 @@
+"""Regression tests for the native fast path and the Hugging Face training loader."""
+
+import builtins
+import csv
+import json
+import os
+import random
+import runpy
+import sys
+from pathlib import Path
+
+import pytest
+
+from tokenizers import Tokenizer as ReferenceTokenizer
+from tokenizers import models, processors
+
+from pulsetok import Tokenizer
+
+
+ROOT = Path(__file__).resolve().parents[2]
+with (ROOT / "verification/pict/gemma_space_split.tsv").open() as table:
+    SPLIT_CASES = list(csv.DictReader(table, delimiter="\t"))
+
+
+def _split_spec(case):
+    model = models.BPE(
+        vocab={"a": 0, "b": 1, "▁": 2, "▁b": 3, "a▁b": 4, " ": 5},
+        merges=[("▁", "b"), ("a", "▁b")],
+    )
+    spec = json.loads(ReferenceTokenizer(model).to_str())
+    normalizer = (
+        {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
+        if case["normalizer"] == "replace" else None
+    )
+    split = {
+        "type": "Split",
+        "pattern": {
+            "space": {"String": " "},
+            "metaspace": {"String": "▁"},
+            "regex_space": {"Regex": r"\s+"},
+        }[case["pattern"]],
+        "behavior": "Isolated" if case["behavior"] == "isolated" else "MergedWithPrevious",
+        "invert": case["behavior"] == "inverted",
+    }
+    del spec["normalizer"], spec["pre_tokenizer"]
+    sections = [("normalizer", normalizer), ("pre_tokenizer", split)]
+    if case["key_order"] == "split_first":
+        sections.reverse()
+    spec.update(sections)
+    return json.dumps(spec)
+
+
+@pytest.mark.parametrize("case", SPLIT_CASES, ids=lambda row: "-".join(row.values()))
+def test_literal_space_split(case):
+    source = _split_spec(case)
+    if (case["normalizer"], case["pattern"], case["behavior"]) != (
+        "replace", "space", "merged_previous"
+    ):
+        with pytest.raises(ValueError):
+            Tokenizer.from_str(source)
+        return
+    reference = ReferenceTokenizer.from_str(source)
+    native = Tokenizer.from_str(source)
+    texts = ["", "a b", " a  b ", "a▁b"]
+    assert reference.encode("a b").ids == [4]
+    assert native.encode_batch(texts) == [reference.encode(text).ids for text in texts]
+
+
+def test_split_requires_actual_space_replacement():
+    spec = json.loads(_split_spec(SPLIT_CASES[0]))
+    spec["normalizer"].update(content=" ", replacement="▁")
+    with pytest.raises(ValueError):
+        Tokenizer.from_str(json.dumps(spec))
+
+
+def test_space_replacement_preserves_normalized_added_tokens():
+    spec = json.loads(_split_spec(SPLIT_CASES[0]))
+    spec["added_tokens"] = [{
+        "id": 6, "content": "a b", "normalized": True, "special": False,
+        "single_word": False, "lstrip": False, "rstrip": False,
+    }]
+    with pytest.raises(ValueError):
+        Tokenizer.from_str(json.dumps(spec))
+    spec["pre_tokenizer"] = None
+    source = json.dumps(spec)
+    assert Tokenizer.from_str(source).encode("a b") == ReferenceTokenizer.from_str(source).encode("a b").ids == [6]
+
+
+@pytest.mark.skipif(not os.environ.get("PTOK_HF_TEST_MODELS"), reason="requires published model JSON files")
+@pytest.mark.parametrize("model", ["t5", "xlmr", "gemma2", "roberta"])
+def test_published_models(model):
+    from pulsetok import hf
+
+    path = Path(os.environ["PTOK_HF_TEST_MODELS"]) / f"{model}.json"
+    tokenizer = hf.from_pretrained(path)
+    reference = ReferenceTokenizer.from_file(str(path))
+    texts = ["", "a <mask> b", "  he\u0301llo\t世界", "空白\u00a0🙂", "　\u0378\n", "a▁b", "<bos> x<eos>"]
+    rng = random.Random(314159)
+    pieces = [" abc", "<mask>", "<bos>", "🙂", "e\u0301", "▁", "\t", "\n", "\u00a0", "世界", "\u0000", "\u0378"]
+    texts.extend("".join(rng.choices(pieces, k=rng.randrange(32))) for _ in range(256))
+    if model == "gemma2":
+        native = Tokenizer.from_file(path, cache_ptok=False)
+        for add_special_tokens in (False, True):
+            want = [x.ids for x in reference.encode_batch(texts, add_special_tokens=add_special_tokens)]
+            assert native.encode_batch(texts, add_special_tokens=add_special_tokens) == want
+            assert native.decode_batch(want) == reference.decode_batch(want, skip_special_tokens=False)
+
+    pairs = list(zip(texts, reversed(texts)))
+    for engine in (tokenizer, reference):
+        engine.enable_padding(length=16, pad_id=engine.token_to_id("<pad>"), pad_token="<pad>")
+        engine.enable_truncation(max_length=16)
+    for actual, expected in zip(tokenizer.encode_batch(pairs), reference.encode_batch(pairs)):
+        for field in ("ids", "tokens", "offsets", "attention_mask", "type_ids", "special_tokens_mask"):
+            assert getattr(actual, field) == getattr(expected, field)
+        assert len(actual.ids) == 16
+
+
+@pytest.fixture
+def tokenizer_file(tmp_path):
+    reference = ReferenceTokenizer(models.BPE(
+        vocab={"a": 0, "é": 1, "<bos>": 2, "<pad>": 3, "b": 4},
+        merges=[],
+    ))
+    reference.add_special_tokens(["<bos>", "<pad>"])
+    reference.post_processor = processors.TemplateProcessing(
+        single="<bos> $A", pair="<bos> $A $B:1", special_tokens=[("<bos>", 2)],
+    )
+    reference.enable_truncation(max_length=4)
+    reference.enable_padding(length=4, pad_id=3, pad_token="<pad>")
+    path = tmp_path / "tokenizer.json"
+    reference.save(str(path))
+    return path
+
+
+def test_hf_training_features(tokenizer_file):
+    from pulsetok import hf
+
+    tokenizer = hf.from_file(tokenizer_file)
+    encoded, longer = tokenizer.encode_batch([("é", "b"), ("aaaaé", "b")])
+    assert encoded.ids == [2, 1, 4, 3]
+    assert encoded.offsets == [(0, 0), (0, 1), (0, 1), (0, 0)]
+    assert encoded.attention_mask == [1, 1, 1, 0]
+    assert encoded.type_ids == [0, 0, 1, 0]
+    assert encoded.special_tokens_mask == [1, 0, 0, 1]
+    assert len(longer.ids) == 4
+    assert longer.overflowing
+    assert hf.from_pretrained(tokenizer_file.parent).encode("é").ids == [2, 1, 3, 3]
+    assert hf.from_pretrained(str(tokenizer_file)).encode("é").ids == [2, 1, 3, 3]
+    assert hf.from_pretrained(tokenizer_file).encode("é").ids == [2, 1, 3, 3]
+
+
+def test_hf_missing_dependency(monkeypatch):
+    monkeypatch.setitem(sys.modules, "tokenizers", None)
+    with pytest.raises(ImportError, match=r"Install pulsetok\[hf\] on Python 3\.10\+"):
+        runpy.run_path(str(ROOT / "python/pulsetok/hf.py"))
+
+
+def test_hf_missing_transitive_dependency(monkeypatch):
+    real_import = builtins.__import__
+    missing = ModuleNotFoundError(name="dependency_of_tokenizers")
+
+    def mock_import(name, *args, **kwargs):
+        if name == "tokenizers":
+            raise missing
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", mock_import)
+    with pytest.raises(ModuleNotFoundError) as info:
+        runpy.run_path(str(ROOT / "python/pulsetok/hf.py"))
+    assert info.value is missing
+
+
+def test_missing_pathlike_is_treated_as_local(tmp_path, monkeypatch):
+    from pulsetok import hf
+
+    path = tmp_path / "missing.json"
+    sentinel = object()
+
+    def load_local(file):
+        assert file == path
+        return sentinel
+
+    monkeypatch.setattr(hf, "from_file", load_local)
+    assert hf.from_pretrained(path) is sentinel
+
+
+@pytest.mark.parametrize("explicit_args", [False, True])
+def test_hf_hub_arguments(tokenizer_file, monkeypatch, explicit_args):
+    from pulsetok import hf
+
+    options = {
+        "revision": "a" * 40,
+        "auth_token": "dummy-token",
+        "cache_dir": tokenizer_file.parent,
+        "local_files_only": True,
+    } if explicit_args else {}
+
+    def download(**kwargs):
+        assert kwargs == {
+            "repo_id": "test/model",
+            "filename": "tokenizer.json",
+            "revision": options.get("revision", "main"),
+            "token": options.get("auth_token"),
+            "cache_dir": options.get("cache_dir"),
+            "local_files_only": explicit_args,
+        }
+        return str(tokenizer_file)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    tokenizer = hf.from_pretrained("test/model", **options)
+    assert tokenizer.encode("é").ids == [2, 1, 3, 3]
+
+
+@pytest.mark.parametrize("add_special_tokens", [False, True])
+def test_native_attention_mask(tokenizer_file, add_special_tokens):
+    native = Tokenizer.from_file(tokenizer_file, cache_ptok=False).as_hf()
+    encoded = native.encode("é", add_special_tokens=add_special_tokens)
+    assert encoded.attention_mask == ([1, 1] if add_special_tokens else [1])
+    outputs = native.encode_batch(["é", ""], add_special_tokens=add_special_tokens)
+    assert [out.attention_mask for out in outputs] == (
+        [[1, 1], [1]] if add_special_tokens else [[1], []]
+    )
+
+
+def test_transformers_training_batch(tokenizer_file):
+    transformers = pytest.importorskip("transformers")
+    from pulsetok import hf
+
+    backend = hf.from_file(tokenizer_file)
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>")
+    batch = tokenizer(
+        ["é", "aaaaé"], ["b", "b"], padding="max_length", truncation=True,
+        max_length=4, return_offsets_mapping=True,
+    )
+    assert batch["input_ids"][0] == [2, 1, 4, 3]
+    assert batch["attention_mask"][0] == [1, 1, 1, 0]
+    assert batch["offset_mapping"][0] == [(0, 0), (0, 1), (0, 1), (0, 0)]
+    assert all(len(row) == 4 for row in batch["input_ids"])

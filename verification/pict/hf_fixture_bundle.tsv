@@ -1,0 +1,10 @@
+existing	result	peer
+empty	success	none
+empty	early_failure	none
+empty	late_failure	none
+previous	success	none
+previous	late_failure	none
+previous	success	publish
+current	success	none
+previous	early_failure	none
+empty	success	publish

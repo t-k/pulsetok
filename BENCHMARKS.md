@@ -218,8 +218,8 @@ The measurements capture one VM run. `hf.from_pretrained` returns the fast Trans
 
 ```sh
 python -m pip install '.[hf]'
-python scripts/fetch-hf-test-models.py build/hf-models
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 RAYON_NUM_THREADS=4 python tools/bench_hf_training.py build/hf-models
+fixtures=$(python scripts/fetch-hf-test-models.py build/hf-models)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 RAYON_NUM_THREADS=4 python tools/bench_hf_training.py "$fixtures"
 ```
 
 ## Reproducing

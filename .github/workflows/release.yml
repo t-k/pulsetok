@@ -123,12 +123,6 @@ jobs:
           CIBW_ARCHS: ${{ matrix.cibw_archs }}
           CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-*"
           CIBW_SKIP: "*-win32 *-manylinux_i686 *-musllinux_i686 pp* cp3*t-*"
-          CIBW_TEST_COMMAND: >-
-            python -c "import pulsetok as tiktoken; from pulsetok import Tokenizer;
-            enc = tiktoken.Encoding('w', pat_str=tiktoken._CL100K_PAT_STR, mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={'<|e|>': 256}, explicit_n_vocab=257);
-            assert enc.encode('hi<|e|>', allowed_special='all')[-1] == 256;
-            t = Tokenizer.from_str('{\"model\":{\"type\":\"WordPiece\",\"unk_token\":\"[UNK]\",\"vocab\":{\"[UNK]\":0,\"a\":1,\"##b\":2}},\"pre_tokenizer\":{\"type\":\"Whitespace\"}}');
-            assert t.encode('ab') == [1, 2]"
 
       - name: Upload wheel artifacts
         uses: actions/upload-artifact@v4.6.2

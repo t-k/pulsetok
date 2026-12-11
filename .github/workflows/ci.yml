@@ -171,5 +171,5 @@ jobs:
           printf '%s\n' 'transformers==5.17.0' > "$RUNNER_TEMP/hf-constraints.txt"
           set -- "$RUNNER_TEMP"/hf-wheel/pulsetok-*.whl
           python -m pip install -c "$RUNNER_TEMP/hf-constraints.txt" "$1[hf]"
-          python scripts/fetch-hf-test-models.py "$RUNNER_TEMP/hf-models"
-          HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PTOK_HF_TEST_MODELS="$RUNNER_TEMP/hf-models" python -m pytest -q test/python/test_hf_training.py
+          fixtures=$(python scripts/fetch-hf-test-models.py "$RUNNER_TEMP/hf-models")
+          HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PTOK_HF_TEST_MODELS="$fixtures" python -m pytest -q test/python/test_hf_training.py

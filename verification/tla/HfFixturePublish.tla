@@ -1,43 +1,41 @@
 ------------------------- MODULE HfFixturePublish -------------------------
 
-CONSTANT Writers
-VARIABLES initial, fixture, staged, published
+CONSTANTS Writers, Files
+VARIABLES initial, published, staged
 
-vars == <<initial, fixture, staged, published>>
+vars == <<initial, published, staged>>
 
 Init ==
-    /\ initial \in {"absent", "old"}
-    /\ fixture = initial
-    /\ staged = [w \in Writers |-> "idle"]
-    /\ published = FALSE
+    /\ initial \in {{}, Files}
+    /\ published = [previous |-> initial, current |-> {}]
+    /\ staged = [w \in Writers |-> {}]
 
-Write(w) ==
-    /\ staged[w] = "idle"
-    /\ staged' = [staged EXCEPT ![w] = "partial"]
-    /\ UNCHANGED <<initial, fixture, published>>
-
-Finish(w) ==
-    /\ staged[w] = "partial"
-    /\ staged' = [staged EXCEPT ![w] = "complete"]
-    /\ UNCHANGED <<initial, fixture, published>>
+Download(w, f) ==
+    /\ f \in Files \ staged[w]
+    /\ staged' = [staged EXCEPT ![w] = @ \cup {f}]
+    /\ UNCHANGED <<initial, published>>
 
 Discard(w) ==
-    /\ staged[w] # "idle"
-    /\ staged' = [staged EXCEPT ![w] = "idle"]
-    /\ UNCHANGED <<initial, fixture, published>>
+    /\ staged[w] # {}
+    /\ staged' = [staged EXCEPT ![w] = {}]
+    /\ UNCHANGED <<initial, published>>
 
-Publish(w) ==
-    /\ staged[w] = "complete"
-    /\ fixture' = staged[w]
-    /\ published' = TRUE
-    /\ staged' = [staged EXCEPT ![w] = "idle"]
+PublishOrReuse(w) ==
+    /\ staged[w] = Files
+    /\ published' = IF published.current = {}
+                       THEN [published EXCEPT !.current = staged[w]]
+                       ELSE published
+    /\ staged' = [staged EXCEPT ![w] = {}]
     /\ UNCHANGED initial
 
-Next == \E w \in Writers : Write(w) \/ Finish(w) \/ Discard(w) \/ Publish(w)
+Next ==
+    \E w \in Writers :
+        (\E f \in Files : Download(w, f)) \/ Discard(w) \/ PublishOrReuse(w)
 
 Spec == Init /\ [][Next]_vars
 
-OnlyCompleteFilesArePublished ==
-    fixture = (IF published THEN "complete" ELSE initial)
+OnlyCompleteBundlesArePublished ==
+    /\ published.previous = initial
+    /\ published.current \in {{}, Files}
 
 =============================================================================

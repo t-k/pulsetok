@@ -23,7 +23,9 @@ Linux CI runs `make fuzz-smoke` with libFuzzer, ASan and UBSan. It starts from B
 The offline tests in `test/python/test_hf_training.py` cover the Gemma 2 and Transformers loaders' PICT cases. They check character offsets, masks, pairs, and truncation against fixed expected results and exercise `DataCollatorWithPadding`.
 
 CI fetches the pinned tokenizer files listed below, then runs the tests offline and compares training outputs against `AutoTokenizer`.
-Each download is published by atomic replacement after it completes. `make verify-tla` checks `HfFixturePublish`, a model of two writers that may fail, retry, or publish the same fixture.
+The fetch script prints the path of a complete revision-specific bundle. It publishes the directory atomically and reuses a complete bundle on subsequent runs. `make verify-tla` checks `HfFixturePublish`, a model of two writers that may fail, retry, or publish the same bundle.
+
+The release build checks native tokenization on every wheel and runs a local Transformers smoke test with the `hf` extra on CPython 3.10–3.14 where the upstream binary dependencies are available. Windows ARM64 runs the Transformers check from CPython 3.12, since the older versions lack a NumPy or PyYAML wheel.
 
 | Directory | Hugging Face repository |
 | --- | --- |
@@ -34,8 +36,8 @@ Each download is published by atomic replacement after it completes. `make verif
 
 ```sh
 python -m pip install '.[hf]' pytest
-python scripts/fetch-hf-test-models.py build/hf-models
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PTOK_HF_TEST_MODELS=build/hf-models python -m pytest -q test/python/test_hf_training.py
+fixtures=$(python scripts/fetch-hf-test-models.py build/hf-models)
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PTOK_HF_TEST_MODELS="$fixtures" python -m pytest -q test/python/test_hf_training.py
 ```
 
 ## Mutation testing of the Python package

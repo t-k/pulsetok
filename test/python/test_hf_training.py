@@ -8,6 +8,7 @@ import random
 import runpy
 import sys
 from pathlib import Path
+from shutil import copytree
 from subprocess import CalledProcessError
 from typing import get_type_hints
 
@@ -24,6 +25,8 @@ with (ROOT / "verification/pict/gemma_space_split.tsv").open() as table:
     SPLIT_CASES = list(csv.DictReader(table, delimiter="\t"))
 with (ROOT / "verification/pict/hf_training_loader.tsv").open() as table:
     TRAINING_LOADER_CASES = list(csv.DictReader(table, delimiter="\t"))
+with (ROOT / "verification/pict/hf_fixture_bundle.tsv").open() as table:
+    FIXTURE_BUNDLE_CASES = list(csv.DictReader(table, delimiter="\t"))
 
 
 class LocalPath:
@@ -168,15 +171,17 @@ def test_hf_from_file_accepts_path_protocol(tokenizer_file, path_type):
     assert hf.from_file(path_type(tokenizer_file)).encode("é").ids == [2, 1, 3, 3]
 
 
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("success", [False, True])
-def test_fixture_download_publishes_only_complete_files(tmp_path, monkeypatch, existing, success):
+@pytest.mark.parametrize("case", FIXTURE_BUNDLE_CASES, ids=lambda row: "-".join(row.values()))
+def test_fixture_download_publishes_only_complete_bundles(tmp_path, monkeypatch, capsys, case):
     script = ROOT / "scripts/fetch-hf-test-models.py"
-    download = runpy.run_path(str(script))["download"]
-    fixture = tmp_path / "tokenizer.json"
-    original = b"original" if existing else None
-    if original is not None:
-        fixture.write_bytes(original)
+    main = runpy.run_path(str(script))["main"]
+    original = tmp_path / "t5" / "tokenizer.json"
+    if case["existing"] == "previous":
+        original.parent.mkdir()
+        original.write_bytes(b"previous revision")
+
+    calls = []
+    fail_on = {"early_failure": 1, "late_failure": 13}.get(case["result"])
 
     def curl(command, *, check):
         assert check
@@ -184,20 +189,89 @@ def test_fixture_download_publishes_only_complete_files(tmp_path, monkeypatch, e
             "curl", "--fail", "--silent", "--show-error", "--location", "--retry", "2", "--max-time", "60",
         ]
         target = Path(command[command.index("--output") + 1])
-        target.write_bytes(b"complete" if success else b"partial")
-        assert (fixture.read_bytes() if fixture.exists() else None) == original
-        if not success:
+        calls.append(command[-1])
+        if len(calls) == fail_on:
+            target.write_bytes(b"partial")
             raise CalledProcessError(18, command)
+        target.write_text(command[-1], encoding="utf-8")
 
-    monkeypatch.setitem(download.__globals__, "run", curl)
-    if success:
-        download("https://example.invalid/tokenizer.json", fixture)
-        assert fixture.read_bytes() == b"complete"
-    else:
+    monkeypatch.setitem(main.__globals__, "run", curl)
+    monkeypatch.setattr(sys, "argv", [str(script), str(tmp_path)])
+    if case["existing"] == "current":
+        main()
+        initial_bundle = Path(capsys.readouterr().out.strip())
+        calls.clear()
+
+    if case["peer"] == "publish":
+        rename = Path.rename
+
+        def peer_rename(source, destination):
+            copytree(source, destination)
+            (destination / "from-peer").touch()
+            return rename(source, destination)
+
+        monkeypatch.setattr(Path, "rename", peer_rename)
+
+    before = set(tmp_path.iterdir())
+    if fail_on:
         with pytest.raises(CalledProcessError):
-            download("https://example.invalid/tokenizer.json", fixture)
-        assert (fixture.read_bytes() if fixture.exists() else None) == original
-    assert list(tmp_path.iterdir()) == ([fixture] if existing or success else [])
+            main()
+        assert len(calls) == fail_on
+        assert set(tmp_path.iterdir()) == before
+        assert not capsys.readouterr().out
+    else:
+        main()
+        bundle = Path(capsys.readouterr().out.strip())
+        assert bundle.parent == tmp_path
+        assert set(tmp_path.iterdir()) == before | {bundle}
+        assert len(list(bundle.glob("*/*.json"))) == 13
+        assert (bundle / "from-peer").exists() == (case["peer"] == "publish")
+        if case["existing"] == "current":
+            assert bundle == initial_bundle
+            assert not calls
+        else:
+            assert len(calls) == 13
+
+    if case["existing"] == "previous":
+        assert original.read_bytes() == b"previous revision"
+
+
+def test_fixture_bundle_reuses_only_the_pinned_revision(tmp_path, monkeypatch):
+    fetch = runpy.run_path(str(ROOT / "scripts/fetch-hf-test-models.py"))["fetch"]
+    directory = tmp_path / "nested" / "fixtures"
+
+    def download(url, path):
+        path.write_text(url, encoding="utf-8")
+
+    monkeypatch.setitem(fetch.__globals__, "download", download)
+    monkeypatch.setitem(fetch.__globals__, "MODELS", {"t5": ("google-t5/t5-small", "old")})
+    old = fetch(directory)
+    monkeypatch.setitem(fetch.__globals__, "MODELS", {"t5": ("google-t5/t5-small", "new")})
+    new = fetch(directory)
+    assert new != old
+    assert (old / "t5/tokenizer.json").read_text().endswith("/old/tokenizer.json")
+    assert (new / "t5/tokenizer.json").read_text().endswith("/new/tokenizer.json")
+
+    (new / "t5/tokenizer_config.json").unlink()
+    with pytest.raises(FileExistsError, match="Incomplete tokenizer fixture bundle"):
+        fetch(directory)
+    assert (old / "t5/tokenizer_config.json").is_file()
+
+
+def test_fixture_bundle_failed_publish_leaves_no_partial_bundle(tmp_path, monkeypatch):
+    fetch = runpy.run_path(str(ROOT / "scripts/fetch-hf-test-models.py"))["fetch"]
+
+    def download(url, path):
+        path.write_text(url, encoding="utf-8")
+
+    def rename(source, destination):
+        raise PermissionError("cannot publish the fixture bundle")
+
+    monkeypatch.setitem(fetch.__globals__, "download", download)
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(PermissionError, match="cannot publish"):
+        fetch(tmp_path)
+    assert not list(tmp_path.iterdir())
 
 
 def test_hf_missing_dependency(monkeypatch):

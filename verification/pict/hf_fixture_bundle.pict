@@ -1,0 +1,6 @@
+# Existing snapshots, download failures, and concurrent fixture publication.
+existing: empty, previous, current
+result: success, early_failure, late_failure
+peer: none, publish
+IF [existing] = "current" THEN [result] = "success" AND [peer] = "none";
+IF [peer] = "publish" THEN [result] = "success";

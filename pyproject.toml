@@ -49,3 +49,11 @@ include = ["pulsetok*"]
 
 [tool.setuptools.package-data]
 pulsetok = ["py.typed"]
+
+[tool.cibuildwheel]
+test-command = 'python "{project}/test/wheel_smoke.py"'
+
+[[tool.cibuildwheel.overrides]]
+select = "cp31[0-4]-manylinux_* cp31[0-4]-musllinux_* cp31[0-4]-macosx_* cp31[0-4]-win_amd64 cp31[2-4]-win_arm64"
+test-extras = ["hf"]
+test-command = 'python "{project}/test/wheel_smoke.py" --hf'

@@ -4,7 +4,7 @@
 
 - **Drop-in for `tiktoken`**: `import pulsetok as tiktoken` supports all seven OpenAI encodings and the `tiktoken` API.
 - **Hugging Face `tokenizer.json`**: BPE, WordPiece, and Unigram models, including the published tokenizers of Llama 3, Qwen, DeepSeek-R1, Mistral, and the BERT family.
-- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 63,089 differential checks.
+- **Same token IDs**: every change is checked against `tiktoken` 0.14.0 and Hugging Face `tokenizers` 0.23.3 with 63,090 differential checks.
 - **Fast**: on GitHub-hosted macOS arm64 and Linux x86-64 runners, English, Japanese, and source code encode faster than with every other engine measured, as whole documents and as short texts, with the OpenAI encodings and with BERT WordPiece, at 1.1 to 3.5 times the fastest of them. See [Performance](#performance).
 - **Small and portable**: one native library of about 350 to 410 KiB for macOS, Linux (`glibc` and `musl`), and Windows. The C library is also available as a two-file amalgamation.
 - **Formally verified core**: the encoding and decoding kernels are proved with F\*, Pulse, CBMC, and Z3. See [Verification](#verification).
@@ -35,7 +35,7 @@ batch_ids = enc.encode_batch(["doc 1", "doc 2"], num_threads=8)
 counts = enc.count_batch(["doc 1", "doc 2"], num_threads=8)
 ```
 
-On first use, pulsetok verifies the SHA-256 of each downloaded vocabulary before caching it. Set `TIKTOKEN_CACHE_DIR` to share the raw files with `tiktoken`. It takes precedence over `DATA_GYM_CACHE_DIR`. An empty value disables raw file caching. Compiled images use a separate cache controlled by `PULSETOK_CACHE_DIR`.
+On first use, pulsetok verifies the SHA-256 of each downloaded vocabulary before caching it. Set `TIKTOKEN_CACHE_DIR` to share the raw files with `tiktoken`. It takes precedence over `DATA_GYM_CACHE_DIR`. An empty value disables raw file caching and causes a fresh download on first use in each process, even if a compiled image exists. Compiled images use a separate cache controlled by `PULSETOK_CACHE_DIR`.
 
 Each encoder caches the tokens of the pieces it has encoded, in 4 MiB by default. `enc.set_cache_bytes(64 << 20)` sets the size and `enc.set_cache_bytes(0)` turns the cache off. `get_encoding` and `encoding_for_model` return a shared `Encoding`, so a size set on it applies to all its users.
 

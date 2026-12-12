@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(pulsetok VERSION 0.4.1 LANGUAGES C)
+project(pulsetok VERSION 0.5.0 LANGUAGES C)
 
 if(MSVC)
   add_compile_options(/utf-8 /volatile:iso)

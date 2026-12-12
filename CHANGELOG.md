@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Added
 
-- Load Gemma 2 with the C11 tokenizer and honor saved padding and truncation in Python, including attention masks and overlapping windows from `as_hf()`.
+- Load Gemma 2 with the C11 tokenizer. Use `as_hf()` to access attention masks and overlapping truncation windows.
 - Install `pulsetok[hf]` to load fast Transformers tokenizers with their model settings, character offsets, padded attention masks, and sentence pairs. This includes the published T5, XLM-RoBERTa, Gemma 2, and RoBERTa tokenizers.
+
+### Changed
+
+- Python `Tokenizer` now applies the padding and truncation saved in `tokenizer.json` to single sequences and batches. Token counts and output lengths can change. Load the JSON to retain these settings when using the compiled vocabulary cache.
+- The native loader rejects BPE and WordPiece models whose declared unknown token is missing from the model vocabulary.
 
 ### Fixed
 

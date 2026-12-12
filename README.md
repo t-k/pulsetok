@@ -35,7 +35,7 @@ batch_ids = enc.encode_batch(["doc 1", "doc 2"], num_threads=8)
 counts = enc.count_batch(["doc 1", "doc 2"], num_threads=8)
 ```
 
-The first use of an encoding downloads its `.tiktoken` file, checks its SHA-256, and caches it. `TIKTOKEN_CACHE_DIR` and `DATA_GYM_CACHE_DIR` work as they do in `tiktoken`.
+On first use, pulsetok verifies the SHA-256 of each downloaded vocabulary before caching it. Set `TIKTOKEN_CACHE_DIR` to share the raw files with `tiktoken`. It takes precedence over `DATA_GYM_CACHE_DIR`. An empty value disables raw file caching. Compiled images use a separate cache controlled by `PULSETOK_CACHE_DIR`.
 
 Each encoder caches the tokens of the pieces it has encoded, in 4 MiB by default. `enc.set_cache_bytes(64 << 20)` sets the size and `enc.set_cache_bytes(0)` turns the cache off. `get_encoding` and `encoding_for_model` return a shared `Encoding`, so a size set on it applies to all its users.
 
@@ -124,7 +124,8 @@ Other differences from Hugging Face `tokenizers`:
 
 - Added tokens with `single_word`, `lstrip`, or `rstrip` are refused.
 - A file is refused when an added token's `id` differs from the ID `tokenizers` assigns it, which is the token's vocabulary ID or the next ID after the vocabulary, or when `ByteLevel` appears only in the pre-tokenizer or only in the decoder. `tokenizers` gives such files other IDs or text than they state.
-- `truncation` and `padding` settings in `tokenizer.json` are not applied by the C11 backend. `as_hf()` reports an all-ones attention mask for its unpadded encodings. Character offsets and type IDs are available through `pulsetok.hf`.
+- Python `Tokenizer.encode`, `encode_batch`, `count`, and `count_batch` honor saved truncation and padding for single sequences. The `as_hf()` adapter also exposes `attention_mask` and `overflowing` windows with the configured stride. Use `pulsetok.hf` for character offsets and type IDs.
+- Load the original JSON to retain these settings. Standalone `.ptok` files and the C API contain the underlying tokenizer only. The Python loader also supports arbitrary standalone `Prepend` strings without added tokens. More complex pipelines require the native `▁` prefix.
 - Sentence pairs (`encode(a, b)`) are not supported. `as_hf()` raises `NotImplementedError` for them.
 - `decode_with_offsets` on `as_tiktoken()` raises `NotImplementedError`, because a Hugging Face decoder can change the text (WordPiece joins words with spaces and removes `##`).
 - Use `tiktoken.get_encoding("gpt2")` for GPT-2 token IDs.

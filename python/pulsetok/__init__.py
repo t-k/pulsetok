@@ -1476,9 +1476,10 @@ def get_encoding(encoding_name: str) -> Encoding:
 
     # An existing compiled image must not prevent populating an explicitly
     # requested portable raw vocabulary cache.
-    if core is None or "TIKTOKEN_CACHE_DIR" in os.environ or "DATA_GYM_CACHE_DIR" in os.environ:
-        raw_bytes = _find_or_fetch_tiktoken_bytes(url, expected_sha256, cache_dir)
+    if core is not None and ("TIKTOKEN_CACHE_DIR" in os.environ or "DATA_GYM_CACHE_DIR" in os.environ):
+        _find_or_fetch_tiktoken_bytes(url, expected_sha256, cache_dir)
     if core is None:
+        raw_bytes = _find_or_fetch_tiktoken_bytes(url, expected_sha256, cache_dir)
         core = _cext.Encoder.from_tiktoken_mem(encoding_name, raw_bytes)
         try:
             _atomic_save_ptok(core, ptok_cache_path)
@@ -1759,7 +1760,7 @@ class HFTokenizerAdapter:
     ) -> HFEncoding:
         _check_hf_input(sequence, pair, is_pretokenized)
         ids = self._tok._enc.encode(
-            sequence, allowed_special="all", disallowed_special=()
+            self._tok._prepare(sequence), allowed_special="all", disallowed_special=()
         )
         return self._tok._format_hf([ids], add_special_tokens)[0]
 
@@ -1772,7 +1773,9 @@ class HFTokenizerAdapter:
         texts = list(input)
         for item in texts:
             _check_hf_input(item, None, is_pretokenized)
-        batch_ids = self._tok._enc.encode_batch(texts, allowed_special="all", disallowed_special=())
+        batch_ids = self._tok._enc.encode_batch(
+            self._tok._prepare_batch(texts), allowed_special="all", disallowed_special=()
+        )
         return self._tok._format_hf(batch_ids, add_special_tokens)
 
     # The defaults follow `tokenizers.Tokenizer` (0.23.3), which skips special tokens unless asked not to.
@@ -1798,6 +1801,16 @@ class Tokenizer:
     """Fast C11 HuggingFace `tokenizer.json` loader (supporting BPE, Unigram, and WordPiece)."""
 
     _layout: _Layout | None = None
+
+    def _prepare(self, text: str) -> str:
+        if self._layout is not None and self._layout.prefix and text:
+            return self._layout.prefix + text
+        return text
+
+    def _prepare_batch(self, texts: Sequence[str]) -> Sequence[str]:
+        if self._layout is not None and self._layout.prefix:
+            return [self._prepare(text) for text in texts]
+        return texts
 
     def _finish(self, rows: list[list[int]], special: bool, owners: list[int] | None = None) -> list[int]:
         """Keep the main rows first so only they determine BatchLongest padding."""
@@ -1892,7 +1905,7 @@ class Tokenizer:
             return cls(_cext.Encoder(str(p), True, False), name=p.stem)
 
         raw = p.read_bytes()
-        layout = _Layout.read(raw)
+        source, layout = _Layout.read(raw.decode("utf-8"))
         if cache_ptok:
             digest = hashlib.sha256(raw).hexdigest()[:32]
             cache_dir = _get_cache_dir()
@@ -1902,7 +1915,7 @@ class Tokenizer:
                     return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem, layout=layout)
             except (OSError, ValueError):
                 pass
-            core = _cext.Encoder.from_hf_json_str(raw.decode("utf-8"))
+            core = _cext.Encoder.from_hf_json_str(source)
             try:
                 _atomic_save_ptok(core, ptok_path)
                 if _is_trusted_cache_file(ptok_path):
@@ -1911,11 +1924,12 @@ class Tokenizer:
                 pass
             return cls(core, name=p.stem, layout=layout)
 
-        return cls(_cext.Encoder.from_hf_json_str(raw.decode("utf-8")), name=p.stem, layout=layout)
+        return cls(_cext.Encoder.from_hf_json_str(source), name=p.stem, layout=layout)
 
     @classmethod
     def from_str(cls, json_str: str) -> "Tokenizer":
-        return cls(_cext.Encoder.from_hf_json_str(json_str), layout=_Layout.read(json_str))
+        source, layout = _Layout.read(json_str)
+        return cls(_cext.Encoder.from_hf_json_str(source), layout=layout)
 
     @classmethod
     def from_buffer(cls, buffer: bytes | bytearray | memoryview) -> "Tokenizer":
@@ -2118,7 +2132,7 @@ class Tokenizer:
             raise ValueError(
                 "Unsupported HuggingFace post_processor for add_special_tokens=True"
             )
-        ids = self._enc.encode(text, allowed_special=allowed_special, disallowed_special=())
+        ids = self._enc.encode(self._prepare(text), allowed_special=allowed_special, disallowed_special=())
         if self._layout is not None:
             rows = [ids]
             self._finish(rows, add_special_tokens)
@@ -2128,7 +2142,7 @@ class Tokenizer:
         return ids
 
     def encode_ordinary(self, text: str) -> list[int]:
-        return self._enc.encode_ordinary(text)
+        return self._enc.encode_ordinary(self._prepare(text))
 
     def encode_batch(
         self,
@@ -2143,7 +2157,7 @@ class Tokenizer:
                 "Unsupported HuggingFace post_processor for add_special_tokens=True"
             )
         batch = self._enc.encode_batch(
-            texts, num_threads=num_threads, allowed_special=allowed_special, disallowed_special=()
+            self._prepare_batch(texts), num_threads=num_threads, allowed_special=allowed_special, disallowed_special=()
         )
         if self._layout is not None:
             self._finish(batch, add_special_tokens)

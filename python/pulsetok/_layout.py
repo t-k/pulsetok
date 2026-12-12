@@ -22,6 +22,7 @@ def _left(settings: dict[str, Any]) -> bool:
 
 @dataclass(frozen=True)
 class Layout:
+    prefix: str
     limit: int | None
     stride: int
     truncate_left: bool
@@ -33,14 +34,24 @@ class Layout:
     pad_token: str
 
     @classmethod
-    def read(cls, source: str | bytes) -> Layout | None:
+    def read(cls, source: str) -> tuple[str, Layout | None]:
         spec = json.loads(source)
         if not isinstance(spec, dict):
             raise ValueError("Expected a tokenizer JSON object")
+        # A standalone Prepend runs once on each nonempty input. Added tokens
+        # can split it into segments, so leave those pipelines to the C loader.
+        prefix = ""
+        normalizer = spec.get("normalizer")
+        if (isinstance(normalizer, dict) and normalizer.get("type") == "Prepend"
+                and not spec.get("added_tokens") and isinstance(normalizer.get("prepend"), str)
+                and normalizer["prepend"] != "▁"):
+            prefix = normalizer["prepend"]
+            spec["normalizer"] = None
+            source = json.dumps(spec, ensure_ascii=False)
         pad = spec.get("padding")
         trunc = spec.get("truncation")
-        if pad is None and trunc is None:
-            return None
+        if pad is None and trunc is None and not prefix:
+            return source, None
         if (pad is not None and not isinstance(pad, dict)) or (trunc is not None and not isinstance(trunc, dict)):
             raise ValueError("Invalid padding or truncation settings")
         limit = None
@@ -64,7 +75,8 @@ class Layout:
         token = pad.get("pad_token", "[PAD]")
         if not isinstance(token, str):
             raise ValueError("Invalid padding token")
-        return cls(
+        return source, cls(
+            prefix=prefix,
             limit=limit, stride=stride, truncate_left=_left(trunc or {}), only_second=strategy == "OnlySecond",
             pad_length=length, pad_left=_left(pad), multiple=1 if multiple is None else _unsigned(multiple) or 1,
             pad_id=_unsigned(pad.get("pad_id", 0)), pad_token=token,

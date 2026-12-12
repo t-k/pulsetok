@@ -736,3 +736,25 @@ def test_layout_stride_boundary():
     spec["truncation"]["stride"] = 2
     with pytest.raises(ValueError, match="stride"):
         Tokenizer.from_str(json.dumps(spec)).as_hf().encode("ababa")
+
+
+@pytest.mark.parametrize("prefix", ["X", "Xa", "▁"])
+def test_prepend_layout_uses_only_prepend(prefix, tmp_path, monkeypatch):
+    monkeypatch.setenv("PULSETOK_CACHE_DIR", str(tmp_path / "cache"))
+    spec = {
+        "normalizer": {"type": "Prepend", "prepend": prefix, "content": "▁", "replacement": "▁"},
+        "model": {"type": "BPE", "vocab": {"a": 0, "X": 1, "▁": 2, "b": 3, "Xa": 4}, "merges": [["X", "a"]]},
+    }
+    source = json.dumps(spec)
+    ref = ReferenceTokenizer.from_str(source)
+    path = tmp_path / "tokenizer.json"
+    path.write_text(source)
+    texts = ["", "ab", "a", "Xb"]
+    expected = [e.ids for e in ref.encode_batch(texts)]
+    for tok in (Tokenizer.from_str(source), Tokenizer.from_file(path), Tokenizer.from_file(path)):
+        assert tok.encode_batch(texts) == expected
+        assert [tok.encode(text) for text in texts] == expected
+        assert [tok.encode_ordinary(text) for text in texts] == expected
+        assert [e.ids for e in tok.as_hf().encode_batch(texts)] == expected
+        assert [tok.as_hf().encode(text).ids for text in texts] == expected
+        assert tok.count_batch(texts) == list(map(len, expected))

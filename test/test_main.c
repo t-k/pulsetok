@@ -1048,6 +1048,37 @@ static void test_bpe_small_vs_heap_and_specials(void) {
     }
   }
 
+#ifndef PTOK_CBMC
+  /* Bytes after a short piece must not enter the key, even for unaligned inputs. */
+  for (size_t len = 3U; len <= 7U; len++) {
+    for (size_t offset = 0U; offset < 8U; offset++) {
+      for (size_t available = len; available <= 10U; available++) {
+        uint8_t *allocation = malloc(offset + available);
+        assert(allocation != NULL);
+        uint8_t *piece = allocation + offset;
+        memset(piece, 'a', len);
+        memset(piece + len, '!', available - len);
+        uint32_t expected[10];
+        size_t expected_len = 0U;
+        assert(ptok_encode_ordinary(v, piece, available, expected, 10U, &expected_len) == PTOK_OK);
+        for (size_t pass = 0U; pass < 3U; pass++) {
+          if (pass != 1U) ptok_encoder_clear_cache(enc);
+          assert(ptok_encode_ordinary_reuse(enc, piece, available, toks, 10U, &n_toks) == PTOK_OK);
+          assert(n_toks == expected_len && memcmp(toks, expected, n_toks * sizeof(uint32_t)) == 0);
+          if (enc->short_cache != NULL) {
+            uint64_t key = 0U;
+            memcpy(&key, piece, len);
+            ((uint8_t *)&key)[7] = (uint8_t)len;
+            uint64_t index = (key * 0x9E3779B97F4A7C15ULL) >> 52U;
+            assert(enc->short_cache[index].gen == enc->cache_gen && enc->short_cache[index].key == key);
+          }
+        }
+        free(allocation);
+      }
+    }
+  }
+#endif
+
   /* Populate a slot at `cache_gen == 1U`, then force `0xFFFFFFFFU -> 1U` wraparound and confirm
      the old `gen == 1U` slot was wiped rather than colliding! */
   ptok_encoder_t *wenc = NULL;

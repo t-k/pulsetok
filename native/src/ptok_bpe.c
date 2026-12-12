@@ -3349,7 +3349,16 @@ static void expand_metaspace_bytes(
 
 #ifndef PTOK_CBMC
 /* Only 3–7 bytes reach this path. The top byte in the key tags the length. */
-static inline uint64_t short_piece_key(const uint8_t *piece, size_t length) {
+static inline uint64_t short_piece_key(const uint8_t *piece, size_t length, size_t available) {
+#if defined(_WIN32) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+  if (available >= 8U) {
+    uint64_t word;
+    memcpy(&word, piece, sizeof(word));
+    return (word & (UINT64_MAX >> (8U * (8U - length)))) | ((uint64_t)length << 56U);
+  }
+#else
+  (void)available;
+#endif
   uint64_t key = 0U;
   uint8_t *bytes = (uint8_t *)&key;
   if (length == 3U) {
@@ -3370,17 +3379,19 @@ static inline uint64_t short_piece_key(const uint8_t *piece, size_t length) {
 
 static inline ptok_status_t encode_short_piece(
   const ptok_vocab_t *vocab, ptok_encoder_t *enc, const uint8_t *piece,
-  size_t length, uint32_t *out_tokens, size_t out_cap, size_t *io_pos
+  size_t length, size_t available, uint32_t *out_tokens, size_t out_cap, size_t *io_pos
 ) {
-  uint64_t key = short_piece_key(piece, length);
+  uint64_t key = short_piece_key(piece, length, available);
   uint64_t hash = key * 0x9E3779B97F4A7C15ULL;
   size_t index = (size_t)(hash >> 52U);
   ptok_short_piece_slot_t *slot = &enc->short_cache[index];
   size_t start = *io_pos;
   if (slot->gen == enc->cache_gen && slot->key == key) {
     size_t count = slot->count;
-    for (size_t i = 0U; i < count; i++) {
-      out_tokens[start + i] = slot->tokens[i];
+    if (count == 1U) {
+      out_tokens[start] = slot->tokens[0];
+    } else {
+      memcpy(out_tokens + start, slot->tokens, count * sizeof(uint32_t));
     }
     *io_pos = start + count;
     return PTOK_OK;
@@ -3428,7 +3439,7 @@ static ptok_status_t encode_pretok_bytes(
       }
     } else {
       ptok_status_t st = length <= 7U && length >= 3U && enc != NULL && enc->short_cache != NULL
-        ? encode_short_piece(vocab, enc, piece, length, out_tokens, out_cap, &wp)
+        ? encode_short_piece(vocab, enc, piece, length, text_len - pos, out_tokens, out_cap, &wp)
         : encode_piece_into(vocab, enc, piece, length, out_tokens, out_cap, &wp);
       if (st != PTOK_OK) {
         *io_pos = wp;

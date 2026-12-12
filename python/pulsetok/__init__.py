@@ -904,20 +904,18 @@ def _get_cache_dir() -> pathlib.Path:
 
 def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pathlib.Path) -> bytes:
     url_sha1 = hashlib.sha1(url.encode("utf-8")).hexdigest()
-    blobs_dir = cache_dir / "tiktoken_blobs"
-    blobs_dir_ok = _verify_private_cache_dir(blobs_dir, strict_private=False)
-    search_dirs: list[pathlib.Path] = []
-    for env_key in ("TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR"):
-        val = os.environ.get(env_key)
-        if val:
-            search_dirs.append(pathlib.Path(val))
-    if blobs_dir_ok:
-        search_dirs.append(blobs_dir)
-    search_dirs.append(pathlib.Path(tempfile.gettempdir()) / "data-gym-cache")
-    # Also check repo `build/vocab` when running offline inside isolated verification sandboxes
-    repo_vocab = pathlib.Path(__file__).resolve().parents[2] / "build" / "vocab"
-    if repo_vocab.is_dir():
-        search_dirs.append(repo_vocab)
+    configured = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get("DATA_GYM_CACHE_DIR"))
+    if configured is not None:
+        # An explicitly empty setting disables the raw vocabulary cache.
+        destination = pathlib.Path(configured) if configured else None
+        search_dirs = [destination] if destination is not None else []
+    else:
+        blobs_dir = cache_dir / "tiktoken_blobs"
+        destination = blobs_dir if _verify_private_cache_dir(blobs_dir) else None
+        search_dirs = [destination] if destination is not None else []
+        search_dirs.append(pathlib.Path(tempfile.gettempdir()) / "data-gym-cache")
+        # Offline verification sandboxes also provide the original vocabulary files.
+        search_dirs.append(pathlib.Path(__file__).resolve().parents[2] / "build" / "vocab")
 
     for d in search_dirs:
         cand = d / url_sha1
@@ -938,11 +936,12 @@ def _find_or_fetch_tiktoken_bytes(url: str, expected_sha256: str, cache_dir: pat
             f"SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual_sha256}"
         )
 
-    if blobs_dir_ok:
+    if destination is not None:
         try:
-            _atomic_write_bytes(blobs_dir / url_sha1, data)
+            _atomic_write_bytes(destination / url_sha1, data)
         except OSError:
-            pass
+            if configured is not None:
+                raise
     return data
 
 
@@ -1932,7 +1931,7 @@ class Tokenizer:
                 if hashlib.sha256(bpath.read_bytes()).hexdigest() != bsha:
                     return (None, "")
                 return (bpath, etag_val)
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 return (None, "")
 
         def _find_local_hf_hub_snapshot() -> pathlib.Path | None:

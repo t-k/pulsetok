@@ -758,3 +758,57 @@ def test_prepend_layout_uses_only_prepend(prefix, tmp_path, monkeypatch):
         assert [e.ids for e in tok.as_hf().encode_batch(texts)] == expected
         assert [tok.as_hf().encode(text).ids for text in texts] == expected
         assert tok.count_batch(texts) == list(map(len, expected))
+
+
+def test_layout_prepend_boundaries():
+    spec = json.loads(layout_model().to_str())
+    spec["normalizer"] = {"type": "Lowercase", "prepend": "b"}
+    assert Tokenizer.from_str(json.dumps(spec)).encode("A") == [0]
+    spec["normalizer"] = {"type": "Prepend", "prepend": 1}
+    with pytest.raises(ValueError):
+        Tokenizer.from_str(json.dumps(spec))
+    spec["normalizer"] = {"type": "Prepend", "prepend": "b"}
+    spec["added_tokens"] = [{
+        "id": 4, "content": "CLS", "special": True, "normalized": False,
+        "single_word": False, "lstrip": False, "rstrip": False,
+    }]
+    with pytest.raises(ValueError):
+        Tokenizer.from_str(json.dumps(spec))
+
+
+def test_layout_defaults():
+    spec = json.loads(layout_model().to_str())
+    spec["truncation"] = {"max_length": 2}
+    spec["padding"] = {"strategy": {"Fixed": 3}, "pad_to_multiple_of": 0}
+    native = Tokenizer.from_str(json.dumps(spec)).as_hf()
+    encoded = native.encode("abbaa", add_special_tokens=False)
+    assert encoded.ids == [0, 1, 0]
+    assert encoded.tokens == ["a", "b", "[PAD]"]
+    assert [e.ids for e in encoded.overflowing] == [[1, 0, 0], [0, 0, 0]]
+    spec["truncation"] = False
+    with pytest.raises(ValueError, match="truncation"):
+        Tokenizer.from_str(json.dumps(spec))
+    with pytest.raises(ValueError, match="object"):
+        Tokenizer.from_str("[]")
+
+
+def test_layout_unsupported_post_processor(monkeypatch):
+    tok = Tokenizer.from_str(layout_model().to_str())
+    monkeypatch.setattr(tok, "_post_unsupported", True)
+    with pytest.raises(ValueError, match="post_processor"):
+        tok.as_hf().encode_batch([])
+    assert tok.as_hf().encode("a", add_special_tokens=False).ids == [0]
+
+
+def test_cache_destination_default(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import pulsetok as pt
+
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
+    monkeypatch.setattr(pt.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(b"data"))
+    url = "https://example.invalid/default"
+    entry = tmp_path / "tiktoken_blobs" / hashlib.sha1(url.encode()).hexdigest()
+    assert pt._find_or_fetch_tiktoken_bytes(url, hashlib.sha256(b"data").hexdigest(), tmp_path) == b"data"
+    assert entry.read_bytes() == b"data"

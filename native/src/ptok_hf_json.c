@@ -701,7 +701,7 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
   size_t sfx_off = 0U, sfx_len = 0U;
   bool sfx_set = false;
   bool replacement_set = false;
-  bool prepend_field_set = false;
+  bool has_meta_prepend = false;
   bool content_field_set = false;
   bool pattern_set = false;
   bool has_meta_replacement = false;
@@ -857,7 +857,6 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
                key_eq(key, klen, "content")) {
       bool is_content = key_eq(key, klen, "content");
       if (key_eq(key, klen, "replacement")) replacement_set = true;
-      if (key_eq(key, klen, "prepend")) prepend_field_set = true;
       if (is_content) content_field_set = true;
       json_skip_ws(c);
       if (c->pos < c->len && c->buf[c->pos] == '"') {
@@ -867,9 +866,9 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
           return false;
         }
         const uint8_t *rp = arena_slice_ptr(&str_arena, off);
-        if (slen == 3U && rp[0] == 0xE2U && rp[1] == 0x96U && rp[2] == 0x81U) {
-          has_meta_replacement = true;
-        }
+        bool is_meta = slice_eq_cstr(rp, slen, "\xE2\x96\x81");
+        if (key_eq(key, klen, "prepend")) has_meta_prepend = is_meta;
+        if (key_eq(key, klen, "replacement")) has_meta_replacement = is_meta;
         if (is_content) {
           content_off = off;
           content_len = slen;
@@ -986,7 +985,7 @@ static bool inspect_pipeline_node(json_cursor_t *c, hf_parse_state_t *st, int se
       if (ok && strip_right_val && !push_norm_step(st, PTOK_NORM_OP_STRIP_RIGHT)) ok = false;
       node_ok = ok;
     } else if (key_eq(node_type, node_type_len, "Prepend") &&
-               prepend_field_set && has_meta_replacement) {
+               has_meta_prepend) {
       node_ok = push_norm_step(st, PTOK_NORM_OP_PREPEND_META);
     } else if (key_eq(node_type, node_type_len, "Replace") &&
                pattern_set && content_field_set) {
@@ -2703,6 +2702,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
 
   size_t temp_mask = temp_cap - 1U;
   size_t n_mergeables = 0U;
+  /* BPE resolves its unknown token in the model vocabulary, before added tokens. */
+  if (st.model_kind == PTOK_MODEL_BPE_PAIRS) st.model_has_unk_id = false;
   uint32_t resolved_unk_id = st.model_has_unk_id ? st.model_unk_id : PTOK_RANK_NONE;
   double min_unigram_score = 0.0;
   bool have_min_score = false;
@@ -2831,7 +2832,7 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
   }
 
   /* Also check `added_tokens` (`special == true` or `false`) if `unk_token` was only defined there */
-  if (resolved_unk_id == PTOK_RANK_NONE && st.has_unk_tok_str) {
+  if (st.model_kind != PTOK_MODEL_BPE_PAIRS && resolved_unk_id == PTOK_RANK_NONE && st.has_unk_tok_str) {
     for (size_t a = 0U; a < n_added; a++) {
       if ((size_t)added[a].len == st.unk_tok_str_len &&
           memcmp(raw_str_arena.data + added[a].off,
@@ -2842,7 +2843,8 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     }
   }
 
-  if (st.model_kind == PTOK_MODEL_WORDPIECE && resolved_unk_id == PTOK_RANK_NONE) {
+  if (resolved_unk_id == PTOK_RANK_NONE &&
+      (st.model_kind == PTOK_MODEL_WORDPIECE || (st.model_kind == PTOK_MODEL_BPE_PAIRS && st.has_unk_tok_str))) {
     free(temp_idx);
     free(blob_arena.data);
     free(raw_str_arena.data);

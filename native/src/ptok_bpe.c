@@ -4259,7 +4259,7 @@ static inline ptok_bert_chunk_slot_t *bert_chunk_set(ptok_encoder_t *enc, const 
   return &enc->bert_chunk_cache[((size_t)h & (PTOK_BERT_CHUNK_CACHE_CAP / 2U - 1U)) * 2U];
 }
 
-/* The slot of `set` that holds the chunk, or NULL. Both slots are compared without branching. */
+/* The slot of `set` that holds the chunk, or NULL. Most hits are in the newest slot. */
 static inline const ptok_bert_chunk_slot_t *bert_chunk_find(
   const ptok_bert_chunk_slot_t *set,
   const uint64_t key[2],
@@ -4268,10 +4268,10 @@ static inline const ptok_bert_chunk_slot_t *bert_chunk_find(
 ) {
   unsigned hit0 = (unsigned)(set[0].key[0] == key[0]) & (unsigned)(set[0].key[1] == key[1]) &
                   (unsigned)(set[0].gen == gen) & (unsigned)((size_t)set[0].key_len == chunk_len);
+  if (hit0 != 0U) return set;
   unsigned hit1 = (unsigned)(set[1].key[0] == key[0]) & (unsigned)(set[1].key[1] == key[1]) &
                   (unsigned)(set[1].gen == gen) & (unsigned)((size_t)set[1].key_len == chunk_len);
-  const ptok_bert_chunk_slot_t *cand = &set[hit0 ^ 1U];
-  return (hit0 | hit1) != 0U ? cand : NULL;
+  return hit1 != 0U ? set + 1 : NULL;
 }
 
 /* Encode a chunk that has no tokens in the small tier, and remember the result. `set` is the

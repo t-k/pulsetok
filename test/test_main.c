@@ -3823,6 +3823,15 @@ static void test_bert_chunk_cache_tiers_and_reuse(void) {
   assert(bert_encode_str(enc, (const uint8_t *)"ab ab", 5U, out, CAP) == 2U && out[0] == MARK && out[1] == MARK);
   assert(bert_encode_str(enc, (const uint8_t *)"ab ab", 5U, out, 2U) == 2U && out[0] == MARK && out[1] == MARK);
 
+  /* A stale first slot must not hide a live match in the second slot. */
+  assert((small - enc->bert_chunk_cache) % 2 == 0);
+  small[1] = small[0];
+  small[1].toks[0] = MARK + 1U;
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, CAP) == 1U && out[0] == MARK);
+  small[0].gen = 0U;
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, CAP) == 1U && out[0] == MARK + 1U);
+  assert(bert_encode_str(enc, (const uint8_t *)"ab", 2U, out, 1U) == 1U && out[0] == MARK + 1U);
+
   /* Clearing the cache drops the entry: the word is encoded again. */
   ptok_encoder_clear_cache(enc);
   assert(bert_small_slot(enc, "ab") == NULL && bert_small_live(enc) == 0U);

@@ -2100,7 +2100,7 @@ static bool parse_model_object(
           if (!json_parse_string(c, raw_str_arena, &st->unk_tok_str_off, &st->unk_tok_str_len)) {
             return false;
           }
-          st->has_unk_tok_str = (st->unk_tok_str_len > 0U);
+          st->has_unk_tok_str = true;
         } else {
           return false;
         }
@@ -2702,8 +2702,9 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
 
   size_t temp_mask = temp_cap - 1U;
   size_t n_mergeables = 0U;
-  /* BPE resolves its unknown token in the model vocabulary, before added tokens. */
-  if (st.model_kind == PTOK_MODEL_BPE_PAIRS) st.model_has_unk_id = false;
+  /* Only Unigram uses a numeric unknown ID. BPE and WordPiece resolve the
+     string in the model vocabulary, independently of added tokens. */
+  if (st.model_kind != PTOK_MODEL_UNIGRAM) st.model_has_unk_id = false;
   uint32_t resolved_unk_id = st.model_has_unk_id ? st.model_unk_id : PTOK_RANK_NONE;
   double min_unigram_score = 0.0;
   bool have_min_score = false;
@@ -2829,18 +2830,6 @@ ptok_status_t ptok_vocab_load_hf_json_mem(
     free(spec_items);
     free(tok_items);
     return PTOK_ERR_CORRUPT_VOCAB;
-  }
-
-  /* Also check `added_tokens` (`special == true` or `false`) if `unk_token` was only defined there */
-  if (st.model_kind != PTOK_MODEL_BPE_PAIRS && resolved_unk_id == PTOK_RANK_NONE && st.has_unk_tok_str) {
-    for (size_t a = 0U; a < n_added; a++) {
-      if ((size_t)added[a].len == st.unk_tok_str_len &&
-          memcmp(raw_str_arena.data + added[a].off,
-                 raw_str_arena.data + st.unk_tok_str_off, st.unk_tok_str_len) == 0) {
-        resolved_unk_id = added[a].token_id;
-        break;
-      }
-    }
   }
 
   if (resolved_unk_id == PTOK_RANK_NONE &&

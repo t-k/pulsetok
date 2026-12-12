@@ -7,6 +7,8 @@ and BERT/MiniLM/BGE WordPiece).
 
 from __future__ import annotations
 
+from ._layout import Layout as _Layout
+
 import base64
 import hashlib
 import io
@@ -1696,24 +1698,29 @@ def _validate_hf_repo_and_revision(identifier: str, revision: str) -> None:
 class HFEncoding:
     """Lightweight `tokenizers.Encoding`-compatible result object."""
 
-    __slots__ = ("ids", "_tok")
+    __slots__ = ("ids", "_tok", "_padding")
 
-    def __init__(self, ids: list[int], tok: "Tokenizer") -> None:
+    def __init__(self, ids: list[int], tok: "Tokenizer", padding: int = 0) -> None:
+        self._padding = padding
         self.ids = ids
         self._tok = tok
 
     @property
     def attention_mask(self) -> list[int]:
-        """One for each token in an unpadded native encoding."""
-        return [1] * len(self.ids)
+        real = [1] * (len(self.ids) - self._padding)
+        zeros = [0] * self._padding
+        return zeros + real if self._padding and self._tok._layout.pad_left else real + zeros
 
     @property
     def tokens(self) -> list[str]:
-        out: list[str] = []
-        for tid in self.ids:
-            s = self._tok.id_to_token(tid)
-            out.append(s if s is not None else "")
-        return out
+        if not self._padding:
+            return [self._tok.id_to_token(tid) or "" for tid in self.ids]
+        layout = self._tok._layout
+        assert layout is not None
+        ids = self.ids[self._padding:] if layout.pad_left else self.ids[:-self._padding]
+        real = [self._tok.id_to_token(tid) or "" for tid in ids]
+        pad = [layout.pad_token] * self._padding
+        return pad + real if layout.pad_left else real + pad
 
     def __len__(self) -> int:
         return len(self.ids)
@@ -1746,8 +1753,10 @@ class HFTokenizerAdapter:
         add_special_tokens: bool = True,
     ) -> HFEncoding:
         _check_hf_input(sequence, pair, is_pretokenized)
-        ids = self._tok.encode(sequence, add_special_tokens=add_special_tokens)
-        return HFEncoding(ids, self._tok)
+        ids = self._tok._enc.encode(
+            sequence, allowed_special="all", disallowed_special=()
+        )
+        return self._tok._format_hf([ids], add_special_tokens)[0]
 
     def encode_batch(
         self,
@@ -1758,8 +1767,8 @@ class HFTokenizerAdapter:
         texts = list(input)
         for item in texts:
             _check_hf_input(item, None, is_pretokenized)
-        batch_ids = self._tok.encode_batch(texts, add_special_tokens=add_special_tokens)
-        return [HFEncoding(ids, self._tok) for ids in batch_ids]
+        batch_ids = self._tok._enc.encode_batch(texts, allowed_special="all", disallowed_special=())
+        return self._tok._format_hf(batch_ids, add_special_tokens)
 
     # The defaults follow `tokenizers.Tokenizer` (0.23.3), which skips special tokens unless asked not to.
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
@@ -1783,6 +1792,24 @@ class HFTokenizerAdapter:
 class Tokenizer:
     """Fast C11 HuggingFace `tokenizer.json` loader (supporting BPE, Unigram, and WordPiece)."""
 
+    _layout: _Layout | None = None
+
+    def _finish(self, rows: list[list[int]], special: bool) -> list[int]:
+        """Truncate the payload before adding special tokens, then pad the batch."""
+        layout = self._layout
+        if special and self._post_unsupported:
+            raise ValueError("Unsupported HuggingFace post_processor for add_special_tokens=True")
+        extra = len(self._post_prefix_ids) + len(self._post_suffix_ids) if special else 0
+        for i, row in enumerate(rows):
+            if layout is not None:
+                row = layout.truncate(row, extra)
+            rows[i] = self._apply_post_processor(row) if special else row
+        return layout.pad(rows) if layout is not None else [0] * len(rows)
+
+    def _format_hf(self, rows: list[list[int]], special: bool) -> list[HFEncoding]:
+        counts = self._finish(rows, special)
+        return [HFEncoding(row, self, count) for row, count in zip(rows, counts)]
+
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         enc = state.pop("_enc")
@@ -1799,7 +1826,8 @@ class Tokenizer:
         self._core = _cext.Encoder.from_ptok_bytes(image)
         self._enc = Encoding(enc_name, _core=self._core, _use_text_decoder=True)
 
-    def __init__(self, _core: Any, *, name: str = "hf_tokenizer") -> None:
+    def __init__(self, _core: Any, *, name: str = "hf_tokenizer", layout: _Layout | None = None) -> None:
+        self._layout = layout
         self._core = _core
         self._enc = Encoding(name, _core=_core, _use_text_decoder=True)
         self._is_byte_level: bool = bool(_core.is_byte_level())
@@ -1846,13 +1874,14 @@ class Tokenizer:
             return cls(_cext.Encoder(str(p), True, False), name=p.stem)
 
         raw = p.read_bytes()
+        layout = _Layout.read(raw)
         if cache_ptok:
             digest = hashlib.sha256(raw).hexdigest()[:32]
             cache_dir = _get_cache_dir()
             ptok_path = cache_dir / f"hf_{digest}.{_PTOK_CACHE_TAG}.ptok"
             try:
                 if _is_trusted_cache_file(ptok_path):
-                    return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem)
+                    return cls(_cext.Encoder(str(ptok_path), True, False), name=p.stem, layout=layout)
             except (OSError, ValueError):
                 pass
             core = _cext.Encoder.from_hf_json_str(raw.decode("utf-8"))
@@ -1862,17 +1891,17 @@ class Tokenizer:
                     core = _cext.Encoder(str(ptok_path), True, False)
             except (OSError, ValueError):
                 pass
-            return cls(core, name=p.stem)
+            return cls(core, name=p.stem, layout=layout)
 
-        return cls(_cext.Encoder.from_hf_json_str(raw.decode("utf-8")), name=p.stem)
+        return cls(_cext.Encoder.from_hf_json_str(raw.decode("utf-8")), name=p.stem, layout=layout)
 
     @classmethod
     def from_str(cls, json_str: str) -> "Tokenizer":
-        return cls(_cext.Encoder.from_hf_json_str(json_str))
+        return cls(_cext.Encoder.from_hf_json_str(json_str), layout=_Layout.read(json_str))
 
     @classmethod
     def from_buffer(cls, buffer: bytes | bytearray | memoryview) -> "Tokenizer":
-        return cls(_cext.Encoder.from_hf_json_str(bytes(buffer).decode("utf-8")))
+        return cls.from_str(bytes(buffer).decode("utf-8"))
 
     @classmethod
     def from_pretrained(
@@ -2072,6 +2101,10 @@ class Tokenizer:
                 "Unsupported HuggingFace post_processor for add_special_tokens=True"
             )
         ids = self._enc.encode(text, allowed_special=allowed_special, disallowed_special=())
+        if self._layout is not None:
+            rows = [ids]
+            self._finish(rows, add_special_tokens)
+            return rows[0]
         if add_special_tokens:
             return self._apply_post_processor(ids)
         return ids
@@ -2094,6 +2127,9 @@ class Tokenizer:
         batch = self._enc.encode_batch(
             texts, num_threads=num_threads, allowed_special=allowed_special, disallowed_special=()
         )
+        if self._layout is not None:
+            self._finish(batch, add_special_tokens)
+            return batch
         if add_special_tokens and (self._post_prefix_ids or self._post_suffix_ids):
             pre = self._post_prefix_ids
             suf = self._post_suffix_ids
@@ -2105,6 +2141,8 @@ class Tokenizer:
             raise ValueError(
                 "Unsupported HuggingFace post_processor for add_special_tokens=True"
             )
+        if self._layout is not None:
+            return len(self.encode(text, add_special_tokens=add_special_tokens))
         base = self._enc.count(text, allowed_special="all", disallowed_special=())
         if add_special_tokens:
             base += len(self._post_prefix_ids) + len(self._post_suffix_ids)
@@ -2117,6 +2155,10 @@ class Tokenizer:
             raise ValueError(
                 "Unsupported HuggingFace post_processor for add_special_tokens=True"
             )
+        if self._layout is not None:
+            return [len(row) for row in self.encode_batch(
+                texts, num_threads=num_threads, add_special_tokens=add_special_tokens
+            )]
         counts = self._enc.count_batch(
             texts, num_threads=num_threads, allowed_special="all", disallowed_special=()
         )

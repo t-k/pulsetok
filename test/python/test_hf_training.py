@@ -613,3 +613,27 @@ def test_invalid_hub_metadata_recovers(tmp_path, monkeypatch):
     layout_model().save(str(snapshot / "tokenizer.json"))
     tok = Tokenizer.from_pretrained("example/model", cache_dir=refs.parent, local_files_only=True)
     assert tok.encode("ab") == [0, 1]
+
+
+@pytest.mark.parametrize("strategy", ["only_first", "only_second", "longest_first"])
+@pytest.mark.parametrize("limit", [0, 2])
+def test_layout_strategy(strategy, limit):
+    ref = layout_model()
+    ref.enable_truncation(max_length=limit, strategy=strategy)
+    tok = Tokenizer.from_str(ref.to_str())
+    for text in ("a", "ababa"):
+        if strategy == "only_second" and limit and len(text) > limit:
+            with pytest.raises(ValueError, match="Second sequence"):
+                tok.encode(text)
+        else:
+            assert tok.encode(text) == ref.encode(text, add_special_tokens=False).ids
+
+
+@pytest.mark.parametrize("field,value", [("max_length", -1), ("direction", "Sideways"), ("stride", -1)])
+def test_invalid_layout(field, value):
+    ref = layout_model()
+    ref.enable_truncation(max_length=5)
+    data = json.loads(ref.to_str())
+    data["truncation"][field] = value
+    with pytest.raises(ValueError):
+        Tokenizer.from_str(json.dumps(data))

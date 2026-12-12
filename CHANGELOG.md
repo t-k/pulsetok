@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
+### Changed
+
+- Speed up cl100k and o200k encoding of short pieces, including identifiers in source code.
+- Avoid redundant scans when encoding long, repeating lowercase ASCII words in parallel.
+- Speed up BERT tokenization by skipping the second cache lookup when the first slot matches.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

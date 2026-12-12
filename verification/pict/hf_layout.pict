@@ -1,0 +1,5 @@
+Padding: None, Fixed, Batch
+PadSide: Right, Left
+Multiple: Off, Four
+Truncate: None, Right, Left
+Special: Yes, No

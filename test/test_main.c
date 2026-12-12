@@ -4343,7 +4343,24 @@ static void test_parallel_worker_cap(void) {
 }
 #endif
 
+static void test_hf_invalid_model_settings(void) {
+  const char *invalid[] = {
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[],\"unk_token\":\"<unk>\"}}",
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[],\"unk_token\":\"<unk>\",\"unk_id\":0}}",
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[],\"unk_token\":\"<unk>\"},\"added_tokens\":[{\"id\":1,\"content\":\"<unk>\",\"special\":true,\"normalized\":false,\"single_word\":false,\"lstrip\":false,\"rstrip\":false}]}",
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]},\"normalizer\":{\"type\":\"Prepend\",\"prepend\":\"X\",\"content\":\"\\u2581\"}}",
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]},\"normalizer\":{\"type\":\"Prepend\",\"prepend\":\"X\",\"replacement\":\"\\u2581\"}}",
+    "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]},\"pre_tokenizer\":{\"type\":\"Metaspace\",\"replacement\":\"X\",\"prepend\":\"\\u2581\"}}",
+  };
+  for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+    ptok_vocab_t *v = NULL;
+    assert(ptok_vocab_load_hf_json_mem((const uint8_t *)invalid[i], strlen(invalid[i]), &v) ==
+           PTOK_ERR_CORRUPT_VOCAB);
+  }
+}
+
 int main(void) {
+  test_hf_invalid_model_settings();
 #ifndef PTOK_CBMC
   /* The tests below expect the worker counts they request, on any machine. */
   ptok_test_online_cpus = 16U;

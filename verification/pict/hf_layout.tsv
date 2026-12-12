@@ -1,0 +1,11 @@
+Padding	PadSide	Multiple	Truncate	Special
+None	Right	Off	None	Yes
+Fixed	Right	Off	Right	No
+Batch	Left	Four	Left	Yes
+Fixed	Left	Four	Right	Yes
+None	Right	Four	Left	No
+Batch	Left	Off	Right	No
+None	Left	Four	Right	No
+Fixed	Left	Off	Left	No
+Fixed	Left	Four	None	No
+Batch	Right	Four	None	No

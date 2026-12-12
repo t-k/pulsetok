@@ -507,3 +507,109 @@ def test_published_transformers_models(model):
     assert 0 in padded["attention_mask"][0]
     assert "offset_mapping" not in padded
     assert all(len(example["offset_mapping"]) == len(example["input_ids"]) for example in examples)
+
+
+with (ROOT / "verification/pict/hf_layout.tsv").open() as table:
+    LAYOUT_CASES = list(csv.DictReader(table, delimiter="\t"))
+
+
+def layout_model():
+    ref = ReferenceTokenizer(models.BPE(vocab={"a": 0, "b": 1, "[CLS]": 2, "[SEP]": 3}, merges=[]))
+    ref.post_processor = processors.BertProcessing(("[SEP]", 3), ("[CLS]", 2))
+    return ref
+
+
+@pytest.mark.parametrize("case", LAYOUT_CASES)
+def test_saved_layout(case):
+    ref = layout_model()
+    if case["Padding"] != "None":
+        ref.enable_padding(
+            length=5 if case["Padding"] == "Fixed" else None,
+            direction=case["PadSide"].lower(), pad_id=0, pad_token="PAD",
+            pad_to_multiple_of=4 if case["Multiple"] == "Four" else None,
+        )
+    if case["Truncate"] != "None":
+        ref.enable_truncation(max_length=5, direction=case["Truncate"].lower(), stride=1)
+    tok = Tokenizer.from_str(ref.to_str())
+    texts = ["", "a", "aba", "babaa", "abaaaabbab"]
+    opts = dict(add_special_tokens=case["Special"] == "Yes")
+    expected = ref.encode_batch(texts, **opts)
+    assert tok.encode_batch(texts, **opts) == [e.ids for e in expected]
+    assert tok.count_batch(texts, **opts) == [len(e.ids) for e in expected]
+    assert tok.as_hf().encode_batch([], **opts) == []
+    for actual, want in zip(tok.as_hf().encode_batch(texts, **opts), expected, strict=True):
+        assert (actual.ids, actual.attention_mask, actual.tokens) == (want.ids, want.attention_mask, want.tokens)
+    for text in texts:
+        want = ref.encode(text, **opts)
+        assert tok.encode(text, **opts) == want.ids
+        assert tok.count(text, **opts) == len(want.ids)
+        actual = tok.as_hf().encode(text, **opts)
+        assert (actual.ids, actual.attention_mask, actual.tokens) == (want.ids, want.attention_mask, want.tokens)
+
+
+def test_layout_cache_and_pickle(tmp_path, monkeypatch):
+    import pickle
+
+    monkeypatch.setenv("PULSETOK_CACHE_DIR", str(tmp_path / "cache"))
+    ref = layout_model()
+    ref.enable_padding(length=4, pad_id=0)
+    ref.enable_truncation(max_length=2, direction="left")
+    path = tmp_path / "tokenizer.json"
+    ref.save(str(path))
+    for tok in (Tokenizer.from_file(path), Tokenizer.from_file(path), Tokenizer.from_file(path, cache_ptok=False),
+                Tokenizer.from_buffer(path.read_bytes()), pickle.loads(pickle.dumps(Tokenizer.from_file(path)))):
+        assert tok.as_hf().encode("abab").ids == [2, 3, 0, 0]
+        assert tok.as_hf().encode("abab").attention_mask == [1, 1, 0, 0]
+        assert tok.encode("baaa") == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("primary,legacy", [("primary", "legacy"), (None, "legacy"), ("", "legacy"), (None, "")])
+def test_tiktoken_cache_destination(tmp_path, monkeypatch, primary, legacy):
+    import hashlib
+    import io
+    import pulsetok as pt
+
+    url = "https://example.invalid/test"
+    key = hashlib.sha1(url.encode()).hexdigest()
+    digest = hashlib.sha256(b"verified").hexdigest()
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    if primary is not None:
+        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / primary) if primary else "")
+    monkeypatch.setenv("DATA_GYM_CACHE_DIR", str(tmp_path / legacy) if legacy else "")
+    calls = []
+
+    def download(*args, **kwargs):
+        calls.append(1)
+        return io.BytesIO(b"verified")
+
+    monkeypatch.setattr(pt.urllib.request, "urlopen", download)
+    dest = primary if primary is not None else legacy
+    if primary is not None:
+        (tmp_path / legacy).mkdir()
+        (tmp_path / legacy / key).write_bytes(b"verified")
+    for _ in range(2):
+        assert pt._find_or_fetch_tiktoken_bytes(url, digest, tmp_path / "private") == b"verified"
+    assert len(calls) == (1 if dest else 2)
+    if dest:
+        assert (tmp_path / dest / key).read_bytes() == b"verified"
+    else:
+        assert not (tmp_path / "private" / "tiktoken_blobs" / key).exists()
+
+
+def test_invalid_hub_metadata_recovers(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.setenv("PULSETOK_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    key = hashlib.sha256(b"example/model@main").hexdigest()[:32]
+    refs = tmp_path / "local" / "refs"
+    refs.mkdir(parents=True)
+    (refs / f"{key}.meta").write_bytes(b"\xff")
+    root = tmp_path / "hub" / "models--example--model"
+    (root / "refs").mkdir(parents=True)
+    (root / "refs" / "main").write_text("a" * 40)
+    snapshot = root / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    layout_model().save(str(snapshot / "tokenizer.json"))
+    tok = Tokenizer.from_pretrained("example/model", cache_dir=refs.parent, local_files_only=True)
+    assert tok.encode("ab") == [0, 1]

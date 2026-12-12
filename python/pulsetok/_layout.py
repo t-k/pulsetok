@@ -88,16 +88,12 @@ class Layout:
         step = keep - self.stride
         if step <= 0:
             raise ValueError("Truncation stride must be smaller than the available sequence length")
-        offset = 0
-        while True:
+        for offset in range(0, len(ids) - self.stride, step):
             if self.truncate_left:
                 end = len(ids) - offset
                 yield ids[max(0, end - keep):end]
             else:
                 yield ids[offset:offset + keep]
-            if offset + keep >= len(ids):
-                return
-            offset += step
 
     def pad(self, rows: list[list[int]], batch_size: int) -> list[int]:
         """Pad in place and return the number of synthetic tokens per row."""

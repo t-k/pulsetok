@@ -1,5 +1,6 @@
 """Regression tests for the native fast path and the Hugging Face training loader."""
 
+import base64
 import builtins
 import csv
 import json
@@ -337,14 +338,21 @@ def test_hf_hub_arguments(tokenizer_file, monkeypatch, explicit_args):
 
 
 @pytest.mark.parametrize("add_special_tokens", [False, True])
-def test_native_attention_mask(tokenizer_file, add_special_tokens):
+@pytest.mark.parametrize("padded", [False, True])
+def test_native_attention_mask(tokenizer_file, add_special_tokens, padded):
+    if not padded:
+        ref = ReferenceTokenizer.from_file(str(tokenizer_file))
+        ref.no_padding()
+        ref.save(str(tokenizer_file))
     native = Tokenizer.from_file(tokenizer_file, cache_ptok=False).as_hf()
     encoded = native.encode("é", add_special_tokens=add_special_tokens)
-    assert encoded.attention_mask == ([1, 1] if add_special_tokens else [1])
+    masks = [[1, 1], [1]] if add_special_tokens else [[1], []]
+    if padded:
+        masks = [mask + [0] * (4 - len(mask)) for mask in masks]
+    assert encoded.attention_mask == masks[0]
     outputs = native.encode_batch(["é", ""], add_special_tokens=add_special_tokens)
-    assert [out.attention_mask for out in outputs] == (
-        [[1, 1], [1]] if add_special_tokens else [[1], []]
-    )
+    assert [out.attention_mask for out in outputs] == masks
+    assert native.decode(encoded.ids) == "é"
 
 
 @pytest.mark.parametrize("case", TRAINING_LOADER_CASES, ids=lambda row: "-".join(row.values()))
@@ -608,7 +616,12 @@ def test_invalid_hub_metadata_recovers(tmp_path, monkeypatch):
     import hashlib
 
     monkeypatch.setenv("PULSETOK_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    broken = tmp_path / "broken"
+    bad_refs = broken / "models--example--model" / "refs"
+    bad_refs.mkdir(parents=True)
+    (bad_refs / "main").write_bytes(b"\xff")
+    monkeypatch.setenv("HF_HUB_CACHE", str(broken))
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "hub"))
     key = hashlib.sha256(b"example/model@main").hexdigest()[:32]
     refs = tmp_path / "local" / "refs"
     refs.mkdir(parents=True)
@@ -652,7 +665,9 @@ def test_layout_special_budget(limit):
     ref = layout_model()
     ref.enable_truncation(max_length=limit)
     ref.enable_padding(length=4, pad_id=9, pad_token="<pad>", direction="left")
-    actual = Tokenizer.from_str(ref.to_str()).as_hf().encode("ababa")
+    native = Tokenizer.from_str(ref.to_str()).as_hf()
+    actual = native.encode("ababa")
+    assert native.decode(actual.ids) == ref.decode(actual.ids)
     want = ref.encode("ababa")
     assert actual.ids == want.ids
     assert actual.attention_mask == want.attention_mask
@@ -690,3 +705,34 @@ def test_cache_destination_corruption(tmp_path, monkeypatch):
         pt._find_or_fetch_tiktoken_bytes(url, digest, tmp_path)
     assert entry.read_bytes() == b"bad"
     assert pt._find_or_fetch_tiktoken_bytes(url, digest, tmp_path) == entry.read_bytes() == b"valid"
+
+
+def test_cache_destination_with_warm_image(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import pulsetok as pt
+
+    raw = b"".join(base64.b64encode(bytes([i])) + b" %d\n" % i for i in range(256))
+    url = "https://example.invalid/r50k_base"
+    monkeypatch.setitem(pt._TIKTOKEN_BLOBS, "r50k_base", (url, hashlib.sha256(raw).hexdigest()))
+    monkeypatch.setattr(pt, "_ENCODING_CACHE", {})
+    monkeypatch.setattr(pt.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(raw))
+    monkeypatch.setenv("PULSETOK_CACHE_DIR", str(tmp_path / "compiled"))
+    for name in ("first", "second"):
+        pt._ENCODING_CACHE.clear()
+        monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / name))
+        pt.get_encoding("r50k_base")
+        assert (tmp_path / name / hashlib.sha1(url.encode()).hexdigest()).read_bytes() == raw
+
+
+def test_layout_stride_boundary():
+    ref = layout_model()
+    ref.enable_truncation(max_length=4, stride=1)
+    tok = Tokenizer.from_str(ref.to_str()).as_hf()
+    assert [e.ids for e in tok.encode("ababa").overflowing] == [
+        e.ids for e in ref.encode("ababa").overflowing
+    ]
+    spec = json.loads(ref.to_str())
+    spec["truncation"]["stride"] = 2
+    with pytest.raises(ValueError, match="stride"):
+        Tokenizer.from_str(json.dumps(spec)).as_hf().encode("ababa")

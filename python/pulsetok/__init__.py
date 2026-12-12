@@ -1474,8 +1474,11 @@ def get_encoding(encoding_name: str) -> Encoding:
     except (OSError, ValueError):
         core = None
 
-    if core is None:
+    # An existing compiled image must not prevent populating an explicitly
+    # requested portable raw vocabulary cache.
+    if core is None or "TIKTOKEN_CACHE_DIR" in os.environ or "DATA_GYM_CACHE_DIR" in os.environ:
         raw_bytes = _find_or_fetch_tiktoken_bytes(url, expected_sha256, cache_dir)
+    if core is None:
         core = _cext.Encoder.from_tiktoken_mem(encoding_name, raw_bytes)
         try:
             _atomic_save_ptok(core, ptok_cache_path)
@@ -2012,7 +2015,7 @@ class Tokenizer:
                                 snap_tok = mroot / "snapshots" / commit / "tokenizer.json"
                                 if snap_tok.is_file():
                                     return snap_tok
-                    except OSError:
+                    except (OSError, UnicodeDecodeError):
                         pass
             return None
 
@@ -2183,6 +2186,10 @@ class Tokenizer:
         return counts
 
     def decode(self, ids: Sequence[int], *, skip_special_tokens: bool = False) -> str:
+        layout = self._layout
+        if layout is not None and layout.pad_length is not None and self.id_to_token(layout.pad_id) is None:
+            # tokenizers skips padding IDs outside the vocabulary on decode.
+            ids = [t for t in ids if t != layout.pad_id]
         if skip_special_tokens and self._enc._special_token_ids:
             spec_ids = self._enc._special_token_ids
             ids = [t for t in ids if t not in spec_ids]

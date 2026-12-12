@@ -5434,17 +5434,15 @@ static ptok_status_t copy_periodic_tokens(
   return PTOK_OK;
 }
 
-/* Reuse a tile within this input only after checking its bytes and both kinds of token seams. */
+enum { PTOK_BPE_MAX_PERIOD = 256U };
+
+/* The caller has verified the period across this entire piece. Both token seams still need checking. */
 static bool try_periodic_bpe_bytes(
-  ptok_encoder_t *enc, const uint8_t *piece, size_t piece_len, uint32_t *out_tokens,
+  ptok_encoder_t *enc, const uint8_t *piece, size_t piece_len, size_t period, uint32_t *out_tokens,
   size_t out_cap, size_t *out_len, ptok_status_t *out_status
 ) {
-  if (enc == NULL) {
-    return false;
-  }
-  enum { MAX_PERIOD = 256U, MAX_TILE = 512U, MIN_TILE = 64U };
-  size_t period = input_period(piece, piece_len, MAX_PERIOD);
-  if (period == 0U) {
+  enum { MAX_TILE = 512U, MIN_TILE = 64U };
+  if (enc == NULL || period == 0U || period > PTOK_BPE_MAX_PERIOD) {
     return false;
   }
   const ptok_vocab_t *vocab = enc->vocab;
@@ -5474,6 +5472,9 @@ static bool try_periodic_bpe_bytes(
        the certificate of PtokBpeSpec.theorem_pair_verified_bpe_encode_piece for the input. */
     *out_status = copy_periodic_tokens(
       tile_tokens, tile_count, tiles, tail_tokens, tail_count, out_tokens, out_cap, out_len);
+    if (*out_status == PTOK_OK) {
+      large_cache_store(enc, piece, piece_len, out_tokens, out_cap, 0U, *out_len, true);
+    }
     return true;
   }
   return false;
@@ -5533,10 +5534,9 @@ static bool parallel_try_single_piece_bpe_bytes(
   if (try_homogeneous_bpe_bytes(vocab, opt_enc, piece, piece_len, out_tokens, out_cap, out_len, out_status)) {
     return true;
   }
-  if (try_periodic_bpe_bytes(opt_enc, piece, piece_len, out_tokens, out_cap, out_len, out_status)) {
-    if (*out_status == PTOK_OK) {
-      large_cache_store(opt_enc, piece, piece_len, out_tokens, out_cap, 0U, *out_len, true);
-    }
+  if (opt_enc != NULL && try_periodic_bpe_bytes(
+        opt_enc, piece, piece_len, input_period(piece, piece_len, PTOK_BPE_MAX_PERIOD),
+        out_tokens, out_cap, out_len, out_status)) {
     return true;
   }
 
@@ -5795,8 +5795,21 @@ static bool try_periodic_spans(
 ) {
   enum { MAX_PERIOD = 1024U };
   size_t period = input_period(text, text_len, MAX_PERIOD);
-  if (period == 0U ||
-      find_safe_parallel_split(vocab->profile, text, text_len, period, period + 1U, false) != period) {
+  if (period == 0U) {
+    return false;
+  }
+  /* In CL100K and O200K a repeated lowercase ASCII word is one piece. The verified
+     period lets us prove this by inspecting one copy, without scanning for splits. */
+  if (period <= PTOK_BPE_MAX_PERIOD) {
+    size_t i = 0U;
+    while (i < period && text[i] >= 'a' && text[i] <= 'z') {
+      i++;
+    }
+    if (i == period) {
+      return try_periodic_bpe_bytes(enc, text, text_len, period, out_tokens, out_cap, out_len, out_status);
+    }
+  }
+  if (find_safe_parallel_split(vocab->profile, text, text_len, period, period + 1U, false) != period) {
     return false;
   }
   uint32_t tile_tokens[MAX_PERIOD], tail_tokens[2U * MAX_PERIOD];

@@ -2533,6 +2533,8 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
   blen += encode_b64_line(z36, 16U, 274U, buf + blen);
   blen += encode_b64_line(z36, 32U, 275U, buf + blen);
   blen += encode_b64_line(z36, 36U, 276U, buf + blen);
+  /* This merge is forbidden across letter and digit pre-token boundaries. */
+  blen += encode_b64_line((const uint8_t *)"a7", 2U, 277U, buf + blen);
 
   ptok_vocab_t *v = NULL;
   assert(ptok_vocab_load_tiktoken_mem(
@@ -2892,6 +2894,20 @@ static void test_linear_backtrack_seam_parallel_and_decode_canary(void) {
     assert(ptok_encode_ordinary_parallel_reuse(
              periodic_enc, het, het_len, 8U, t_par, het_len + 16U, &n_par) == PTOK_OK);
     assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+    /* An incomplete final tile and a digit inside the period exercise both dispatch paths. */
+    for (size_t period = 255U; period <= 257U; period++) {
+      for (size_t digit = 0U; digit < 2U; digit++) {
+        for (size_t i = 0U; i < het_len; i++) {
+          size_t j = i % period;
+          het[i] = j == 0U ? 'q' : (digit && j == period - 1U ? '7' : 'a');
+        }
+        ptok_encoder_clear_cache(periodic_enc);
+        assert(ptok_encode_ordinary(v, het, het_len, t_ref, het_len + 16U, &n_ref) == PTOK_OK);
+        assert(ptok_encode_ordinary_parallel_reuse(
+                 periodic_enc, het, het_len, 8U, t_par, het_len + 16U, &n_par) == PTOK_OK);
+        assert(n_par == n_ref && memcmp(t_par, t_ref, n_ref * sizeof(uint32_t)) == 0);
+      }
+    }
     ptok_encoder_free(periodic_enc);
   }
   free(big_o);

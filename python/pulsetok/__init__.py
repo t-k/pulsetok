@@ -7,8 +7,6 @@ and BERT/MiniLM/BGE WordPiece).
 
 from __future__ import annotations
 
-from ._layout import Layout as _Layout
-
 import base64
 import hashlib
 import io
@@ -26,6 +24,8 @@ import urllib.request
 from contextlib import contextmanager
 from typing import AbstractSet, Any, Collection, Iterator, Literal, Mapping, Sequence
 from operator import index as _index
+
+from ._layout import Layout as _Layout
 
 try:
     from . import _pulsetok_pyext as _cext  # type: ignore[attr-defined]
@@ -1698,9 +1698,10 @@ def _validate_hf_repo_and_revision(identifier: str, revision: str) -> None:
 class HFEncoding:
     """Lightweight `tokenizers.Encoding`-compatible result object."""
 
-    __slots__ = ("ids", "_tok", "_padding")
+    __slots__ = ("ids", "_tok", "_padding", "overflowing")
 
     def __init__(self, ids: list[int], tok: "Tokenizer", padding: int = 0) -> None:
+        self.overflowing: list[HFEncoding] = []
         self._padding = padding
         self.ids = ids
         self._tok = tok
@@ -1709,7 +1710,8 @@ class HFEncoding:
     def attention_mask(self) -> list[int]:
         real = [1] * (len(self.ids) - self._padding)
         zeros = [0] * self._padding
-        return zeros + real if self._padding and self._tok._layout.pad_left else real + zeros
+        layout = self._tok._layout
+        return zeros + real if layout is not None and layout.pad_left else real + zeros
 
     @property
     def tokens(self) -> list[str]:
@@ -1794,21 +1796,34 @@ class Tokenizer:
 
     _layout: _Layout | None = None
 
-    def _finish(self, rows: list[list[int]], special: bool) -> list[int]:
-        """Truncate the payload before adding special tokens, then pad the batch."""
+    def _finish(self, rows: list[list[int]], special: bool, owners: list[int] | None = None) -> list[int]:
+        """Keep the main rows first so only they determine BatchLongest padding."""
         layout = self._layout
         if special and self._post_unsupported:
             raise ValueError("Unsupported HuggingFace post_processor for add_special_tokens=True")
-        extra = len(self._post_prefix_ids) + len(self._post_suffix_ids) if special else 0
-        for i, row in enumerate(rows):
-            if layout is not None:
-                row = layout.truncate(row, extra)
-            rows[i] = self._apply_post_processor(row) if special else row
-        return layout.pad(rows) if layout is not None else [0] * len(rows)
+        size = len(rows)
+        if layout is not None:
+            extra = len(self._post_prefix_ids) + len(self._post_suffix_ids) if special else 0
+            for i in range(size):
+                windows = layout.windows(rows[i], extra)
+                rows[i] = next(windows)
+                if owners is not None:
+                    for window in windows:
+                        rows.append(window)
+                        owners.append(i)
+        if special:
+            for i, row in enumerate(rows):
+                rows[i] = self._apply_post_processor(row)
+        return layout.pad(rows, size) if layout is not None else [0] * size
 
     def _format_hf(self, rows: list[list[int]], special: bool) -> list[HFEncoding]:
-        counts = self._finish(rows, special)
-        return [HFEncoding(row, self, count) for row, count in zip(rows, counts)]
+        size = len(rows)
+        owners: list[int] = []
+        counts = self._finish(rows, special, owners)
+        results = [HFEncoding(row, self, count) for row, count in zip(rows, counts)]
+        for i, owner in enumerate(owners, start=size):
+            results[owner].overflowing.append(results[i])
+        return results[:size]
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()

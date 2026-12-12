@@ -537,14 +537,22 @@ def test_saved_layout(case):
     assert tok.encode_batch(texts, **opts) == [e.ids for e in expected]
     assert tok.count_batch(texts, **opts) == [len(e.ids) for e in expected]
     assert tok.as_hf().encode_batch([], **opts) == []
-    for actual, want in zip(tok.as_hf().encode_batch(texts, **opts), expected, strict=True):
+    outputs = tok.as_hf().encode_batch(texts, **opts)
+    assert len(outputs) == len(expected)
+    for actual, want in zip(outputs, expected):
         assert (actual.ids, actual.attention_mask, actual.tokens) == (want.ids, want.attention_mask, want.tokens)
+        assert [(o.ids, o.tokens, o.attention_mask) for o in actual.overflowing] == [
+            (o.ids, o.tokens, o.attention_mask) for o in want.overflowing
+        ]
     for text in texts:
         want = ref.encode(text, **opts)
         assert tok.encode(text, **opts) == want.ids
         assert tok.count(text, **opts) == len(want.ids)
         actual = tok.as_hf().encode(text, **opts)
         assert (actual.ids, actual.attention_mask, actual.tokens) == (want.ids, want.attention_mask, want.tokens)
+        assert [(o.ids, o.tokens, o.attention_mask) for o in actual.overflowing] == [
+            (o.ids, o.tokens, o.attention_mask) for o in want.overflowing
+        ]
 
 
 def test_layout_cache_and_pickle(tmp_path, monkeypatch):
@@ -621,7 +629,7 @@ def test_layout_strategy(strategy, limit):
     ref = layout_model()
     ref.enable_truncation(max_length=limit, strategy=strategy)
     tok = Tokenizer.from_str(ref.to_str())
-    for text in ("a", "ababa"):
+    for text in ("a", "ab", "ababa"):
         if strategy == "only_second" and limit and len(text) > limit:
             with pytest.raises(ValueError, match="Second sequence"):
                 tok.encode(text)
@@ -629,7 +637,7 @@ def test_layout_strategy(strategy, limit):
             assert tok.encode(text) == ref.encode(text, add_special_tokens=False).ids
 
 
-@pytest.mark.parametrize("field,value", [("max_length", -1), ("direction", "Sideways"), ("stride", -1)])
+@pytest.mark.parametrize("field,value", [("max_length", -1), ("direction", "Sideways"), ("stride", -1), ("max_length", True), ("strategy", "Unknown")])
 def test_invalid_layout(field, value):
     ref = layout_model()
     ref.enable_truncation(max_length=5)
@@ -637,3 +645,48 @@ def test_invalid_layout(field, value):
     data["truncation"][field] = value
     with pytest.raises(ValueError):
         Tokenizer.from_str(json.dumps(data))
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 4])
+def test_layout_special_budget(limit):
+    ref = layout_model()
+    ref.enable_truncation(max_length=limit)
+    ref.enable_padding(length=4, pad_id=9, pad_token="<pad>", direction="left")
+    actual = Tokenizer.from_str(ref.to_str()).as_hf().encode("ababa")
+    want = ref.encode("ababa")
+    assert actual.ids == want.ids
+    assert actual.attention_mask == want.attention_mask
+    assert [e.ids for e in actual.overflowing] == [e.ids for e in want.overflowing]
+
+
+@pytest.mark.parametrize("pad", [False, [], {"strategy": "other"}, {"strategy": {"Fixed": -1}},
+                                 {"strategy": "BatchLongest", "pad_token": 1}])
+def test_invalid_padding_layout(pad):
+    spec = json.loads(layout_model().to_str())
+    spec["padding"] = pad
+    with pytest.raises(ValueError, match="padding|non-negative"):
+        Tokenizer.from_str(json.dumps(spec))
+
+
+def test_cache_destination_corruption(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import pulsetok as pt
+
+    url = "https://example.invalid/corrupt"
+    digest = hashlib.sha256(b"valid").hexdigest()
+    entry = tmp_path / hashlib.sha1(url.encode()).hexdigest()
+    entry.write_bytes(b"bad")
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    responses = iter([b"invalid", b"valid"])
+
+    def download(request, timeout):
+        assert request.get_header("User-agent") == f"pulsetok/{pt.__version__}"
+        assert timeout == 30
+        return io.BytesIO(next(responses))
+
+    monkeypatch.setattr(pt.urllib.request, "urlopen", download)
+    with pytest.raises(ValueError, match="SHA-256"):
+        pt._find_or_fetch_tiktoken_bytes(url, digest, tmp_path)
+    assert entry.read_bytes() == b"bad"
+    assert pt._find_or_fetch_tiktoken_bytes(url, digest, tmp_path) == entry.read_bytes() == b"valid"

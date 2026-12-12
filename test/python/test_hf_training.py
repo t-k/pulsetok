@@ -812,3 +812,40 @@ def test_cache_destination_default(tmp_path, monkeypatch):
     entry = tmp_path / "tiktoken_blobs" / hashlib.sha1(url.encode()).hexdigest()
     assert pt._find_or_fetch_tiktoken_bytes(url, hashlib.sha256(b"data").hexdigest(), tmp_path) == b"data"
     assert entry.read_bytes() == b"data"
+
+
+@pytest.mark.parametrize("source", ["private", "temporary", "repository"])
+def test_cache_destination_search(tmp_path, monkeypatch, source):
+    import hashlib
+    import pulsetok as pt
+
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
+    monkeypatch.setattr(pt.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    monkeypatch.setattr(pt, "__file__", str(tmp_path / "python" / "pulsetok" / "__init__.py"))
+    monkeypatch.setattr(pt.urllib.request, "urlopen", lambda *a, **kw: pytest.fail("unexpected download"))
+    url = "https://example.invalid/search"
+    entry = {
+        "private": tmp_path / "tiktoken_blobs",
+        "temporary": tmp_path / "tmp" / "data-gym-cache",
+        "repository": tmp_path / "build" / "vocab",
+    }[source] / hashlib.sha1(url.encode()).hexdigest()
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b"data")
+    if source != "private":
+        monkeypatch.setattr(pt, "_verify_private_cache_dir", lambda path: False)
+    assert pt._find_or_fetch_tiktoken_bytes(url, hashlib.sha256(b"data").hexdigest(), tmp_path) == b"data"
+
+
+def test_cache_destination_unavailable(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import pulsetok as pt
+
+    monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+    monkeypatch.delenv("DATA_GYM_CACHE_DIR", raising=False)
+    monkeypatch.setattr(pt, "_verify_private_cache_dir", lambda path: False)
+    monkeypatch.setattr(pt.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(b"data"))
+    url = "https://example.invalid/uncached"
+    assert pt._find_or_fetch_tiktoken_bytes(url, hashlib.sha256(b"data").hexdigest(), tmp_path) == b"data"
+    assert not (tmp_path / "tiktoken_blobs").exists()

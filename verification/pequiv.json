@@ -1,0 +1,299 @@
+{
+  "schema_version": 1,
+  "suite": "pulsetok-equiv",
+  "base_dir": "..",
+  "builds": {
+    "first_non_ascii16_neon": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "arm64-apple-macos14"
+    },
+    "first_non_ascii16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "x86_64-apple-macos14"
+    },
+    "first_non_ascii16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "arm64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "first_non_ascii16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "x86_64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "ascii_lower_run16_neon": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_lower_run16",
+      "target": "arm64-apple-macos14"
+    },
+    "ascii_lower_run16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_lower_run16",
+      "target": "x86_64-apple-macos14"
+    },
+    "ascii_lower_run16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_lower_run16",
+      "target": "arm64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "ascii_lower_run16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_lower_run16",
+      "target": "x86_64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "ascii_alpha_run16_neon": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_alpha_run16",
+      "target": "arm64-apple-macos14"
+    },
+    "ascii_alpha_run16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_alpha_run16",
+      "target": "x86_64-apple-macos14"
+    },
+    "ascii_alpha_run16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_alpha_run16",
+      "target": "arm64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "ascii_alpha_run16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_alpha_run16",
+      "target": "x86_64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "ascii_space_run16_neon": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_space_run16",
+      "target": "arm64-apple-macos14"
+    },
+    "ascii_space_run16_sse2": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_space_run16",
+      "target": "x86_64-apple-macos14"
+    },
+    "ascii_space_run16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_space_run16",
+      "target": "arm64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "ascii_space_run16_scalar_x86": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_ascii_space_run16",
+      "target": "x86_64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"]
+    },
+    "mut_zero_result_neon": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "arm64-apple-macos14",
+      "mutate": {
+        "find": "mask == 0ULL ? 16U :",
+        "replace": "mask == 0ULL ? 15U :"
+      }
+    },
+    "mut_lane_shift_neon": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "arm64-apple-macos14",
+      "mutate": {
+        "find": "(ptok_simd_ctz64(mask) >> 2)",
+        "replace": "(ptok_simd_ctz64(mask) >> 1)"
+      }
+    },
+    "mut_zero_guard_x86": {
+      "kind": "header",
+      "header": "native/runtime/ptok_simd.h",
+      "fn": "ptok_simd_first_non_ascii16",
+      "target": "x86_64-apple-macos14",
+      "mutate": {
+        "find": "return mask == 0 ? 16U : ptok_simd_ctz32",
+        "replace": "return ptok_simd_ctz32"
+      }
+    },
+    "crc_hw": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-crc.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "crc_sw": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-crc.c",
+      "target": "arm64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"],
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "mut_crc_mask": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-crc.c",
+      "target": "arm64-apple-macos14",
+      "defines": ["PTOK_SCALAR_SCANS"],
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"],
+      "mutate": {
+        "file": "native/src/ptok_vocab.c",
+        "find": "uint32_t mask = lsb != 0U ? 0x82F63B78U : 0U;",
+        "replace": "uint32_t mask = lsb != 0U ? 0x82F63B79U : 0U;"
+      }
+    },
+    "utf8_impl_arm64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-utf8-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "utf8_spec_arm64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-utf8.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "utf8_impl_x86_64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-utf8-impl.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "utf8_spec_x86_64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-utf8.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "mut_utf8_ed": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-utf8-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"],
+      "mutate": {
+        "file": "native/src/ptok_utf8_ucat.c",
+        "find": "(b0 >= 0xE1U && b0 <= 0xECU)",
+        "replace": "(b0 >= 0xE1U && b0 <= 0xEDU)"
+      }
+    },
+    "mut_utf8_cont": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-utf8-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"],
+      "mutate": {
+        "file": "native/src/ptok_utf8_ucat.c",
+        "find": " && ((b2 & 0xC0U) == 0x80U))",
+        "replace": ")"
+      }
+    },
+    "heap_impl_arm64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-heap-key-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "heap_spec_arm64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-heap-key.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "heap_impl_x86_64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-heap-key-impl.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "heap_spec_x86_64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-heap-key.c",
+      "target": "x86_64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "mut_heap_shift": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-heap-key-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"],
+      "mutate": {
+        "file": "native/src/ptok_bpe.c",
+        "find": "return ((uint64_t)rank << 32U) | (uint64_t)left;",
+        "replace": "return ((uint64_t)rank << 31U) | (uint64_t)left;"
+      }
+    },
+    "letters_impl_arm64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-letters-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"]
+    },
+    "letters_spec_arm64": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-letters.c",
+      "target": "arm64-apple-macos14"
+    },
+    "mut_letters_z": {
+      "kind": "source",
+      "source": "${PEQUIV_ROOT}/test/specs/pulsetok-letters-impl.c",
+      "target": "arm64-apple-macos14",
+      "include_dirs": ["native/include", "native/runtime", "native/generated", "native/src"],
+      "mutate": {
+        "file": "native/src/ptok_pretok.c",
+        "find": "0x0505050505050505ULL",
+        "replace": "0x0606060606060606ULL"
+      }
+    }
+  },
+  "checks": [
+    {"name": "first_non_ascii16 neon=scalar", "mode": "checked", "a": {"build": "first_non_ascii16_neon"}, "b": {"build": "first_non_ascii16_scalar"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "first_non_ascii16 sse2=scalar", "mode": "checked", "a": {"build": "first_non_ascii16_sse2"}, "b": {"build": "first_non_ascii16_scalar_x86"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "first_non_ascii16 neon=sse2", "mode": "checked", "a": {"build": "first_non_ascii16_neon"}, "b": {"build": "first_non_ascii16_sse2"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_lower_run16 neon=scalar", "mode": "checked", "a": {"build": "ascii_lower_run16_neon"}, "b": {"build": "ascii_lower_run16_scalar"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_lower_run16 sse2=scalar", "mode": "checked", "a": {"build": "ascii_lower_run16_sse2"}, "b": {"build": "ascii_lower_run16_scalar_x86"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_lower_run16 neon=sse2", "mode": "checked", "a": {"build": "ascii_lower_run16_neon"}, "b": {"build": "ascii_lower_run16_sse2"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_alpha_run16 neon=scalar", "mode": "checked", "a": {"build": "ascii_alpha_run16_neon"}, "b": {"build": "ascii_alpha_run16_scalar"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_alpha_run16 sse2=scalar", "mode": "checked", "a": {"build": "ascii_alpha_run16_sse2"}, "b": {"build": "ascii_alpha_run16_scalar_x86"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_alpha_run16 neon=sse2", "mode": "checked", "a": {"build": "ascii_alpha_run16_neon"}, "b": {"build": "ascii_alpha_run16_sse2"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_space_run16 neon=scalar", "mode": "checked", "a": {"build": "ascii_space_run16_neon"}, "b": {"build": "ascii_space_run16_scalar"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_space_run16 sse2=scalar", "mode": "checked", "a": {"build": "ascii_space_run16_sse2"}, "b": {"build": "ascii_space_run16_scalar_x86"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "ascii_space_run16 neon=sse2", "mode": "checked", "a": {"build": "ascii_space_run16_neon"}, "b": {"build": "ascii_space_run16_sse2"}, "bytes": 16, "expect": "Equal (checked)"},
+    {"name": "mutant zero-result", "mode": "checked", "a": {"build": "mut_zero_result_neon"}, "b": {"build": "first_non_ascii16_scalar"}, "bytes": 16, "expect": "NotEqual (replayed)"},
+    {"name": "mutant lane-shift", "mode": "checked", "a": {"build": "mut_lane_shift_neon"}, "b": {"build": "first_non_ascii16_scalar"}, "bytes": 16, "expect": "NotEqual (replayed)"},
+    {"name": "mutant zero-guard-x86", "mode": "checked", "a": {"build": "mut_zero_guard_x86"}, "b": {"build": "first_non_ascii16_scalar_x86"}, "bytes": 16, "expect": "NotEqual (replayed)"},
+    {"name": "crc32c hw = byte loop (1 byte)", "mode": "checked", "a": {"build": "crc_hw", "fn": "crc_compute1"}, "b": {"build": "crc_sw", "fn": "crc_compute1"}, "bytes": 1, "expect": "Equal (checked)"},
+    {"name": "crc32c hw = byte loop (8 bytes)", "mode": "checked", "a": {"build": "crc_hw", "fn": "crc_compute8"}, "b": {"build": "crc_sw", "fn": "crc_compute8"}, "bytes": 8, "expect": "Equal (checked)"},
+    {"name": "crc32c hw = byte loop (9 bytes)", "mode": "checked", "a": {"build": "crc_hw", "fn": "crc_compute9"}, "b": {"build": "crc_sw", "fn": "crc_compute9"}, "bytes": 9, "expect": "Equal (checked)"},
+    {"name": "mutant crc-mask != hw", "mode": "checked", "a": {"build": "crc_hw", "fn": "crc_compute8"}, "b": {"build": "mut_crc_mask", "fn": "crc_compute8"}, "bytes": 8, "expect": "NotEqual (replayed)"},
+    {"name": "utf8 step = Pulse decoder (arm64)", "mode": "checked", "a": {"build": "utf8_impl_arm64", "fn": "impl_utf8_step"}, "b": {"build": "utf8_spec_arm64", "fn": "spec_utf8_step"}, "bytes": 4, "expect": "Equal (checked)"},
+    {"name": "utf8 step = Pulse decoder (x86_64)", "mode": "checked", "a": {"build": "utf8_impl_x86_64", "fn": "impl_utf8_step"}, "b": {"build": "utf8_spec_x86_64", "fn": "spec_utf8_step"}, "bytes": 4, "expect": "Equal (checked)"},
+    {"name": "mutant utf8-ed != decoder", "mode": "checked", "a": {"build": "mut_utf8_ed", "fn": "impl_utf8_step"}, "b": {"build": "utf8_spec_arm64", "fn": "spec_utf8_step"}, "bytes": 4, "expect": "NotEqual (replayed)"},
+    {"name": "mutant utf8-cont != decoder", "mode": "checked", "a": {"build": "mut_utf8_cont", "fn": "impl_utf8_step"}, "b": {"build": "utf8_spec_arm64", "fn": "spec_utf8_step"}, "bytes": 4, "expect": "NotEqual (replayed)"},
+    {"name": "heap key = lex order (arm64)", "mode": "checked", "a": {"build": "heap_impl_arm64", "fn": "impl_heap_key_lt"}, "b": {"build": "heap_spec_arm64", "fn": "spec_heap_key_lt"}, "bytes": 0, "expect": "Equal (checked)"},
+    {"name": "heap key = lex order (x86_64)", "mode": "checked", "a": {"build": "heap_impl_x86_64", "fn": "impl_heap_key_lt"}, "b": {"build": "heap_spec_x86_64", "fn": "spec_heap_key_lt"}, "bytes": 0, "expect": "Equal (checked)"},
+    {"name": "mutant heap-shift != lex order", "mode": "checked", "a": {"build": "mut_heap_shift", "fn": "impl_heap_key_lt"}, "b": {"build": "heap_spec_arm64", "fn": "spec_heap_key_lt"}, "bytes": 0, "expect": "NotEqual (replayed)"},
+    {"name": "letter run8 = byte loop (arm64)", "mode": "checked", "a": {"build": "letters_impl_arm64", "fn": "impl_letter_run8"}, "b": {"build": "letters_spec_arm64", "fn": "spec_letter_run8"}, "bytes": 8, "expect": "Equal (checked)"},
+    {"name": "mutant letters-z != byte loop", "mode": "checked", "a": {"build": "mut_letters_z", "fn": "impl_letter_run8"}, "b": {"build": "letters_spec_arm64", "fn": "spec_letter_run8"}, "bytes": 8, "expect": "NotEqual (replayed)"}
+  ]
+}

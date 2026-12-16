@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #if !defined(PTOK_SCALAR_SCANS) && !defined(C2PULSE) && (defined(__aarch64__) || defined(_M_ARM64)) && \
     !defined(__AARCH64EB__) && (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
@@ -63,6 +64,22 @@ static inline uint32_t ptok_simd_first_non_ascii16(const uint8_t *p) {
     }
   }
   return 16U;
+#endif
+}
+
+/*
+ * Return 1 if any byte in `p[0..15]` is >= 0x80, or 0 if all 16 bytes are ASCII.
+ * Synthesized by pulse-opt (`swar_msb__any_swar`) and machine-checked with PulseEquiv LRAT
+ * under LHS-implied footprint contract against `ptok_simd_first_non_ascii16(p) != 16U`.
+ */
+static inline uint32_t ptok_simd_has_non_ascii16(const uint8_t *p) {
+#if !defined(PTOK_SCALAR_SCANS) && !defined(C2PULSE)
+  uint64_t a, b;
+  memcpy(&a, p, 8);
+  memcpy(&b, p + 8, 8);
+  return (((a | b) & 0x8080808080808080ULL) != 0ULL) ? 1U : 0U;
+#else
+  return ptok_simd_first_non_ascii16(p) != 16U ? 1U : 0U;
 #endif
 }
 

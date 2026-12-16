@@ -530,7 +530,7 @@ static size_t utf8_encode_cp(uint32_t cp, uint8_t *dst) {
 static bool span_is_pure_ascii(const uint8_t *text, size_t len) {
   size_t pos = 0U;
   while (len - pos >= 16U) {
-    if (ptok_simd_first_non_ascii16(text + pos) != 16U) {
+    if (ptok_simd_has_non_ascii16(text + pos) != 0U) {
       return false;
     }
     pos += 16U;

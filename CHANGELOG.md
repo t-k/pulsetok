@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-17
+
+### Changed
+
+- Load `tokenizer.json` files faster by reading their strings up to 16 bytes at a time. Loading the BERT, CLIP, and Gemma 2 tokenizers is 3% to 13% faster on an Apple M5 Max and 1% to 3% faster on x86-64 Linux.
+
 ## [0.5.1] - 2026-12-12
 
 ### Changed

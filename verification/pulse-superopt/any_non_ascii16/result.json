@@ -1,0 +1,71 @@
+{
+  "schema": "popt-result-v1",
+  "compiler": "clang",
+  "target_triple": "arm64-apple-macosx14.0",
+  "cpu": "apple-m5",
+  "objective": "latency",
+  "k2_only": false,
+  "source": "../../../native/runtime/ptok_simd.h",
+  "fn": "ptok_simd_first_non_ascii16",
+  "use_site": "ne16",
+  "n_bytes": 16,
+  "evidence": "user-asserted",
+  "footprint_mode": "window",
+  "timings_ms": {
+    "compile_lhs": 437.45,
+    "probe": 530.53,
+    "synth_compile": 2036.71,
+    "prove_and_replay": 824.62,
+    "total": 3830.41
+  },
+  "assurance": {
+    "level": "certificate_checked",
+    "scope": "fixed_width_16B_kernel(arm64-apple-macosx14.0, cpu=apple-m5)",
+    "verifier": "PulseEquiv F* LRAT",
+    "assumptions": [
+      "evidence=user-asserted",
+      "footprint_mode=window"
+    ]
+  },
+  "pal_contract": null,
+  "assumption_notice": "Proved under USER-ASSERTED 16-byte initialized read window assumption (R0).",
+  "semantics_kind": "any_true",
+  "hit_set_size": 128,
+  "hit_set_class": "msb_only",
+  "lhs_features": {
+    "insn_count": 6,
+    "vec_gpr_xfers": 1,
+    "branch_count": 0,
+    "code_bytes": 24,
+    "avx512_insns": 0
+  },
+  "generated_candidates": 5,
+  "skipped_backend_undo": 1,
+  "verifier_errors": [],
+  "verified_candidates": [
+    {
+      "name": "swar_msb__any_swar",
+      "template": "swar_msb",
+      "reduction": "any_swar",
+      "features": {
+        "insn_count": 5,
+        "vec_gpr_xfers": 0,
+        "branch_count": 0,
+        "code_bytes": 20,
+        "avx512_insns": 0
+      },
+      "comparison": {
+        "backend_undo": false,
+        "insn_delta": -1,
+        "vec_gpr_xfer_delta": -1,
+        "branch_delta": 0,
+        "code_bytes_delta": -4
+      },
+      "bundle_dir": "bundle_00_swar_msb__any_swar",
+      "patch_file": "candidate_00_swar_msb__any_swar.h",
+      "proof_verdict": "Equal (checked+replayed)",
+      "lhs_ir_mode": "o3"
+    }
+  ],
+  "caller_guidance": "For callers that advance 1 byte at a time on hit (e.g. short strings of 1-16B), an `any_*` kernel can regress end-to-end throughput; synthesize a position-returning kernel with `--reduction first` instead and verify with `pulse-opt bench-caller`."
+}

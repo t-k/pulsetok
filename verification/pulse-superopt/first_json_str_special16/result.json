@@ -1,0 +1,71 @@
+{
+  "schema": "popt-result-v1",
+  "compiler": "clang",
+  "target_triple": "arm64-apple-macosx14.0",
+  "cpu": "apple-m5",
+  "objective": "pareto",
+  "k2_only": false,
+  "source": "../reference/first_json_str_special16.h",
+  "fn": "ptok_simd_first_json_str_special16",
+  "use_site": "none",
+  "n_bytes": 16,
+  "evidence": "user-asserted",
+  "footprint_mode": "window",
+  "timings_ms": {
+    "compile_lhs": 243.16,
+    "probe": 222.84,
+    "synth_compile": 431.01,
+    "prove_and_replay": 904.31,
+    "total": 1802.36
+  },
+  "assurance": {
+    "level": "certificate_checked",
+    "scope": "fixed_width_16B_kernel(arm64-apple-macosx14.0, cpu=apple-m5)",
+    "verifier": "PulseEquiv F* LRAT",
+    "assumptions": [
+      "evidence=user-asserted",
+      "footprint_mode=window"
+    ]
+  },
+  "pal_contract": null,
+  "assumption_notice": "Proved under USER-ASSERTED 16-byte initialized read window assumption (R0).",
+  "semantics_kind": "first_pos",
+  "hit_set_size": 162,
+  "hit_set_class": "general",
+  "lhs_features": {
+    "insn_count": 162,
+    "vec_gpr_xfers": 0,
+    "branch_count": 60,
+    "code_bytes": 648,
+    "avx512_insns": 0
+  },
+  "generated_candidates": 1,
+  "skipped_backend_undo": 0,
+  "verifier_errors": [],
+  "verified_candidates": [
+    {
+      "name": "two_nibble_lut__first_pos",
+      "template": "two_nibble_lut",
+      "reduction": "first_pos",
+      "features": {
+        "insn_count": 16,
+        "vec_gpr_xfers": 1,
+        "branch_count": 0,
+        "code_bytes": 64,
+        "avx512_insns": 0
+      },
+      "comparison": {
+        "backend_undo": false,
+        "insn_delta": -146,
+        "vec_gpr_xfer_delta": 1,
+        "branch_delta": -60,
+        "code_bytes_delta": -584
+      },
+      "bundle_dir": "bundle_00_two_nibble_lut__first_pos",
+      "patch_file": "candidate_00_two_nibble_lut__first_pos.h",
+      "proof_verdict": "Equal (checked+replayed)",
+      "lhs_ir_mode": "o3"
+    }
+  ],
+  "caller_guidance": null
+}

@@ -1,0 +1,9 @@
+# Strings of a tokenizer.json around the 16-byte steps of the reader
+element: plain, escaped_quote, escaped_backslash, escaped_newline, escaped_unicode, raw_utf8, delete_char, control_char, invalid_utf8, invalid_escape
+length: 1, 15, 16, 17, 32, 33, 40
+position: first, before_block_end, after_block_end, last
+destination: kept, skipped
+ending: closed, cut
+
+IF [length] IN {1, 15} THEN [position] IN {"first", "last"};
+IF [length] = 16 THEN [position] <> "after_block_end";

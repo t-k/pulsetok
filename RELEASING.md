@@ -27,6 +27,8 @@ This document defines the release configuration and step-by-step release sequenc
 2. **Run Local Verification Gates**:
    ```sh
    make verify-all
+   make verify-pequiv
+   sh scripts/verify-superopt.sh --source
    python3 tools/make_amalgamation.py --out-dir build/amalgamation --verify
    gh actions-lock --no-fix
    actionlint

@@ -1,4 +1,5 @@
 #include "ptok_internal.h"
+#include "ptok_simd.h"
 
 #ifndef C2PULSE
 
@@ -133,6 +134,19 @@ static bool json_parse_hex4(json_cursor_t *c, uint32_t *out_u16) {
   return true;
 }
 
+/* Take the run of bytes at the cursor that need no unescaping or validation, up to 16 of them. At least 16 bytes
+   must remain. All 16 are copied, and the arena grows by the length of the run only. */
+static bool json_take_plain16(json_cursor_t *c, byte_arena_t *opt_arena) {
+  uint32_t n = ptok_simd_first_json_str_special16(c->buf + c->pos);
+  if (opt_arena != NULL) {
+    if (!arena_reserve(opt_arena, 16U)) return false;
+    memcpy(opt_arena->data + opt_arena->len, c->buf + c->pos, 16U);
+    opt_arena->len += n;
+  }
+  c->pos += n;
+  return true;
+}
+
 /* Parse RFC 8259 JSON string into `opt_arena` (or validate & discard if `opt_arena == NULL`) */
 static bool json_parse_string(
   json_cursor_t *c,
@@ -161,8 +175,12 @@ static bool json_parse_string(
     }
     if (b != '\\') {
       if (b < 0x80U) {
-        c->pos++;
-        if (opt_arena != NULL && !arena_push_byte(opt_arena, b)) return false;
+        if (c->len - c->pos >= 16U) {
+          if (!json_take_plain16(c, opt_arena)) return false;
+        } else {
+          c->pos++;
+          if (opt_arena != NULL && !arena_push_byte(opt_arena, b)) return false;
+        }
       } else {
         uint32_t cp = 0U;
         uint8_t st = PtokWire_utf8_decode_step(

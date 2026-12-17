@@ -402,6 +402,10 @@ for k in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23; do
   done
 done
 
+# 28: The 16-byte step of the tokenizer.json string reader. Each job reads SRC_FILE when it starts.
+SRC_FILE="verification/cbmc/verify_hf_json.c"
+schedule_harness "proof_json_take_plain16" 0 "" "--unwind 21"
+
 while [ "$ACTIVE" -gt 0 ]; do
   wait_any_job
 done

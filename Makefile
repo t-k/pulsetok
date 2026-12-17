@@ -29,7 +29,7 @@ LIB_SRCS := $(GEN_SRCS) $(CORE_SRCS)
 LIB_HEADERS := $(wildcard native/include/*.h native/runtime/*.h native/generated/*.h native/src/*.h)
 SHLIB_TARGET := build/libpulsetok.$(SHLIB_EXT)
 
-.PHONY: all build test diff-test bench fuzz-smoke verify-gates verify-ucat verify-pict verify-tla verify-smt verify-pequiv verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean
+.PHONY: all build test diff-test bench fuzz-smoke verify-gates verify-ucat verify-pict verify-tla verify-smt verify-pequiv verify-superopt verify-fstar verify-pal verify-cbmc verify-mutation verify-all clean
 
 all: build
 
@@ -98,6 +98,9 @@ verify-smt:
 
 verify-pequiv:
 	sh scripts/verify-pequiv.sh
+
+verify-superopt:
+	sh scripts/verify-superopt.sh
 
 verify-fstar:
 	sh scripts/verify-fstar.sh

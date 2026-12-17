@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "ptok_internal.h"
+#include "ptok_simd.h"
 #include "../tools/bt_flags_check.h"
 #include <assert.h>
 #include <limits.h>
@@ -4419,8 +4420,127 @@ static void test_hf_invalid_model_settings(void) {
   }
 }
 
+/* The 16-byte scan for JSON strings, for every byte value at every position, alone and before a second stop. */
+static void test_json_string_scan_kernels(void) {
+  uint8_t buf[16];
+  for (unsigned value = 0U; value <= UINT8_MAX; value++) {
+    bool stop = value < 0x20U || value == 0x22U || value == 0x5CU || value >= 0x80U;
+    for (uint32_t at = 0U; at < 16U; at++) {
+      memset(buf, 'a', sizeof(buf));
+      buf[at] = (uint8_t)value;
+      assert(ptok_simd_first_json_str_special16(buf) == (stop ? at : 16U));
+      assert(ptok_simd_any_non_ascii16(buf) == (value >= 0x80U ? 1U : 0U));
+      for (uint32_t later = at + 1U; later < 16U; later++) {
+        buf[later] = (uint8_t)'"';
+        assert(ptok_simd_first_json_str_special16(buf) == (stop ? at : later));
+        buf[later] = (uint8_t)'a';
+      }
+    }
+  }
+}
+
+/* JSON strings around the 16-byte steps of the loader: every length up to 40 with one special element at every
+   position, in a vocabulary key that is kept and in an unknown field that is skipped. Inputs are exact-size
+   allocations, so that a sanitizer build reports any read past the end. The unknown field comes last, so its string
+   ends 2 bytes before the end of the input. */
+static void test_hf_json_string_blocks(void) {
+  static const struct {
+    const char *json;
+    const char *bytes; /* NULL when the loader must refuse the string */
+  } kinds[] = {
+    {"b", "b"},           {"\\\"", "\""},   {"\\\\", "\\"},
+    {"\\n", "\n"},       {"\\u3042", "\xE3\x81\x82"}, {"\xE3\x81\x82", "\xE3\x81\x82"},
+    {"\x7F", "\x7F"},     {" ", " "},       {"\x1F", NULL},
+    {"\x80", NULL},       {"\\x", NULL},   {"\" ", NULL},
+  };
+  for (size_t k = 0U; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+    for (size_t len = 1U; len <= 40U; len++) {
+      for (size_t at = 0U; at < len; at++) {
+        char str[64];
+        char want[64];
+        size_t ns = 0U;
+        size_t nw = 0U;
+        for (size_t i = 0U; i < len; i++) {
+          const char *js = i == at ? kinds[k].json : "a";
+          const char *by = i == at ? (kinds[k].bytes != NULL ? kinds[k].bytes : "") : "a";
+          memcpy(str + ns, js, strlen(js));
+          ns += strlen(js);
+          memcpy(want + nw, by, strlen(by));
+          nw += strlen(by);
+        }
+        for (int skipped = 0; skipped < 2; skipped++) {
+          char json[256];
+          int jn = skipped != 0
+            ? snprintf(json, sizeof(json),
+                "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]},\"zz\":\"%.*s\"}", (int)ns, str)
+            : snprintf(json, sizeof(json),
+                "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"%.*s\":0},\"merges\":[]}}", (int)ns, str);
+          assert(jn > 0 && (size_t)jn < sizeof(json));
+          uint8_t *exact = (uint8_t *)malloc((size_t)jn);
+          assert(exact != NULL);
+          memcpy(exact, json, (size_t)jn);
+          ptok_vocab_t *v = NULL;
+          ptok_status_t st = ptok_vocab_load_hf_json_mem(exact, (size_t)jn, &v);
+          if (kinds[k].bytes == NULL) {
+            assert(st == PTOK_ERR_CORRUPT_VOCAB && v == NULL);
+          } else {
+            assert(st == PTOK_OK);
+            const uint8_t *got = NULL;
+            size_t got_len = 0U;
+            assert(ptok_decode_single_token(v, 0U, &got, &got_len) == PTOK_OK);
+            if (skipped != 0) {
+              assert(got_len == 1U && got[0] == (uint8_t)'a');
+            } else {
+              assert(got_len == nw && memcmp(got, want, nw) == 0);
+            }
+            ptok_vocab_free(v);
+            /* Cut inside the string: no closing quote before the end of the input. */
+            size_t cut = (size_t)jn - (skipped != 0 ? 2U : 18U);
+            uint8_t *part = (uint8_t *)malloc(cut);
+            assert(part != NULL);
+            memcpy(part, json, cut);
+            v = NULL;
+            assert(ptok_vocab_load_hf_json_mem(part, cut, &v) == PTOK_ERR_CORRUPT_VOCAB && v == NULL);
+            free(part);
+          }
+          free(exact);
+        }
+      }
+    }
+  }
+}
+
+/* NFC must run whenever a text has a non-ASCII byte, at any distance from the 16-byte steps of the ASCII check.
+   "e" is not in the vocabulary, so an unnormalized "e" + U+0301 gives other tokens than the composed U+00E9. The
+   text is an exact-size allocation, so that a sanitizer build reports any read past the end. */
+static void test_nfc_ascii_check_blocks(void) {
+  const char *json =
+    "{\"normalizer\":{\"type\":\"NFC\"},\"model\":{\"type\":\"BPE\",\"unk_token\":null,"
+    "\"vocab\":{\"a\":0,\"\\u00e9\":1},\"merges\":[]}}";
+  ptok_vocab_t *v = NULL;
+  assert(ptok_vocab_load_hf_json_mem((const uint8_t *)json, strlen(json), &v) == PTOK_OK);
+  for (size_t len = 1U; len <= 50U; len++) {
+    for (size_t at = 0U; at <= len; at++) { /* at == len: ASCII only */
+      size_t n = at == len ? len : len + 2U;
+      uint8_t *text = (uint8_t *)malloc(n);
+      assert(text != NULL);
+      memset(text, 'a', n);
+      if (at < len) memcpy(text + at, "e\xCC\x81", 3U);
+      uint32_t toks[64];
+      size_t nt = 0U;
+      assert(ptok_encode_ordinary(v, text, n, toks, 64U, &nt) == PTOK_OK && nt == len);
+      for (size_t i = 0U; i < len; i++) assert(toks[i] == (i == at ? 1U : 0U));
+      free(text);
+    }
+  }
+  ptok_vocab_free(v);
+}
+
 int main(void) {
   test_hf_invalid_model_settings();
+  test_json_string_scan_kernels();
+  test_hf_json_string_blocks();
+  test_nfc_ascii_check_blocks();
 #ifndef PTOK_CBMC
   /* The tests below expect the worker counts they request, on any machine. */
   ptok_test_online_cpus = 16U;

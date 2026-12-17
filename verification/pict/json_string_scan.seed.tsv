@@ -1,0 +1,7 @@
+element	length	position	destination	ending
+plain	15	last	kept	closed
+plain	16	last	kept	closed
+plain	17	last	skipped	cut
+escaped_quote	17	after_block_end	kept	closed
+raw_utf8	17	before_block_end	kept	closed
+control_char	16	before_block_end	skipped	closed

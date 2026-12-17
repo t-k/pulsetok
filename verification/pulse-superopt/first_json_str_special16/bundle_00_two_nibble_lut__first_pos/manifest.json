@@ -1,0 +1,23 @@
+{
+  "a_ll_sha256": "211a1fabe5403bde6000764b754b63ad979e4342ac17ba996cd9e87e6a533273",
+  "a_tokens_sha256": "c976df7827d8ea612618f2948c19805b65686960cfad88fdc91d2dc31a64d3c8",
+  "b_ll_sha256": "ea4868e1fc510cfb3420191b34f3f63fc78a53287f273a8fd78248f609726b41",
+  "b_tokens_sha256": "334ec98e196c562b5b46effe4de0eb17ee455a9de20b6d052e111df011d863f1",
+  "bundle_digest": "445031a198ac7a37db076d7ebe13be659e8874a131a307c3114e2d453f574a13",
+  "bytes": 16,
+  "checker_id": {
+    "pair_checker_sha256": "7b94ee8071070ee1a8e9d52371411ef2178ebe58ed199b1220529dca0fbe70af",
+    "pequiv_sha256": "37d49cb36506b75a410404e2d6699d40ea484b24fc6042765ebe4981662e549b"
+  },
+  "cnf_sha256": "2d4af621a3c2527bca94c5671b2c8371c735bd9722a41a8638ab8b6e5dbdba11",
+  "fn_a": "pulse_opt_target",
+  "fn_b": "pulse_opt_target",
+  "footprint": "window",
+  "fuel": 256,
+  "lrat_sha256": "f8daf853a263a965d6835c80410655a15c29863f5f988314ed76ebcfd0ee6452",
+  "out_bytes": null,
+  "out_init": null,
+  "out_param": null,
+  "schema": "pequiv-bundle-v1",
+  "trivial_empty_clause": false
+}

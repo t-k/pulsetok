@@ -210,8 +210,9 @@ The proofs cover the encoding and decoding kernels:
 
 - **F\* and Pulse**: BPE round-trip and merge order, Unigram Viterbi optimality, WordPiece segmentation, and the UTF-8 and Base64 decoders, whose C code is extracted from the proofs with KaRaMeL.
 - **C-with-PAL**: 25 kernels proved memory-safe in separation logic with no assumptions.
-- **CBMC**: 21 bounded model-checking harnesses for bounds, overflow, memory leaks, and behavior when allocation fails.
+- **CBMC**: 31 bounded model-checking harnesses for bounds, overflow, memory leaks, and behavior when allocation fails.
 - **Z3**: 9 equivalence proofs for the SIMD scanners and hash keys.
+- **PulseEquiv and pulse-superopt**: equivalence of the compiled NEON, SSE2, and scalar kernels, with proofs checked by a checker extracted from F\*.
 
 The vocabulary loaders and the Python binding are covered by tests instead: the differential checks against `tiktoken` and `tokenizers`, an audit of all 1,112,064 Unicode scalar values, sanitizers, fuzzing, and mutation testing. [VERIFICATION.md](https://github.com/t-k/pulsetok/blob/main/VERIFICATION.md) lists every gate and what is trusted without proof.
 
